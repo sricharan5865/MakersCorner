@@ -66,8 +66,6 @@ export const employerNav: NavItem[] = [
     icon: <Inbox className="text-blue-500" />,
     to: "/employer/jobs",
     group: "Jobs & Responses",
-    badge: "28 Active",
-    badgeTone: "blue",
     description: "Active, draft & closed jobs with candidate response inbox",
   },
 
@@ -77,8 +75,6 @@ export const employerNav: NavItem[] = [
     icon: <Search className="text-blue-600" />,
     to: "/employer/search",
     group: "Resdex",
-    badge: "1.2M",
-    badgeTone: "blue",
     description: "Search in entire resume, notice period & Indian CTC filters",
   },
   {
@@ -95,7 +91,6 @@ export const employerNav: NavItem[] = [
     icon: <BookmarkCheck className="text-amber-600" />,
     to: "/employer/search?tab=saved",
     group: "Resdex",
-    badge: "Saved",
     description: "Saved Boolean searches and talent notification alerts",
   },
   {
@@ -103,7 +98,6 @@ export const employerNav: NavItem[] = [
     icon: <FolderKanban className="text-indigo-600" />,
     to: "/employer/candidates?tab=folders",
     group: "Resdex",
-    badge: "12 Pools",
     description: "Organized candidate folders, talent pools & recruiter tags",
   },
   {
@@ -129,7 +123,6 @@ export const employerNav: NavItem[] = [
     icon: <Users />,
     to: "/employer/candidates",
     group: "Core Hiring",
-    badge: "1.2k",
     description: "Nurture candidates, track activities & status changes",
   },
   {
@@ -148,6 +141,15 @@ export const employerNav: NavItem[] = [
     badge: "Today",
     badgeTone: "amber",
     description: "Calendar scheduling, panels, and scorecards",
+  },
+  {
+    label: "Calendar & Slots",
+    icon: <Calendar />,
+    to: "/employer/calendar",
+    group: "Core Hiring",
+    badge: "Live",
+    badgeTone: "blue",
+    description: "Interviewer free-time slots & shared team calendar",
   },
   {
     label: "AI Agents (10)",
@@ -213,8 +215,6 @@ export const candidateNav: NavItem[] = [
     icon: <Compass />,
     to: "/candidate/jobs",
     group: "Discover",
-    badge: "1.2k",
-    badgeTone: "blue",
     description: "Verified job marketplace with side-by-side comparison",
   },
   {
@@ -247,16 +247,20 @@ export const candidateNav: NavItem[] = [
     icon: <FileText />,
     to: "/candidate/applications",
     group: "Apply & Prepare",
-    badge: "5",
     description: "Live stage tracker for every submitted role",
+  },
+  {
+    label: "My Offers",
+    icon: <FileCheck2 />,
+    to: "/candidate/offers",
+    group: "Apply & Prepare",
+    description: "View and respond to your job offers",
   },
   {
     label: "Interviews",
     icon: <CalendarDays />,
     to: "/candidate/interviews",
     group: "Apply & Prepare",
-    badge: "Tomorrow",
-    badgeTone: "amber",
     description: "Upcoming interview schedule & preparation guides",
   },
   {
@@ -280,15 +284,14 @@ export const candidateNav: NavItem[] = [
     icon: <CircleUserRound />,
     to: "/candidate/profile",
     group: "Identity & Settings",
-    badge: "82%",
     description: "Manage your verified Career Passport & preferences",
   },
   {
-    label: "Resume Builder",
+    label: "Resume Vault",
     icon: <FileCheck2 />,
     to: "/candidate/resume",
     group: "Identity & Settings",
-    description: "Structured ATS-friendly resume templates",
+    description: "Upload and manage your ATS resume versions",
   },
   {
     label: "Settings",
@@ -312,7 +315,6 @@ export const adminNav: NavItem[] = [
     icon: <Building2 />,
     to: "/admin/organizations",
     group: "Platform Core",
-    badge: "286",
     description: "Enterprise tenant directory & seat allocation",
   },
   {
@@ -320,7 +322,6 @@ export const adminNav: NavItem[] = [
     icon: <Users />,
     to: "/admin/users",
     group: "Platform Core",
-    badge: "12.8k",
     description: "Cross-tenant identity & role administration",
   },
   {
@@ -329,6 +330,22 @@ export const adminNav: NavItem[] = [
     to: "/admin/subscriptions",
     group: "Platform Core",
     description: "ARR billing plans, renewals & credit quotas",
+  },
+  {
+    label: "Interviews & Feedback",
+    icon: <CalendarDays />,
+    to: "/admin/interviews",
+    group: "Platform Core",
+    badge: "Live",
+    badgeTone: "blue",
+    description: "Cross-tenant interview scheduling & scorecard governance",
+  },
+  {
+    label: "Calendar",
+    icon: <Calendar />,
+    to: "/admin/calendar",
+    group: "Platform Core",
+    description: "Global platform calendar & interviewer availability slots",
   },
   {
     label: "AI Agents",
@@ -365,8 +382,6 @@ export const adminNav: NavItem[] = [
     icon: <ShieldCheck />,
     to: "/admin/security",
     group: "Governance & Trust",
-    badge: "94%",
-    badgeTone: "green",
     description: "SOC2 posture, encryption & compliance controls",
   },
   {

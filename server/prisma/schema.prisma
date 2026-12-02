@@ -1,0 +1,453 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  CANDIDATE
+  RECRUITER
+  HIRING_MANAGER
+  INTERVIEWER
+  COMPANY_ADMIN
+  SUPER_ADMIN
+}
+
+enum PlanTier {
+  GROWTH
+  SCALE
+  ENTERPRISE
+}
+
+enum OrgStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  TRIAL
+  SUSPENDED
+  REJECTED
+}
+
+enum JobStatus {
+  ACTIVE
+  DRAFT
+  PAUSED
+  CLOSED
+}
+
+enum JobType {
+  STANDARD
+  HOT
+  SMB
+  INTERNSHIP
+}
+
+enum SlotStatus {
+  AVAILABLE
+  BOOKED
+}
+
+enum InterviewStatus {
+  SCHEDULED
+  COMPLETED
+  PENDING_RESCHEDULE
+  CANCELLED
+}
+
+enum Recommendation {
+  STRONG_HIRE
+  HIRE
+  HOLD
+  NO_HIRE
+}
+
+model Organization {
+  id              String    @id @default(cuid())
+  name            String
+  industry        String    @default("Technology")
+  plan            PlanTier  @default(SCALE)
+  seatsTotal      Int       @default(50)
+  seatsUsed       Int       @default(0)
+  creditsCap      Int       @default(10000)
+  creditsUsed     Int       @default(0)
+  region          String    @default("ap-south-1")
+  status          OrgStatus @default(ACTIVE)
+  rejectionReason String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  users          User[]
+  jobs           Job[]
+  availabilities InterviewerAvailability[]
+  interviews     Interview[]
+  messageThreads MessageThread[]
+  offers         Offer[]
+}
+
+model User {
+  id             String        @id @default(cuid())
+  email          String        @unique
+  passwordHash   String
+  fullName       String
+  role           UserRole      @default(CANDIDATE)
+  isActive       Boolean       @default(true)
+  tokenVersion   Int           @default(0)
+  organizationId String?
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  candidateProfile CandidateProfile?
+  availabilities   InterviewerAvailability[]
+  feedbacks        InterviewFeedback[]
+  messages         Message[]
+  auditLogs        AuditLog[]
+
+  @@index([organizationId])
+  @@index([role])
+}
+
+model CandidateProfile {
+  id                     String   @id @default(cuid())
+  userId                 String   @unique
+  user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  headline               String   @default("")
+  phone                  String   @default("")
+  workStatus             String   @default("")
+  city                   String   @default("Bengaluru")
+  noticePeriod           String   @default("30 days")
+  currentCtc             String   @default("")
+  expectedCtc            String   @default("")
+  summary                String   @default("")
+  skills                 String[]
+  experienceJson         Json     @default("[]")
+  certifications         String[]
+  resumeText             String   @default("")
+  hrQuestionsJson        Json     @default("[]")
+  technicalQuestionsJson Json     @default("[]")
+  parsedMetaJson         Json     @default("{}")
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  resumes        ResumeVersion[]
+  resumeChunks   ResumeChunk[]
+  applications   Application[]
+  bookedSlots    TimeSlot[]
+  interviews     Interview[]
+  offers         Offer[]
+  messageThreads MessageThread[]
+}
+
+model ResumeVersion {
+  id            String           @id @default(cuid())
+  candidateId   String
+  candidate     CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  title         String
+  fileName      String
+  fileUrl       String           @default("")
+  fileSize      String           @default("1.0 MB")
+  targetRole    String           @default("")
+  atsScore      Int?
+  isDefault     Boolean          @default(false)
+  primarySkills String[]
+  extractedText String           @default("")
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  applications Application[]
+  chunks       ResumeChunk[]
+
+  @@index([candidateId])
+}
+
+model ResumeChunk {
+  id          String           @id @default(cuid())
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  resumeId    String?
+  resume      ResumeVersion?   @relation(fields: [resumeId], references: [id], onDelete: SetNull)
+  section     String           @default("general")
+  text        String
+  embedding   Json             @default("[]")
+  metadata    Json             @default("{}")
+  createdAt   DateTime         @default(now())
+
+  @@index([candidateId])
+  @@index([resumeId])
+}
+
+model AISettings {
+  id             String   @id @default(cuid())
+  organizationId String?  @unique
+  activeProvider String   @default("ollama")
+  ollamaUrl      String   @default("http://127.0.0.1:11434")
+  ollamaModel    String   @default("llama3.2:3b")
+  geminiApiKey   String   @default("")
+  openaiApiKey   String   @default("")
+  claudeApiKey   String   @default("")
+  imapHost       String   @default("")
+  imapPort       Int      @default(993)
+  imapUser       String   @default("")
+  imapPass       String   @default("")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model SourcedEmail {
+  id             String   @id @default(cuid())
+  organizationId String?
+  messageId      String   @unique
+  fromEmail      String
+  subject        String
+  category       String   @default("Other")
+  candidateId    String?
+  status         String   @default("Processed")
+  receivedAt     DateTime @default(now())
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId])
+  @@index([category])
+}
+
+model Job {
+  id                     String       @id @default(cuid())
+  organizationId         String
+  organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  title                  String
+  department             String       @default("Engineering")
+  location               String       @default("Bengaluru")
+  workMode               String       @default("Hybrid")
+  salaryMin              Int          @default(0)
+  salaryMax              Int          @default(0)
+  salaryDisplay          String       @default("")
+  experience             String       @default("")
+  hiringManager          String       @default("")
+  openings               Int          @default(1)
+  applicationDeadline    DateTime?
+  type                   JobType      @default(STANDARD)
+  status                 JobStatus    @default(ACTIVE)
+  description            String       @default("")
+  skills                 String[]
+  screeningQuestions     String[]
+  autoShortlistThreshold Int          @default(80)
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+
+  applications Application[]
+  offers       Offer[]
+
+  @@index([organizationId])
+  @@index([status])
+}
+
+model Application {
+  id          String           @id @default(cuid())
+  jobId       String
+  job         Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  resumeId    String?
+  resume      ResumeVersion?   @relation(fields: [resumeId], references: [id], onDelete: SetNull)
+  stage       String           @default("Applied")
+  coverNote   String           @default("")
+  matchScore  Int              @default(0)
+  notesJson   Json             @default("[]")
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  interviews Interview[]
+  offers     Offer[]
+
+  @@unique([jobId, candidateId])
+  @@index([jobId])
+  @@index([candidateId])
+  @@index([resumeId])
+  @@index([stage])
+}
+
+model InterviewerAvailability {
+  id               String       @id @default(cuid())
+  interviewerId    String
+  interviewer      User         @relation(fields: [interviewerId], references: [id], onDelete: Cascade)
+  interviewerName  String
+  organizationId   String
+  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  roleTitle        String
+  roundType        String       @default("Technical Round")
+  date             String
+  windowStart      String
+  windowEnd        String
+  slotDurationMins Int          @default(45)
+  format           String       @default("Google Meet Video Call")
+  createdAt        DateTime     @default(now())
+
+  slots TimeSlot[]
+
+  @@index([interviewerId])
+  @@index([organizationId])
+  @@index([date])
+}
+
+model TimeSlot {
+  id                    String                  @id @default(cuid())
+  availabilityId        String
+  availability          InterviewerAvailability @relation(fields: [availabilityId], references: [id], onDelete: Cascade)
+  startTime             String
+  endTime               String
+  status                SlotStatus              @default(AVAILABLE)
+  bookedByCandidateId   String?
+  bookedByCandidate     CandidateProfile?       @relation(fields: [bookedByCandidateId], references: [id], onDelete: SetNull)
+  bookedByCandidateName String?
+  createdAt             DateTime                @default(now())
+
+  interview Interview?
+
+  @@unique([availabilityId, startTime])
+  @@index([availabilityId])
+  @@index([bookedByCandidateId])
+}
+
+model Interview {
+  id             String            @id @default(cuid())
+  organizationId String?
+  organization   Organization?     @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  applicationId  String?
+  application    Application?      @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  candidateId    String?
+  candidate      CandidateProfile? @relation(fields: [candidateId], references: [id], onDelete: SetNull)
+  slotId         String?           @unique
+  slot           TimeSlot?         @relation(fields: [slotId], references: [id], onDelete: SetNull)
+  title          String
+  candidateName  String
+  company        String
+  role           String
+  roundType      String
+  scheduledAt    DateTime
+  durationMins   Int               @default(45)
+  format         String            @default("Google Meet Video Call")
+  meetingLink    String            @default("")
+  panelMembers   String[]
+  status         InterviewStatus   @default(SCHEDULED)
+  notes          String            @default("")
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  feedbacks InterviewFeedback[]
+
+  @@index([organizationId])
+  @@index([applicationId])
+  @@index([candidateId])
+  @@index([scheduledAt])
+  @@index([status])
+}
+
+model InterviewFeedback {
+  id                  String          @id @default(cuid())
+  interviewId         String
+  interview           Interview       @relation(fields: [interviewId], references: [id], onDelete: Cascade)
+  reviewerId          String
+  reviewer            User            @relation(fields: [reviewerId], references: [id], onDelete: Cascade)
+  reviewerName        String
+  reviewerRole        String
+  technicalScore      Int?
+  problemSolvingScore Int?
+  communicationScore  Int?
+  cultureScore        Int?
+  recommendation      Recommendation?
+  strengths           String          @default("")
+  concerns            String          @default("")
+  summary             String          @default("")
+  sharedWithCandidate Boolean         @default(false)
+  submittedAt         DateTime        @default(now())
+
+  @@unique([interviewId, reviewerId])
+  @@index([interviewId])
+  @@index([reviewerId])
+}
+
+model MessageThread {
+  id             String           @id @default(cuid())
+  candidateId    String
+  candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  channel        String           @default("WhatsApp")
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  messages Message[]
+
+  @@unique([candidateId, organizationId])
+  @@index([candidateId])
+  @@index([organizationId])
+}
+
+model Message {
+  id         String        @id @default(cuid())
+  threadId   String
+  thread     MessageThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  senderId   String?
+  sender     User?         @relation(fields: [senderId], references: [id], onDelete: SetNull)
+  senderRole String
+  body       String
+  createdAt  DateTime      @default(now())
+
+  @@index([threadId])
+  @@index([senderId])
+}
+
+model Offer {
+  id             String            @id @default(cuid())
+  organizationId String
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  jobId          String?
+  job            Job?              @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  candidateId    String?
+  candidate      CandidateProfile? @relation(fields: [candidateId], references: [id], onDelete: SetNull)
+  applicationId  String?
+  application    Application?      @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  candidateName  String
+  roleTitle      String
+  compensation   String
+  joiningDate    String
+  status         String            @default("Pending Approval")
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@index([organizationId])
+  @@index([jobId])
+  @@index([candidateId])
+  @@index([applicationId])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action     String
+  targetType String
+  targetId   String
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  @@index([actorId])
+  @@index([createdAt])
+  @@index([targetType, targetId])
+}
+
+model PlatformIntegration {
+  id          String    @id
+  name        String
+  category    String
+  description String
+  authType    String
+  status      String    @default("Available")
+  webhookUrl  String?
+  apiKeyHint  String?
+  syncCadence String    @default("Realtime Event Streaming (Webhook Push)")
+  lastSyncAt  DateTime?
+  eventsCount Int       @default(0)
+  updatedAt   DateTime  @updatedAt
+}

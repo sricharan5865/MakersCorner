@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { useAuth } from "../context/AuthContext"
 
 import {
   Bar,
@@ -31,22 +32,75 @@ import {
 export function AdminUsersPage() {
   const [query, setQuery] = useState("")
   const [toast, setToast] = useState("")
-  const [usersList, setUsersList] = useState([
-    { id: "u-1", name: "Neha Kapoor", email: "neha@nexoralabs.com", org: "Nexora Labs", role: "Company Administrator", status: "Active" },
-    { id: "u-2", name: "Priya Sharma", email: "priya.sharma@gmail.com", org: "Razorpay (Candidate)", role: "Candidate", status: "Active" },
-    { id: "u-3", name: "Karan Singhania", email: "karan@cred.club", org: "CRED", role: "Recruiter", status: "Active" },
-    { id: "u-4", name: "Vikram Nambiar", email: "vikram@swiggy.in", org: "Swiggy", role: "Hiring Manager", status: "Active" },
-    { id: "u-5", name: "SuperAdmin Root", email: "ops@talentnetwork.ai", org: "Talent Network HQ", role: "Super Administrator", status: "Active" },
-  ])
+  const [usersList, setUsersList] = useState<
+    { id: string; name: string; email: string; org: string; role: string; status: "Active" | "Suspended" }[]
+  >([])
 
-  const toggleStatus = (id: string) => {
-    setUsersList(
-      usersList.map((u) =>
-        u.id === id ? { ...u, status: u.status === "Active" ? "Suspended" : "Active" } : u,
+  useEffect(() => {
+    const token = localStorage.getItem("tn-auth-token")
+    if (!token) return
+    let active = true
+    void fetch("/api/admin/users", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { users?: Array<{
+        id: string
+        fullName: string
+        email: string
+        role: string
+        isActive: boolean
+        organization?: { name: string } | null
+      }> } | null) => {
+        if (!active || !data?.users) return
+        setUsersList(
+          data.users.map((u) => ({
+            id: u.id,
+            name: u.fullName,
+            email: u.email,
+            org: u.organization?.name || (u.role === "CANDIDATE" ? "Candidate" : "MakersCorner HQ"),
+            role: u.role.replace(/_/g, " "),
+            status: u.isActive ? "Active" : "Suspended",
+          })),
+        )
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const toggleStatus = async (id: string) => {
+    const target = usersList.find((u) => u.id === id)
+    if (!target) return
+    const nextActive = target.status !== "Active"
+    const token = localStorage.getItem("tn-auth-token")
+    if (token) {
+      try {
+        const res = await fetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ isActive: nextActive }),
+        })
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+          setToast(errBody.error || "Failed to update user status")
+          return
+        }
+      } catch {
+        setToast("Network error updating user status")
+        return
+      }
+    }
+    setUsersList((prev) =>
+      prev.map((u) =>
+        u.id === id ? { ...u, status: nextActive ? "Active" : "Suspended" } : u,
       ),
     )
-    const target = usersList.find((u) => u.id === id)
-    setToast(`Updated access state for ${target?.name}`)
+    setToast(`${nextActive ? "Restored" : "Suspended"} access for ${target.name}`)
   }
 
   const filtered = usersList.filter(
@@ -233,14 +287,30 @@ export function AdminSecurityPage() {
 // 3. ADMIN AUDIT LOGS PAGE
 export function AdminAuditLogsPage() {
   const [toast, setToast] = useState("")
+  const [logs, setLogs] = useState<Array<{ id: string; actor: string; action: string; tenant: string; time: string; ip: string }>>([])
 
-  const logs = [
-    { id: "l-1", actor: "AI Screening Agent", action: "Parsed 14 resumes with candidate consent check", tenant: "Nexora Labs", time: "2 mins ago", ip: "10.0.4.12" },
-    { id: "l-2", actor: "Neha Kapoor (Recruiter)", action: "Released formal offer letter (₹34 LPA) to Priya Sharma", tenant: "Nexora Labs", time: "18 mins ago", ip: "49.207.210.45 (Bengaluru)" },
-    { id: "l-3", actor: "Priya Sharma (Candidate)", action: "Updated Stealth Mode visibility and added Razorpay to blocklist", tenant: "Candidate Portal", time: "42 mins ago", ip: "106.51.78.19 (Bengaluru)" },
-    { id: "l-4", actor: "Security Policy Agent", action: "Detected and blocked suspicious bulk scrape attempt on candidate directory", tenant: "Platform Core", time: "1 hour ago", ip: "185.220.101.5" },
-    { id: "l-5", actor: "SuperAdmin Root", action: "Provisioned new enterprise tenant workspace for Tata Digital", tenant: "Tata Sons", time: "3 hours ago", ip: "14.143.18.2 (Mumbai)" },
-  ]
+  useEffect(() => {
+    const token = localStorage.getItem("tn-auth-token")
+    if (!token) return
+    void fetch("/api/admin/audit-logs", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { logs?: Array<{ id: string; action: string; targetType: string; targetId: string; createdAt: string; metadata?: Record<string, unknown> }> } | null) => {
+        if (!Array.isArray(data?.logs)) return
+        setLogs(
+          data.logs.map((l) => ({
+            id: l.id,
+            actor: String(l.metadata?.actorEmail || l.metadata?.email || "System"),
+            action: `${l.action} (${l.targetType})`,
+            tenant: String(l.metadata?.orgName || l.targetId),
+            time: new Date(l.createdAt).toLocaleString("en-IN"),
+            ip: String(l.metadata?.ip || "—"),
+          })),
+        )
+      })
+      .catch(() => undefined)
+  }, [])
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -303,114 +373,147 @@ export function AdminAuditLogsPage() {
   )
 }
 
+interface PlatformIntegrationItem {
+  id: string
+  name: string
+  category: string
+  description: string
+  authType: string
+  status: "Available" | "Connected"
+  webhookUrl: string | null
+  apiKeyHint: string | null
+  syncCadence: string
+  lastSyncAt: string | null
+  eventsCount: number
+}
+
+function formatSyncTime(lastSyncAt: string | null, status: string) {
+  if (status !== "Connected" || !lastSyncAt) return "Not connected"
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(lastSyncAt).getTime()) / 1000))
+  if (diffSec < 60) return "Just now"
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} mins ago`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} hours ago`
+  return new Date(lastSyncAt).toLocaleDateString("en-IN")
+}
+
 // 4. ADMIN & RECRUITER INTEGRATIONS STUDIO
 export function AdminIntegrationsPage() {
+  const { token } = useAuth()
   const [toast, setToast] = useState("")
   const [query, setQuery] = useState("")
   const [category, setCategory] = useState("all")
-  const [configureModal, setConfigureModal] = useState<any | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [modalError, setModalError] = useState("")
+  const [configureModal, setConfigureModal] = useState<PlatformIntegrationItem | null>(null)
+  const [webhookUrl, setWebhookUrl] = useState("")
+  const [apiKey, setApiKey] = useState("")
+  const [syncCadence, setSyncCadence] = useState("Realtime Event Streaming (Webhook Push)")
+  const [integrationsList, setIntegrationsList] = useState<PlatformIntegrationItem[]>([])
 
-  const [integrationsList, setIntegrationsList] = useState([
-    {
-      id: "int-1",
-      name: "Darwinbox HRMS",
-      category: "hris",
-      desc: "Enterprise HRMS sync for employee master, requisitions & payroll",
-      status: "Connected",
-      authType: "OAuth 2.0 / MTLS",
-      lastSync: "4 mins ago",
-      events: "14.2k events/mo",
-    },
-    {
-      id: "int-2",
-      name: "Keka HR",
-      category: "hris",
-      desc: "Fast-growing Indian tech startup HR & attendance workflow sync",
-      status: "Connected",
-      authType: "API Key + Webhook",
-      lastSync: "12 mins ago",
-      events: "8.1k events/mo",
-    },
-    {
-      id: "int-3",
-      name: "RazorpayX Payroll",
-      category: "hris",
-      desc: "Direct candidate reimbursements, signing bonuses & statutory PF/ESIC",
-      status: "Connected",
-      authType: "Razorpay Connect",
-      lastSync: "1 hour ago",
-      events: "3.4k events/mo",
-    },
-    {
-      id: "int-4",
-      name: "WhatsApp Business API",
-      category: "messaging",
-      desc: "Meta verified Cloud API BSP connection for autonomous NVite campaigns",
-      status: "Connected",
-      authType: "Meta Graph API v20",
-      lastSync: "Realtime",
-      events: "48.9k msgs/mo",
-    },
-    {
-      id: "int-5",
-      name: "Slack Hiring Rooms",
-      category: "messaging",
-      desc: "Instant candidate submission alerts and 1-click recruiter approvals",
-      status: "Connected",
-      authType: "Slack Bot Token",
-      lastSync: "Realtime",
-      events: "1.2k alerts/mo",
-    },
-    {
-      id: "int-6",
-      name: "Google Workspace & Meet",
-      category: "calendar",
-      desc: "Automated panel calendar availability and video interview links",
-      status: "Connected",
-      authType: "Google Service Account",
-      lastSync: "Realtime",
-      events: "840 links/mo",
-    },
-    {
-      id: "int-7",
-      name: "Microsoft Teams & 365",
-      category: "calendar",
-      desc: "Outlook calendar scheduling and automated MS Teams room links",
-      status: "Available",
-      authType: "Azure AD App",
-      lastSync: "Not connected",
-      events: "0",
-    },
-    {
-      id: "int-8",
-      name: "HackerEarth Assessments",
-      category: "assessment",
-      desc: "Technical coding assessments, proctoring scores & report sync",
-      status: "Connected",
-      authType: "HackerEarth API",
-      lastSync: "2 hours ago",
-      events: "210 tests/mo",
-    },
-  ])
+  const loadIntegrations = async () => {
+    if (!token) return
+    setLoading(true)
+    try {
+      const res = await fetch("/api/admin/integrations", {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const data = await res.json()
+      if (res.ok && Array.isArray(data.integrations)) {
+        setIntegrationsList(data.integrations)
+      }
+    } catch {
+      setToast("Failed to load integrations from server")
+    } finally {
+      setLoading(false)
+    }
+  }
 
-  const toggleConnection = (id: string) => {
-    setIntegrationsList(
-      integrationsList.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              status: item.status === "Connected" ? "Available" : "Connected",
-              lastSync: item.status === "Connected" ? "Disconnected" : "Just now",
-            }
-          : item,
-      ),
-    )
-    const target = integrationsList.find((i) => i.id === id)
-    setToast(
-      target?.status === "Connected"
-        ? `Disconnected ${target.name}`
-        : `Connected & authenticated ${target?.name} securely!`,
-    )
+  useEffect(() => {
+    void loadIntegrations()
+  }, [token])
+
+  const openConfigModal = (item: PlatformIntegrationItem) => {
+    setConfigureModal(item)
+    setWebhookUrl(item.webhookUrl || `https://api.makerscorner.ai/v1/webhooks/${item.id}`)
+    setApiKey("")
+    setSyncCadence(item.syncCadence || "Realtime Event Streaming (Webhook Push)")
+    setModalError("")
+  }
+
+  const handleSaveAndConnect = async () => {
+    if (!configureModal || !token) return
+    if (apiKey.trim().length < 6 && !configureModal.apiKeyHint) {
+      setModalError("Please enter a valid API Key or OAuth Client Secret (minimum 6 characters) to connect.")
+      return
+    }
+    setSaving(true)
+    setModalError("")
+    try {
+      const res = await fetch(`/api/admin/integrations/${configureModal.id}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          webhookUrl,
+          apiKey: apiKey.trim() || undefined,
+          syncCadence,
+          connect: true,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        setModalError(data.error || "Failed to save integration credentials")
+        return
+      }
+      setIntegrationsList((prev) =>
+        prev.map((item) => (item.id === configureModal.id ? data.integration : item)),
+      )
+      setToast(`Connected & saved credentials for ${configureModal.name}`)
+      setConfigureModal(null)
+    } catch {
+      setModalError("Network error while saving integration")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDisconnect = async (item: PlatformIntegrationItem) => {
+    if (!token) return
+    try {
+      const res = await fetch(`/api/admin/integrations/${item.id}/disconnect`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const data = await res.json()
+      if (res.ok && data.integration) {
+        setIntegrationsList((prev) =>
+          prev.map((row) => (row.id === item.id ? data.integration : row)),
+        )
+        setToast(`Disconnected ${item.name}`)
+      }
+    } catch {
+      setToast(`Failed to disconnect ${item.name}`)
+    }
+  }
+
+  const handleGlobalSync = async () => {
+    if (!token) return
+    try {
+      const res = await fetch("/api/admin/integrations/sync", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const data = await res.json()
+      setToast(data.message || "Sync completed")
+      if (data.synced > 0) {
+        await loadIntegrations()
+      }
+    } catch {
+      setToast("Failed to trigger ecosystem sync")
+    }
   }
 
   const filtered = integrationsList.filter((item) => {
@@ -418,7 +521,7 @@ export function AdminIntegrationsPage() {
     if (
       query &&
       !item.name.toLowerCase().includes(query.toLowerCase()) &&
-      !item.desc.toLowerCase().includes(query.toLowerCase())
+      !item.description.toLowerCase().includes(query.toLowerCase())
     )
       return false
     return true
@@ -441,7 +544,7 @@ export function AdminIntegrationsPage() {
           </p>
         </div>
         <Button
-          onClick={() => setToast("Triggered global ecosystem sync across all 7 connected services")}
+          onClick={handleGlobalSync}
           className="text-xs bg-blue-600 hover:bg-blue-700 text-white"
         >
           <RefreshCw size={13} /> Trigger Global Sync
@@ -485,58 +588,67 @@ export function AdminIntegrationsPage() {
       </div>
 
       {/* Integrations Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {filtered.map((item) => (
-          <Card key={item.id} className="p-4 flex flex-col justify-between space-y-4 hover:border-blue-400 transition">
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center font-bold text-xs border border-blue-200">
-                    {item.name.substring(0, 2).toUpperCase()}
+      {loading ? (
+        <div className="text-xs text-gray-500 py-8 text-center">Loading integrations…</div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filtered.map((item) => (
+            <Card key={item.id} className="p-4 flex flex-col justify-between space-y-4 hover:border-blue-400 transition">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center font-bold text-xs border border-blue-200">
+                      {item.name.substring(0, 2).toUpperCase()}
+                    </div>
+                    <div>
+                      <strong className="text-sm text-gray-900 block font-bold">{item.name}</strong>
+                      <span className="text-[11px] text-gray-400">{item.authType}</span>
+                    </div>
                   </div>
-                  <div>
-                    <strong className="text-sm text-gray-900 block font-bold">{item.name}</strong>
-                    <span className="text-[11px] text-gray-400">{item.authType}</span>
-                  </div>
+                  <Badge tone={item.status === "Connected" ? "green" : "neutral"}>
+                    {item.status}
+                  </Badge>
                 </div>
-                <Badge tone={item.status === "Connected" ? "green" : "neutral"}>
-                  {item.status}
-                </Badge>
+
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  {item.description}
+                </p>
               </div>
 
-              <p className="text-xs text-gray-600 leading-relaxed">
-                {item.desc}
-              </p>
-            </div>
+              <div className="pt-3 border-t border-gray-100 flex items-center justify-between text-xs">
+                <span className="text-gray-400 text-[11px]">
+                  Sync: <strong className="text-gray-700">{formatSyncTime(item.lastSyncAt, item.status)}</strong>
+                </span>
 
-            <div className="pt-3 border-t border-gray-100 flex items-center justify-between text-xs">
-              <span className="text-gray-400 text-[11px]">
-                Sync: <strong className="text-gray-700">{item.lastSync}</strong>
-              </span>
-
-              <div className="flex items-center gap-1.5">
-                <Button
-                  variant="secondary"
-                  className="h-7 text-xs px-2"
-                  onClick={() => setConfigureModal(item)}
-                >
-                  Configure
-                </Button>
-                <Button
-                  className={`h-7 text-xs px-2.5 ${
-                    item.status === "Connected"
-                      ? "bg-gray-100 text-rose-600 hover:bg-rose-50"
-                      : "bg-blue-600 text-white hover:bg-blue-700"
-                  }`}
-                  onClick={() => toggleConnection(item.id)}
-                >
-                  {item.status === "Connected" ? "Disconnect" : "Connect"}
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    className="h-7 text-xs px-2"
+                    onClick={() => openConfigModal(item)}
+                  >
+                    Configure
+                  </Button>
+                  {item.status === "Connected" ? (
+                    <Button
+                      className="h-7 text-xs px-2.5 bg-gray-100 text-rose-600 hover:bg-rose-50"
+                      onClick={() => handleDisconnect(item)}
+                    >
+                      Disconnect
+                    </Button>
+                  ) : (
+                    <Button
+                      className="h-7 text-xs px-2.5 bg-blue-600 text-white hover:bg-blue-700"
+                      onClick={() => openConfigModal(item)}
+                    >
+                      Connect
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          </Card>
-        ))}
-      </div>
+            </Card>
+          ))}
+        </div>
+      )}
 
       {/* CONFIGURE INTEGRATION MODAL */}
       {configureModal && (
@@ -546,25 +658,26 @@ export function AdminIntegrationsPage() {
           title={`Configure ${configureModal.name} Integration`}
           footer={
             <>
-              <Button variant="secondary" onClick={() => setConfigureModal(null)}>
+              <Button variant="secondary" onClick={() => setConfigureModal(null)} disabled={saving}>
                 Cancel
               </Button>
-              <Button
-                onClick={() => {
-                  setConfigureModal(null)
-                  setToast(`Saved configuration and rotated credentials for ${configureModal.name}`)
-                }}
-              >
-                Save Credentials
+              <Button onClick={handleSaveAndConnect} disabled={saving}>
+                {saving ? "Saving…" : configureModal.status === "Connected" ? "Save Credentials" : "Save & Connect"}
               </Button>
             </>
           }
         >
           <div className="space-y-4 text-xs text-gray-700">
+            {modalError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-medium">
+                {modalError}
+              </div>
+            )}
             <div>
               <span className="font-bold text-gray-800 block mb-1">Webhook Endpoint URL</span>
               <Input
-                defaultValue={`https://api.talentnetwork.ai/v1/webhooks/${configureModal.id}`}
+                value={webhookUrl}
+                onChange={(e) => setWebhookUrl(e.target.value)}
                 className="text-xs font-mono bg-gray-50"
               />
             </div>
@@ -572,16 +685,22 @@ export function AdminIntegrationsPage() {
               <span className="font-bold text-gray-800 block mb-1">OAuth Client ID / API Key</span>
               <Input
                 type="password"
-                defaultValue="tn_live_sk_94820194857201928374"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={
+                  configureModal.apiKeyHint
+                    ? `Saved (${configureModal.apiKeyHint}) — enter new key to rotate`
+                    : "Enter API key or OAuth secret…"
+                }
                 className="text-xs font-mono"
               />
             </div>
             <div>
               <span className="font-bold text-gray-800 block mb-1">Sync Cadence</span>
-              <Select defaultValue="Realtime Event Streaming">
-                <option>Realtime Event Streaming (Webhook Push)</option>
-                <option>Hourly Batch Synchronization</option>
-                <option>Daily 12:00 AM Reconciliation</option>
+              <Select value={syncCadence} onChange={(e) => setSyncCadence(e.target.value)}>
+                <option value="Realtime Event Streaming (Webhook Push)">Realtime Event Streaming (Webhook Push)</option>
+                <option value="Hourly Batch Synchronization">Hourly Batch Synchronization</option>
+                <option value="Daily 12:00 AM Reconciliation">Daily 12:00 AM Reconciliation</option>
               </Select>
             </div>
           </div>
@@ -599,26 +718,84 @@ export function AdminIntegrationsPage() {
 }
 
 // 5. RECRUITMENT & PLATFORM ANALYTICS OPERATING PAGE
+interface AnalyticsResponse {
+  timeframe: string
+  kpis: {
+    avgTimeToHireDays: number | null
+    offerAcceptanceRate: number | null
+    totalJobs: number
+    activeJobs: number
+    totalApplications: number
+    avgAiScore: number | null
+    totalOffers: number
+    acceptedOffers: number
+    totalInterviews: number
+    totalResumes: number
+    totalCandidates: number
+    totalOrganizations: number
+  }
+  funnel: { stage: string; count: number }[]
+  locations: { city: string; jobs: number; applications: number; hires: number }[]
+  agentActivity: {
+    jobsCreated: number
+    resumesParsed: number
+    sourcedEmails: number
+    interviewsScheduled: number
+  }
+}
+
 export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
+  const { token } = useAuth()
   const [timeframe, setTimeframe] = useState("Last 30 Days")
   const [toast, setToast] = useState("")
+  const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null)
+  const [loading, setLoading] = useState(true)
 
-  const funnelData = [
-    { stage: "Sourced", count: 12450, prev: 8200 },
-    { stage: "AI Screened", count: 2840, prev: 1940 },
-    { stage: "Shortlisted", count: 840, prev: 520 },
-    { stage: "Interviewed", count: 312, prev: 180 },
-    { stage: "Offer Released", count: 94, prev: 52 },
-    { stage: "Joined", count: 82, prev: 42 },
-  ]
+  useEffect(() => {
+    if (!token) {
+      setLoading(false)
+      return
+    }
+    let active = true
+    setLoading(true)
+    const tfParam =
+      timeframe === "Year to Date (FY26)"
+        ? "year"
+        : timeframe === "Quarter to Date (Q4)"
+          ? "quarter"
+          : "30d"
 
-  const corridorData = [
-    { city: "Bengaluru", hires: 42, pct: "51%", avgCTC: "₹34 LPA" },
-    { city: "Mumbai (BKC/Powai)", hires: 18, pct: "22%", avgCTC: "₹28 LPA" },
-    { city: "Delhi NCR (Gurugram)", hires: 12, pct: "15%", avgCTC: "₹26 LPA" },
-    { city: "Hyderabad (HITEC)", hires: 6, pct: "7%", avgCTC: "₹24 LPA" },
-    { city: "Pune (Hinjawadi)", hires: 4, pct: "5%", avgCTC: "₹22 LPA" },
+    void (async () => {
+      try {
+        const res = await fetch(`/api/admin/analytics?timeframe=${tfParam}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = (await res.json()) as AnalyticsResponse
+        if (active) setAnalytics(data)
+      } catch {
+        // ignore network error
+      } finally {
+        if (active) setLoading(false)
+      }
+    })()
+
+    return () => {
+      active = false
+    }
+  }, [token, timeframe])
+
+  const kpis = analytics?.kpis
+  const funnelData = analytics?.funnel ?? [
+    { stage: "Applied", count: 0 },
+    { stage: "AI Screened", count: 0 },
+    { stage: "Shortlisted", count: 0 },
+    { stage: "Interviewed", count: 0 },
+    { stage: "Offer Released", count: 0 },
+    { stage: "Joined", count: 0 },
   ]
+  const corridorData = analytics?.locations ?? []
+  const activity = analytics?.agentActivity
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -627,14 +804,14 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
         <div>
           <div className="flex items-center gap-2 flex-wrap">
             <span className="eyebrow text-blue-700">Talent Intelligence</span>
-            <Badge tone="purple">Predictive Analytics Engine</Badge>
+            <Badge tone="purple">Live PostgreSQL Telemetry</Badge>
             <Badge tone="green">DPDPA 2023 Verified</Badge>
           </div>
           <h1 className="text-2xl font-extrabold text-gray-900 mt-1">
             {portal === "admin" ? "Platform-Wide Recruitment Analytics" : "Executive Hiring & Funnel Analytics"}
           </h1>
           <p className="text-xs text-gray-600 mt-0.5">
-            Real-time telemetry across time-to-hire, funnel velocity, Indian tech corridors, and autonomous agent ROI.
+            Real-time metrics calculated directly from database jobs, candidates, applications, interviews, and offers.
           </p>
         </div>
 
@@ -651,7 +828,21 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
           <Button
             variant="secondary"
             className="text-xs h-8"
-            onClick={() => setToast("Exported executive analytics summary to CSV")}
+            onClick={() => {
+              const rows = [
+                ["Stage", "Count"],
+                ...funnelData.map((f) => [f.stage, String(f.count)]),
+              ]
+              const csv = rows.map((r) => r.join(",")).join("\n")
+              const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement("a")
+              a.href = url
+              a.download = "recruitment-analytics.csv"
+              a.click()
+              URL.revokeObjectURL(url)
+              setToast("Exported live analytics summary to CSV")
+            }}
           >
             <Download size={13} /> Export Report
           </Button>
@@ -662,30 +853,42 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         <Card className="p-4 border-l-4 border-l-blue-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Average Time-to-Hire</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">18.2 Days</strong>
-          <span className="text-xs text-emerald-600 font-bold mt-1 flex items-center gap-1">
-            <TrendingDown size={14} /> 42% faster than Indian average (45d)
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+            {loading ? "…" : kpis?.avgTimeToHireDays != null ? `${kpis.avgTimeToHireDays} Days` : "—"}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 flex items-center gap-1">
+            <TrendingDown size={14} /> {kpis?.avgTimeToHireDays != null ? "Based on joined candidates" : "No joined hires in period"}
           </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Offer Acceptance Rate</span>
-          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">86.4%</strong>
-          <span className="text-xs text-emerald-600 font-bold mt-1 flex items-center gap-1">
-            <TrendingUp size={14} /> +14.8% over Q3 baseline
+          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">
+            {loading ? "…" : kpis?.offerAcceptanceRate != null ? `${kpis.offerAcceptanceRate}%` : "—"}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 flex items-center gap-1">
+            <TrendingUp size={14} /> {kpis ? `${kpis.acceptedOffers} accepted of ${kpis.totalOffers} offers` : "No offers yet"}
           </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
-          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Agency Spend Saved</span>
-          <strong className="text-2xl font-extrabold text-emerald-700 mt-1 block">₹14.8 Lakhs</strong>
-          <span className="text-xs text-gray-500 mt-1 block">Across 18 closed tech requisitions</span>
+          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Active Jobs & Pipeline</span>
+          <strong className="text-2xl font-extrabold text-emerald-700 mt-1 block">
+            {loading ? "…" : `${kpis?.activeJobs ?? 0} Active`}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 block">
+            {kpis ? `${kpis.totalJobs} total jobs · ${kpis.totalApplications} applications` : "—"}
+          </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
-          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">AI Screening Precision</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">94.2%</strong>
-          <span className="text-xs text-gray-500 mt-1 block">Recruiter acceptance on shortlists</span>
+          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Avg AI Match Score</span>
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+            {loading ? "…" : kpis?.avgAiScore != null ? `${kpis.avgAiScore}%` : "—"}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 block">
+            {kpis ? `${kpis.totalCandidates} candidates · ${kpis.totalOrganizations} orgs` : "—"}
+          </span>
         </Card>
       </div>
 
@@ -696,9 +899,9 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
           <div className="flex items-center justify-between border-b border-gray-100 pb-3">
             <div>
               <strong className="text-sm font-bold text-gray-900 block">Sourcing to Joining Velocity Funnel</strong>
-              <span className="text-xs text-gray-500">Candidate progression from Resdex sourcing to final onboarding</span>
+              <span className="text-xs text-gray-500">Live candidate progression across database pipeline stages</span>
             </div>
-            <Badge tone="blue">Autonomous Agentic Tracking</Badge>
+            <Badge tone="blue">Live DB Funnel</Badge>
           </div>
 
           <div className="h-64">
@@ -706,7 +909,7 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
               <BarChart data={funnelData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f0f0f0" />
                 <XAxis dataKey="stage" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} />
+                <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
                 <Tooltip />
                 <Bar dataKey="count" fill="#2563eb" radius={[6, 6, 0, 0]} name="Candidates" />
               </BarChart>
@@ -714,63 +917,69 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
           </div>
         </Card>
 
-        {/* Indian Tech Corridors (5 cols) */}
+        {/* Hiring Locations (5 cols) */}
         <Card className="lg:col-span-5 p-5 space-y-4">
           <div className="flex items-center justify-between border-b border-gray-100 pb-3">
             <div>
-              <strong className="text-sm font-bold text-gray-900 block">Indian Tech Hub Hiring Distribution</strong>
-              <span className="text-xs text-gray-500">Joined talent by metropolitan ecosystem</span>
+              <strong className="text-sm font-bold text-gray-900 block">Hiring Distribution by Location</strong>
+              <span className="text-xs text-gray-500">Real job requisitions & applications grouped by city</span>
             </div>
-            <Badge tone="purple">Top Metro Hubs</Badge>
+            <Badge tone="purple">Database Locations</Badge>
           </div>
 
           <div className="divide-y divide-gray-100 text-xs">
-            {corridorData.map((c) => (
-              <div key={c.city} className="py-2.5 flex items-center justify-between">
-                <div>
-                  <strong className="text-gray-900 block">{c.city}</strong>
-                  <span className="text-[11px] text-gray-400">Benchmark Avg: {c.avgCTC}</span>
-                </div>
-                <div className="text-right">
-                  <span className="font-bold text-blue-700 block">{c.hires} Hires</span>
-                  <span className="text-[11px] text-gray-500">{c.pct} share</span>
-                </div>
+            {corridorData.length === 0 ? (
+              <div className="py-8 text-center text-gray-500">
+                No jobs or location data recorded in the database yet.
               </div>
-            ))}
+            ) : (
+              corridorData.map((c) => (
+                <div key={c.city} className="py-2.5 flex items-center justify-between">
+                  <div>
+                    <strong className="text-gray-900 block">{c.city}</strong>
+                    <span className="text-[11px] text-gray-400">{c.jobs} job{c.jobs === 1 ? "" : "s"}</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="font-bold text-blue-700 block">{c.applications} Applications</span>
+                    <span className="text-[11px] text-gray-500">{c.hires} Hires</span>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </Card>
       </div>
 
-      {/* Autonomous AI Agents Efficiency Matrix */}
+      {/* Platform Activity Matrix */}
       <Card className="p-5 space-y-3">
         <div className="flex items-center justify-between border-b border-gray-100 pb-3">
           <div>
-            <strong className="text-sm font-bold text-gray-900 block">Autonomous AI Agent Workload & Output</strong>
-            <span className="text-xs text-gray-500">Hours saved and automated decision volume across the 10 specialized agents</span>
+            <strong className="text-sm font-bold text-gray-900 block">Platform & AI Activity Summary</strong>
+            <span className="text-xs text-gray-500">Actual counts recorded in PostgreSQL for the selected timeframe</span>
           </div>
-          <Badge tone="green">All 10 Agents Healthy</Badge>
+          <Badge tone="green">Real-Time Counts</Badge>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
           <div className="p-3 bg-gray-50 rounded-xl border border-gray-200">
-            <span className="font-bold text-gray-900 block">Job Creation Agent</span>
-            <div className="mt-1 text-gray-600">48 JDs generated with Indian salary benchmarks</div>
-            <strong className="text-blue-700 block mt-2">128 Recruiter Hours Saved</strong>
+            <span className="font-bold text-gray-900 block">Jobs Created</span>
+            <div className="mt-1 text-gray-600">Total requisitions in scope</div>
+            <strong className="text-blue-700 block mt-2">{activity?.jobsCreated ?? 0} Jobs</strong>
           </div>
           <div className="p-3 bg-gray-50 rounded-xl border border-gray-200">
-            <span className="font-bold text-gray-900 block">Resume Intelligence Agent</span>
-            <div className="mt-1 text-gray-600">8,420 Indian resumes parsed & normalized</div>
-            <strong className="text-purple-700 block mt-2">1.4s Average Latency</strong>
+            <span className="font-bold text-gray-900 block">Resumes Parsed</span>
+            <div className="mt-1 text-gray-600">Resume versions stored in period</div>
+            <strong className="text-purple-700 block mt-2">{activity?.resumesParsed ?? 0} Resumes</strong>
           </div>
           <div className="p-3 bg-gray-50 rounded-xl border border-gray-200">
-            <span className="font-bold text-gray-900 block">NVite Sourcing Agent</span>
-            <div className="mt-1 text-gray-600">1,840 personalized WhatsApp sequences sent</div>
-            <strong className="text-emerald-700 block mt-2">86.2% Open Velocity</strong>
+            <span className="font-bold text-gray-900 block">Sourced Emails</span>
+            <div className="mt-1 text-gray-600">Inbound/IMAP sourced profiles</div>
+            <strong className="text-emerald-700 block mt-2">{activity?.sourcedEmails ?? 0} Emails</strong>
           </div>
           <div className="p-3 bg-gray-50 rounded-xl border border-gray-200">
-            <span className="font-bold text-gray-900 block">Fraud & Moonlighting Agent</span>
-            <div className="mt-1 text-gray-600">14 duplicate profiles & dual-employment alerts</div>
-            <strong className="text-rose-700 block mt-2">100% Risk Avoidance</strong>
+            <span className="font-bold text-gray-900 block">Interviews Scheduled</span>
+            <div className="mt-1 text-gray-600">Interviews logged in period</div>
+            <strong className="text-rose-700 block mt-2">{activity?.interviewsScheduled ?? 0} Interviews</strong>
           </div>
         </div>
       </Card>

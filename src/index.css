@@ -80,7 +80,7 @@
 .input { width: 100%; height: 42px; padding: 0 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 10px; outline: 0; font-size: 14px; transition: border-color .15s ease, box-shadow .15s ease; }
 .input:focus, .textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
 .input::placeholder, .textarea::placeholder { color: var(--faint); }
-select.input { appearance: auto; }
+select.input { appearance: auto; line-height: 40px; padding-top: 0; padding-bottom: 0; }
 .textarea { width: 100%; min-height: 132px; padding: 12px 14px; resize: vertical; color: var(--ink); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 10px; outline: 0; font-size: 14px; line-height: 1.6; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); transition: box-shadow .2s ease, border-color .2s ease; }
 .clickable-card { cursor: pointer; transition: transform .18s cubic-bezier(0.16, 1, 0.3, 1), box-shadow .18s ease, border-color .18s ease; }
@@ -840,6 +840,7 @@ dt { color: var(--muted); } dd { margin: 0; font-weight: 600; color: var(--ink);
 .ux-arch-callout kbd { padding: 1px 5px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border-strong); font-size: 11px; }
 
 .empty-state { min-height: 320px; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px; text-align: center; }.empty-icon { width: 46px; height: 46px; display: flex; align-items: center; justify-content: center; border-radius: 11px; color: var(--primary); background: var(--primary-soft); }.empty-state h3 { margin: 12px 0 5px; font-size: 16px; }.empty-state p { max-width: 400px; margin: 0 0 15px; color: var(--muted); font-size: 13px; }
+.mobile-bottom-dock { display: none; }
 
 @media (max-width: 1180px) {
   .chat-shell { grid-template-columns: 270px 1fr; }.chat-context { display: none; }

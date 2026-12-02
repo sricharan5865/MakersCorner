@@ -25,10 +25,7 @@ export function CandidateSettingsPage() {
   const [allowSalaryBenchmarking, setAllowSalaryBenchmarking] = useState(true)
 
   // Blocked Employers List (e.g. current employer)
-  const [blockedCompanies, setBlockedCompanies] = useState([
-    "Razorpay Software Private Limited (Current Employer)",
-    "Razorpay Payments Services",
-  ])
+  const [blockedCompanies, setBlockedCompanies] = useState<string[]>([])
   const [newBlockCompany, setNewBlockCompany] = useState("")
 
   // Profile visibility
@@ -87,7 +84,7 @@ export function CandidateSettingsPage() {
         </div>
 
         <p className="text-xs text-gray-600 leading-relaxed">
-          Choose how verified recruiters discover your qualifications across the Talent Network.
+          Choose how verified recruiters discover your qualifications across the MakersCorner.
         </p>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
@@ -141,6 +138,11 @@ export function CandidateSettingsPage() {
         </div>
 
         <div className="space-y-2">
+          {blockedCompanies.length === 0 && (
+            <p className="text-xs text-gray-500">
+              No employers blocked yet. Add your current employer to stay hidden from them.
+            </p>
+          )}
           {blockedCompanies.map((comp, idx) => (
             <div
               key={idx}

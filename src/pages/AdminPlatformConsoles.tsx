@@ -1,0 +1,852 @@
+import { useEffect, useState } from "react"
+import { useAuth } from "../context/AuthContext"
+import {
+  Building2,
+  CheckCircle2,
+  Globe,
+  Pencil,
+  Plus,
+  Search,
+  Settings,
+  ShieldCheck,
+  Trash2,
+  WalletCards,
+} from "lucide-react"
+import {
+  Badge,
+  Button,
+  Card,
+  Input,
+  Modal,
+  Progress,
+  Select,
+} from "../components/ui"
+
+interface TenantOrg {
+  id: string
+  name: string
+  industry: string
+  plan: "Enterprise" | "Scale" | "Growth"
+  seatsUsed: number
+  seatsTotal: number
+  creditsUsed: number
+  creditsCap: number
+  jobsCount: number
+  arr: string
+  status: "Pending Approval" | "Active" | "Trial" | "Suspended"
+  region: string
+  createdAt?: string
+  requesterName?: string
+  requesterEmail?: string
+  users: { id: string; fullName: string; email: string; role: string }[]
+}
+
+interface ApiOrganization {
+  id: string
+  name: string
+  industry?: string | null
+  plan?: string | null
+  seatsUsed?: number | null
+  seatsTotal?: number | null
+  creditsUsed?: number | null
+  creditsCap?: number | null
+  status?: string | null
+  region?: string | null
+  createdAt?: string | null
+  users?: { id: string; fullName: string; email: string; role: string }[]
+  _count?: { users: number; jobs: number }
+}
+
+function mapOrgPlan(plan?: string | null): TenantOrg["plan"] {
+  const p = (plan || "SCALE").toUpperCase()
+  if (p === "ENTERPRISE") return "Enterprise"
+  if (p === "GROWTH") return "Growth"
+  return "Scale"
+}
+
+function mapOrgStatus(status?: string | null): TenantOrg["status"] {
+  const s = (status || "ACTIVE").toUpperCase()
+  if (s === "PENDING_APPROVAL") return "Pending Approval"
+  if (s === "TRIAL") return "Trial"
+  if (s === "SUSPENDED") return "Suspended"
+  return "Active"
+}
+
+function mapOrgStatusToApi(status: TenantOrg["status"]): string {
+  if (status === "Pending Approval") return "PENDING_APPROVAL"
+  if (status === "Trial") return "TRIAL"
+  if (status === "Suspended") return "SUSPENDED"
+  return "ACTIVE"
+}
+
+function mapApiOrganization(org: ApiOrganization): TenantOrg {
+  const plan = mapOrgPlan(org.plan)
+  const firstUser = org.users?.[0]
+  return {
+    id: org.id,
+    name: org.name,
+    industry: org.industry || "Technology",
+    plan,
+    seatsUsed: org._count?.users ?? org.seatsUsed ?? 0,
+    seatsTotal: org.seatsTotal ?? 50,
+    creditsUsed: org.creditsUsed ?? 0,
+    creditsCap: org.creditsCap ?? 10000,
+    jobsCount: org._count?.jobs ?? 0,
+    arr: "—",
+    status: mapOrgStatus(org.status),
+    region: org.region || "ap-south-1",
+    createdAt: org.createdAt ?? undefined,
+    requesterName: firstUser?.fullName,
+    requesterEmail: firstUser?.email,
+    users: org.users ?? [],
+  }
+}
+
+const initialTenants: TenantOrg[] = []
+
+export function AdminOrganizationsPage() {
+  const { user, token } = useAuth()
+  const [tenants, setTenants] = useState<TenantOrg[]>(initialTenants)
+  const [search, setSearch] = useState("")
+  const [provisionOpen, setProvisionOpen] = useState(false)
+  const [newName, setNewName] = useState("")
+  const [newIndustry, setNewIndustry] = useState("Technology")
+  const [newPlan, setNewPlan] = useState<TenantOrg["plan"]>("Enterprise")
+  const [newSeats, setNewSeats] = useState("50")
+  const [newAdminName, setNewAdminName] = useState("")
+  const [newAdminEmail, setNewAdminEmail] = useState("")
+  const [newAdminPassword, setNewAdminPassword] = useState("")
+  const [actionError, setActionError] = useState("")
+
+  useEffect(() => {
+    if (!token || token.startsWith("demo-local-") || user?.role !== "SUPER_ADMIN") return
+    let active = true
+    void (async () => {
+      try {
+        const res = await fetch("/api/admin/organizations", {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = (await res.json()) as { organizations?: ApiOrganization[] }
+        if (!active || !Array.isArray(data.organizations)) return
+        setTenants(data.organizations.map(mapApiOrganization))
+      } catch {
+        // ignore network errors
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [token, user?.role])
+
+  const handleDecision = async (orgId: string, decision: "approve" | "reject") => {
+    if (!token) return
+    setActionError("")
+    try {
+      const res = await fetch(`/api/admin/organizations/${encodeURIComponent(orgId)}/${decision}`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setActionError(body.error || `Failed to ${decision} organization (HTTP ${res.status})`)
+        return
+      }
+      setTenants((prev) =>
+        prev.map((t) =>
+          t.id === orgId
+            ? { ...t, status: decision === "approve" ? "Active" : "Suspended" }
+            : t,
+        ),
+      )
+    } catch {
+      setActionError(`Network error while attempting to ${decision} organization.`)
+    }
+  }
+
+  const [deletingOrgId, setDeletingOrgId] = useState<string | null>(null)
+  const [editingOrg, setEditingOrg] = useState<TenantOrg | null>(null)
+  const [editName, setEditName] = useState("")
+  const [editIndustry, setEditIndustry] = useState("")
+  const [editPlan, setEditPlan] = useState<TenantOrg["plan"]>("Scale")
+  const [editStatus, setEditStatus] = useState<TenantOrg["status"]>("Active")
+  const [editRegion, setEditRegion] = useState("ap-south-1")
+  const [editSeatsTotal, setEditSeatsTotal] = useState("50")
+  const [editCreditsCap, setEditCreditsCap] = useState("10000")
+  const [savingEdit, setSavingEdit] = useState(false)
+
+  const openEditOrganization = (org: TenantOrg) => {
+    setEditingOrg(org)
+    setEditName(org.name)
+    setEditIndustry(org.industry)
+    setEditPlan(org.plan)
+    setEditStatus(org.status)
+    setEditRegion(org.region)
+    setEditSeatsTotal(String(org.seatsTotal))
+    setEditCreditsCap(String(org.creditsCap))
+    setActionError("")
+  }
+
+  const handleSaveOrganization = async () => {
+    if (!editingOrg || !token || !editName.trim()) return
+    setActionError("")
+    setSavingEdit(true)
+    try {
+      const res = await fetch(`/api/admin/organizations/${encodeURIComponent(editingOrg.id)}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: editName.trim(),
+          industry: editIndustry.trim() || "Technology",
+          plan: editPlan.toUpperCase(),
+          status: mapOrgStatusToApi(editStatus),
+          region: editRegion.trim() || "ap-south-1",
+          seatsTotal: Math.max(1, Number(editSeatsTotal) || 50),
+          creditsCap: Math.max(0, Number(editCreditsCap) || 0),
+        }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setActionError(body.error || `Failed to update organization (HTTP ${res.status})`)
+        return
+      }
+      const data = (await res.json()) as { organization?: ApiOrganization }
+      if (data.organization) {
+        const mapped = mapApiOrganization(data.organization)
+        setTenants((prev) => prev.map((t) => (t.id === mapped.id ? mapped : t)))
+      }
+      setEditingOrg(null)
+    } catch {
+      setActionError("Network error while updating organization.")
+    } finally {
+      setSavingEdit(false)
+    }
+  }
+
+  const handleDeleteOrganization = async (orgId: string, orgName: string) => {
+    if (!token) return
+    if (!window.confirm(`Delete organization "${orgName}"? This will permanently remove the tenant and its workspace data.`)) {
+      return
+    }
+    setActionError("")
+    setDeletingOrgId(orgId)
+    try {
+      const res = await fetch(`/api/admin/organizations/${encodeURIComponent(orgId)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setActionError(body.error || `Failed to delete organization (HTTP ${res.status})`)
+        return
+      }
+      setTenants((prev) => prev.filter((t) => t.id !== orgId))
+    } catch {
+      setActionError("Network error while attempting to delete organization.")
+    } finally {
+      setDeletingOrgId(null)
+    }
+  }
+
+  const enterpriseTenants = tenants.filter(
+    (t) => t.plan === "Enterprise" && t.name.trim().toUpperCase() !== "IST",
+  )
+
+  const pendingRequests = enterpriseTenants.filter((t) => t.status === "Pending Approval")
+
+  const filtered = enterpriseTenants.filter((t) => {
+    const qOk = t.name.toLowerCase().includes(search.toLowerCase()) || t.industry.toLowerCase().includes(search.toLowerCase())
+    return qOk
+  })
+
+  return (
+    <div className="space-y-6">
+      <div className="page-header">
+        <div>
+          <span className="eyebrow">Platform Core · Multi-Tenant Directory</span>
+          <h1>Enterprise Organizations ({enterpriseTenants.length} {enterpriseTenants.length === 1 ? "Tenant" : "Tenants"})</h1>
+          <p>Provision enterprise tenants, approve employer signup requests, and manage workspace status.</p>
+        </div>
+        <Button onClick={() => setProvisionOpen(true)}>
+          <Plus size={16} /> Provision Organization
+        </Button>
+      </div>
+
+      {actionError && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs flex items-center justify-between">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError("")} className="font-bold">×</button>
+        </div>
+      )}
+
+      {pendingRequests.length > 0 && (
+        <Card className="p-4 border-l-4 border-l-amber-500 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-bold">Pending Employer Approval Requests</h2>
+              <p className="text-xs text-gray-500">
+                Approve organizations below to grant them access to the Employer workspace.
+              </p>
+            </div>
+            <Badge tone="amber">{pendingRequests.length} Pending</Badge>
+          </div>
+          <div className="space-y-2.5">
+            {pendingRequests.map((reqOrg) => (
+              <div
+                key={reqOrg.id}
+                className="p-3 rounded-xl border border-amber-200 bg-amber-50/40 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div>
+                  <strong className="block text-sm">{reqOrg.name}</strong>
+                  <small className="text-xs text-gray-600">
+                    Requested by {reqOrg.requesterName || "Employer Admin"}{" "}
+                    {reqOrg.requesterEmail ? `(${reqOrg.requesterEmail})` : ""}
+                  </small>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    onClick={() => void handleDecision(reqOrg.id, "reject")}
+                  >
+                    Reject
+                  </Button>
+                  <Button onClick={() => void handleDecision(reqOrg.id, "approve")}>
+                    Approve Employer
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Card className="p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="w-72">
+          <Input
+            placeholder="Search organization or industry..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <div className="flex gap-2">
+          <Badge tone="purple">Enterprise Only</Badge>
+        </div>
+      </Card>
+
+      <div className="grid gap-3">
+        {filtered.map((org) => {
+          const pct = Math.round((org.seatsUsed / org.seatsTotal) * 100)
+          return (
+            <Card key={org.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-[240px]">
+                <span className="company-logo"><Building2 size={18} /></span>
+                <div>
+                  <strong className="block text-sm">{org.name}</strong>
+                  <small className="text-xs text-gray-500">
+                    {org.industry} · {org.region}
+                  </small>
+                  {org.requesterEmail && (
+                    <small className="block text-xs text-gray-500">
+                      Admin: {org.requesterName || "Owner"} ({org.requesterEmail})
+                    </small>
+                  )}
+                </div>
+              </div>
+              <Badge tone={org.plan === "Enterprise" ? "purple" : org.plan === "Scale" ? "blue" : "neutral"}>
+                {org.plan}
+              </Badge>
+              <div className="w-44">
+                <div className="flex justify-between text-xs mb-1">
+                  <span>Seats: {org.seatsUsed}/{org.seatsTotal}</span>
+                  <strong>{pct}%</strong>
+                </div>
+                <Progress value={pct} tone={pct > 85 ? "purple" : "blue"} />
+              </div>
+              <div className="text-xs text-gray-600 min-w-[140px]">
+                <div>Credits: <strong>{org.creditsUsed.toLocaleString()}</strong> / {org.creditsCap.toLocaleString()}</div>
+                <div>Open Jobs: <strong>{org.jobsCount}</strong></div>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="text-right mr-1">
+                  <strong className="block text-sm">
+                    {org.arr === "—" ? "ARR not recorded" : `${org.arr} ARR`}
+                  </strong>
+                  <Badge tone={org.status === "Active" ? "green" : "amber"}>{org.status}</Badge>
+                </div>
+                <Button
+                  variant="secondary"
+                  onClick={() => openEditOrganization(org)}
+                >
+                  <Pencil size={14} /> Edit
+                </Button>
+                <Button
+                  variant="danger"
+                  disabled={deletingOrgId === org.id}
+                  onClick={() => handleDeleteOrganization(org.id, org.name)}
+                >
+                  <Trash2 size={14} /> {deletingOrgId === org.id ? "Deleting…" : "Delete"}
+                </Button>
+              </div>
+            </Card>
+          )
+        })}
+      </div>
+
+      <Modal
+        open={provisionOpen}
+        onClose={() => setProvisionOpen(false)}
+        title="Provision New Tenant Organization"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setProvisionOpen(false)}>Cancel</Button>
+            <Button
+              onClick={async () => {
+                if (!newName.trim() || !token) return
+                setActionError("")
+                try {
+                  const res = await fetch("/api/admin/organizations", {
+                    method: "POST",
+                    headers: {
+                      "Content-Type": "application/json",
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      name: newName.trim(),
+                      industry: newIndustry.trim() || "Technology",
+                      plan: newPlan.toUpperCase(),
+                      seatsTotal: Math.max(1, Number(newSeats) || 50),
+                      ...(newAdminEmail.trim() && newAdminPassword
+                        ? {
+                            adminName: newAdminName.trim() || undefined,
+                            adminEmail: newAdminEmail.trim(),
+                            adminPassword: newAdminPassword,
+                          }
+                        : {}),
+                    }),
+                  })
+                  if (!res.ok) {
+                    const body = (await res.json().catch(() => ({}))) as { error?: string }
+                    setActionError(body.error || "Failed to provision organization")
+                    return
+                  }
+                  const data = (await res.json()) as { organization?: ApiOrganization }
+                  const org = data.organization
+                  if (org) {
+                    setTenants((prev) => [mapApiOrganization(org), ...prev])
+                  }
+                  setNewName("")
+                  setNewAdminName("")
+                  setNewAdminEmail("")
+                  setNewAdminPassword("")
+                  setProvisionOpen(false)
+                } catch {
+                  setActionError("Network error while provisioning organization.")
+                }
+              }}
+            >
+              Create Tenant
+            </Button>
+          </>
+        }
+      >
+        <div className="form-grid">
+          <label className="span-2">
+            Organization Name
+            <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="e.g. Horizon AI Systems" />
+          </label>
+          <label>
+            Industry
+            <Input value={newIndustry} onChange={(e) => setNewIndustry(e.target.value)} />
+          </label>
+          <label>
+            Plan Tier
+            <Select value={newPlan} onChange={(e) => setNewPlan(e.target.value as TenantOrg["plan"])}>
+              <option value="Enterprise">Enterprise</option>
+              <option value="Scale">Scale</option>
+              <option value="Growth">Growth</option>
+            </Select>
+          </label>
+          <label className="span-2">
+            Allocated Seats
+            <Input type="number" value={newSeats} onChange={(e) => setNewSeats(e.target.value)} />
+          </label>
+          <label>
+            Enterprise Admin Name
+            <Input value={newAdminName} onChange={(e) => setNewAdminName(e.target.value)} placeholder="e.g. Rajeswari" />
+          </label>
+          <label>
+            Enterprise Admin Email
+            <Input type="email" value={newAdminEmail} onChange={(e) => setNewAdminEmail(e.target.value)} placeholder="admin@company.com" />
+          </label>
+          <label className="span-2">
+            Enterprise Admin Password
+            <Input type="password" value={newAdminPassword} onChange={(e) => setNewAdminPassword(e.target.value)} placeholder="Minimum 6 characters" />
+          </label>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(editingOrg)}
+        onClose={() => setEditingOrg(null)}
+        title={editingOrg ? `Edit Organization · ${editingOrg.name}` : "Edit Organization"}
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setEditingOrg(null)}>Cancel</Button>
+            <Button disabled={savingEdit || !editName.trim()} onClick={handleSaveOrganization}>
+              {savingEdit ? "Saving…" : "Save Changes"}
+            </Button>
+          </>
+        }
+      >
+        {editingOrg && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 rounded-lg bg-gray-50 p-3 text-xs text-gray-600">
+              <div><span className="block text-gray-400">Tenant ID</span><strong className="font-mono text-gray-800">{editingOrg.id}</strong></div>
+              <div><span className="block text-gray-400">Created</span><strong className="text-gray-800">{editingOrg.createdAt ? new Date(editingOrg.createdAt).toLocaleDateString() : "—"}</strong></div>
+              <div><span className="block text-gray-400">Seats Used / Jobs</span><strong className="text-gray-800">{editingOrg.seatsUsed} users · {editingOrg.jobsCount} jobs</strong></div>
+              <div><span className="block text-gray-400">AI Credits Used</span><strong className="text-gray-800">{editingOrg.creditsUsed.toLocaleString()} / {editingOrg.creditsCap.toLocaleString()}</strong></div>
+            </div>
+
+            {editingOrg.users.length > 0 && (
+              <div className="rounded-lg border border-gray-200 p-3">
+                <div className="text-xs font-semibold text-gray-700 mb-2">Organization Members ({editingOrg.users.length})</div>
+                <div className="space-y-1 max-h-28 overflow-y-auto text-xs">
+                  {editingOrg.users.map((member) => (
+                    <div key={member.id} className="flex items-center justify-between text-gray-600">
+                      <span>{member.fullName} ({member.email})</span>
+                      <Badge tone="neutral">{member.role}</Badge>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="form-grid">
+              <label className="span-2">
+                Organization Name
+                <Input value={editName} onChange={(e) => setEditName(e.target.value)} />
+              </label>
+              <label>
+                Industry
+                <Input value={editIndustry} onChange={(e) => setEditIndustry(e.target.value)} />
+              </label>
+              <label>
+                Region
+                <Input value={editRegion} onChange={(e) => setEditRegion(e.target.value)} placeholder="ap-south-1" />
+              </label>
+              <label>
+                Plan Tier
+                <Select value={editPlan} onChange={(e) => setEditPlan(e.target.value as TenantOrg["plan"])}>
+                  <option value="Enterprise">Enterprise</option>
+                  <option value="Scale">Scale</option>
+                  <option value="Growth">Growth</option>
+                </Select>
+              </label>
+              <label>
+                Status
+                <Select value={editStatus} onChange={(e) => setEditStatus(e.target.value as TenantOrg["status"])}>
+                  <option value="Active">Active</option>
+                  <option value="Trial">Trial</option>
+                  <option value="Suspended">Suspended</option>
+                  <option value="Pending Approval">Pending Approval</option>
+                </Select>
+              </label>
+              <label>
+                Allocated Seats
+                <Input type="number" min={1} value={editSeatsTotal} onChange={(e) => setEditSeatsTotal(e.target.value)} />
+              </label>
+              <label>
+                AI Credits Cap
+                <Input type="number" min={0} value={editCreditsCap} onChange={(e) => setEditCreditsCap(e.target.value)} />
+              </label>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  )
+}
+
+interface TenantQuotaItem {
+  id: string
+  org: string
+  plan: string
+  arr: string
+  creditsUsed: number
+  creditsCap: number
+  renewal: string
+  status: string
+}
+
+export function AdminSubscriptionsPage() {
+  const { user, token } = useAuth()
+  const [quotas, setQuotas] = useState<TenantQuotaItem[]>([])
+  const [boostId, setBoostId] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!token || token.startsWith("demo-local-") || user?.role !== "SUPER_ADMIN") return
+    let active = true
+    void (async () => {
+      try {
+        const res = await fetch("/api/admin/organizations", {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = (await res.json()) as { organizations?: ApiOrganization[] }
+        if (!active || !Array.isArray(data.organizations)) return
+        setQuotas(
+          data.organizations.map((org) => {
+            const plan = mapOrgPlan(org.plan)
+            const creditsUsed = org.creditsUsed ?? 0
+            const creditsCap = org.creditsCap ?? 10000
+            const pct = creditsCap > 0 ? creditsUsed / creditsCap : 0
+            return {
+              id: org.id,
+              org: org.name,
+              plan,
+              arr: "—",
+              creditsUsed,
+              creditsCap,
+              renewal: "Active Cycle",
+              status: pct >= 0.85 ? "Near Cap" : "Healthy",
+            }
+          }),
+        )
+      } catch {
+        // ignore network errors
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [token, user?.role])
+
+  const totalArrLakhs = quotas.reduce((sum, q) => {
+    const val = q.plan === "Enterprise" ? 36 : q.plan === "Scale" ? 14.4 : 5.4
+    return sum + val
+  }, 0)
+  const nearCapCount = quotas.filter((q) => q.status === "Near Cap").length
+
+  return (
+    <div className="space-y-6">
+      <div className="page-header">
+        <div>
+          <span className="eyebrow">Platform Revenue &amp; Quotas</span>
+          <h1>Subscriptions &amp; ARR</h1>
+          <p>Monitor recurring revenue, tenant renewals, and AI credit allocations across all organizations.</p>
+        </div>
+        <Badge tone="green"><WalletCards size={14} /> ₹{totalArrLakhs.toFixed(1)}L Estimated ARR</Badge>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <Card className="p-4">
+          <small className="text-xs text-gray-500">Estimated Monthly Recurring</small>
+          <strong className="block text-2xl font-bold mt-1">₹{(totalArrLakhs / 12).toFixed(1)}L</strong>
+          <Badge tone="green">Live Tenant Rollup</Badge>
+        </Card>
+        <Card className="p-4">
+          <small className="text-xs text-gray-500">Active Tenant Organizations</small>
+          <strong className="block text-2xl font-bold mt-1">{quotas.length}</strong>
+          <Badge tone="blue">100% Synced</Badge>
+        </Card>
+        <Card className="p-4">
+          <small className="text-xs text-gray-500">Tenants Near Credit Cap</small>
+          <strong className="block text-2xl font-bold mt-1">{nearCapCount} Orgs</strong>
+          <Badge tone={nearCapCount > 0 ? "amber" : "green"}>{nearCapCount > 0 ? "Action Needed" : "Healthy"}</Badge>
+        </Card>
+      </div>
+
+      <Card className="p-4 space-y-3">
+        <h2 className="text-base font-bold">Tenant Credit Quotas &amp; Renewals</h2>
+        {quotas.map((q) => {
+          const pct = q.creditsCap > 0 ? Math.min(100, Math.round((q.creditsUsed / q.creditsCap) * 100)) : 0
+          return (
+            <div key={q.id} className="p-3 rounded-xl border border-gray-200 flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-[180px]">
+                <strong className="block text-sm">{q.org}</strong>
+                <small className="text-xs text-gray-500">{q.plan} · {q.arr} · {q.renewal}</small>
+              </div>
+              <div className="w-56">
+                <div className="flex justify-between text-xs mb-1">
+                  <span>AI Credits: {q.creditsUsed.toLocaleString()} / {q.creditsCap.toLocaleString()}</span>
+                  <strong>{pct}%</strong>
+                </div>
+                <Progress value={pct} tone={pct > 90 ? "purple" : "green"} />
+              </div>
+              <div className="flex items-center gap-2">
+                <Badge tone={q.status === "Near Cap" ? "amber" : "green"}>{q.status}</Badge>
+                <Button
+                  variant="secondary"
+                  onClick={async () => {
+                    if (!token) return
+                    try {
+                      const res = await fetch(`/api/admin/organizations/${encodeURIComponent(q.id)}/credits`, {
+                        method: "POST",
+                        headers: {
+                          "Content-Type": "application/json",
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({ addCredits: 5000 }),
+                      })
+                      if (!res.ok) return
+                      const data = (await res.json()) as { organization?: { creditsCap?: number } }
+                      const nextCap = data.organization?.creditsCap ?? q.creditsCap + 5000
+                      setQuotas((prev) =>
+                        prev.map((item) =>
+                          item.id === q.id
+                            ? { ...item, creditsCap: nextCap, status: "Healthy" }
+                            : item,
+                        ),
+                      )
+                      setBoostId(q.org)
+                    } catch {
+                      // ignore error
+                    }
+                  }}
+                >
+                  +5k Credits
+                </Button>
+              </div>
+            </div>
+          )
+        })}
+        {boostId && (
+          <p className="text-xs text-emerald-700 font-semibold">
+            Granted +5,000 bonus AI credits to {boostId}.
+          </p>
+        )}
+      </Card>
+    </div>
+  )
+}
+
+export function AdminGlobalSettingsPage() {
+  const POLICY_KEY = "tn-admin-global-policy"
+  const [flags, setFlags] = useState(() => {
+    try {
+      const raw = localStorage.getItem(POLICY_KEY)
+      const parsed = raw ? (JSON.parse(raw) as { flags?: Record<string, boolean> }) : null
+      if (parsed?.flags) {
+        return {
+          autonomousMatching: Boolean(parsed.flags.autonomousMatching),
+          whatsappOutreach: Boolean(parsed.flags.whatsappOutreach),
+          enforceSsoEnterprise: Boolean(parsed.flags.enforceSsoEnterprise),
+          aiBiasGuardrails: Boolean(parsed.flags.aiBiasGuardrails),
+        }
+      }
+    } catch { /* ignore */ }
+    return {
+      autonomousMatching: true,
+      whatsappOutreach: true,
+      enforceSsoEnterprise: true,
+      aiBiasGuardrails: true,
+    }
+  })
+  const [retentionDays, setRetentionDays] = useState(() => {
+    try {
+      const raw = localStorage.getItem(POLICY_KEY)
+      const parsed = raw ? (JSON.parse(raw) as { retentionDays?: string }) : null
+      return parsed?.retentionDays || "365"
+    } catch {
+      return "365"
+    }
+  })
+  const [defaultRegion, setDefaultRegion] = useState(() => {
+    try {
+      const raw = localStorage.getItem(POLICY_KEY)
+      const parsed = raw ? (JSON.parse(raw) as { defaultRegion?: string }) : null
+      return parsed?.defaultRegion || "ap-south-1 (Mumbai)"
+    } catch {
+      return "ap-south-1 (Mumbai)"
+    }
+  })
+  const [saved, setSaved] = useState(false)
+
+  const handleSavePolicy = () => {
+    try {
+      localStorage.setItem(POLICY_KEY, JSON.stringify({ flags, retentionDays, defaultRegion }))
+    } catch { /* ignore */ }
+    setSaved(true)
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="page-header">
+        <div>
+          <span className="eyebrow">Governance &amp; Trust</span>
+          <h1>Global Platform Settings</h1>
+          <p>Configure platform-wide feature flags, data retention policies, and regional defaults.</p>
+        </div>
+        <Button onClick={handleSavePolicy}>Save Global Policy</Button>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <Card className="p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Settings size={18} />
+            <h2 className="text-base font-bold">Global Feature Flags</h2>
+          </div>
+          {[
+            { key: "autonomousMatching", label: "Autonomous AI Match & Ranking Engine", desc: "Enable explainable matching across all tenants." },
+            { key: "whatsappOutreach", label: "WhatsApp Business API Outreach", desc: "Allow consented candidate messaging via NVite." },
+            { key: "enforceSsoEnterprise", label: "Enforce SAML 2.0 SSO for Enterprise", desc: "Require IdP authentication for Enterprise tier." },
+            { key: "aiBiasGuardrails", label: "Strict Responsible AI Guardrails", desc: "Redact protected demographic attributes during scoring." },
+          ].map((item) => {
+            const k = item.key as keyof typeof flags
+            return (
+              <div key={item.key} className="flex items-center justify-between gap-3 p-3 rounded-xl border border-gray-200">
+                <div>
+                  <strong className="block text-sm">{item.label}</strong>
+                  <small className="text-xs text-gray-500">{item.desc}</small>
+                </div>
+                <Button
+                  variant={flags[k] ? "primary" : "secondary"}
+                  onClick={() => setFlags({ ...flags, [k]: !flags[k] })}
+                >
+                  {flags[k] ? "Enabled" : "Disabled"}
+                </Button>
+              </div>
+            )
+          })}
+        </Card>
+
+        <Card className="p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <Globe size={18} />
+            <h2 className="text-base font-bold">Data Retention &amp; Residency</h2>
+          </div>
+          <label className="block text-xs font-semibold">
+            Candidate PII &amp; Audit Log Retention
+            <Select value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} className="mt-1">
+              <option value="180">180 Days</option>
+              <option value="365">365 Days (DPDP Standard)</option>
+              <option value="730">730 Days (Enterprise Archive)</option>
+            </Select>
+          </label>
+          <label className="block text-xs font-semibold">
+            Default Data Residency Region
+            <Select value={defaultRegion} onChange={(e) => setDefaultRegion(e.target.value)} className="mt-1">
+              <option>ap-south-1 (Mumbai)</option>
+              <option>ap-southeast-1 (Singapore)</option>
+              <option>eu-central-1 (Frankfurt)</option>
+            </Select>
+          </label>
+          <div className="p-3 rounded-xl bg-gray-50 border border-gray-200 flex items-center gap-2 text-xs">
+            <ShieldCheck size={16} />
+            <span>SOC 2 Type II &amp; India DPDP Act compliance mode active.</span>
+          </div>
+        </Card>
+      </div>
+
+      <Modal open={saved} onClose={() => setSaved(false)} title="Global Policy Updated">
+        <div className="flex items-center gap-2 text-sm">
+          <CheckCircle2 size={18} />
+          <span>Platform feature flags and {retentionDays}-day retention policy saved.</span>
+        </div>
+      </Modal>
+    </div>
+  )
+}

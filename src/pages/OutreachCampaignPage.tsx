@@ -18,6 +18,7 @@ import {
   Modal,
   Select,
 } from "../components/ui"
+import { useAppState } from "../context/AppStateContext"
 
 export interface NViteCampaign {
   id: string
@@ -38,12 +39,14 @@ export interface NViteCampaign {
 
 export function OutreachCampaignPage() {
   const navigate = useNavigate()
+  const { jobsList } = useAppState()
+  const activeJobs = jobsList.filter((job) => job.status === "Active")
   const [toast, setToast] = useState("")
   const [newCampaignOpen, setNewCampaignOpen] = useState(false)
 
   // 11. NVite Composition State
   const [proceedMode, setProceedMode] = useState<"create_new" | "use_previous">("create_new")
-  const [previousJobChoice, setPreviousJobChoice] = useState("Senior Product Designer (Active Requisition)")
+  const [previousJobChoice, setPreviousJobChoice] = useState("")
   const [campaignRole, setCampaignRole] = useState("Staff Backend Engineer")
   const [workMode, setWorkMode] = useState<"In office" | "Hybrid" | "Remote">("In office")
   const [minExp, setMinExp] = useState(4)
@@ -53,58 +56,22 @@ export function OutreachCampaignPage() {
     "App notification",
     "Email",
   ])
-  const targetCity = "Bengaluru (Indiranagar, HSR, Bellandur)"
+  const targetCity =
+    activeJobs.find((job) => previousJobChoice.startsWith(job.title))?.location || ""
 
-  const [campaigns, setCampaigns] = useState<NViteCampaign[]>([
-    {
-      id: "camp-1",
-      name: "Q4 Staff Backend Requisitions · Indiranagar",
-      role: "Staff Backend Engineer",
-      channel: "WhatsApp + Email",
-      workMode: "In office",
-      expRange: "6–12 yrs",
-      candidatesCount: 48,
-      sentCount: 48,
-      deliveredRate: 97.9,
-      openedRate: 83.3,
-      repliedRate: 41.6,
-      interestedCount: 16,
-      status: "Active",
-      createdAt: "Yesterday",
-    },
-    {
-      id: "camp-2",
-      name: "Senior AI Product Designer · Hybrid Hub",
-      role: "Senior Product Designer",
-      channel: "Multi-Channel (App + Email + Inbox)",
-      workMode: "Hybrid",
-      expRange: "5–9 yrs",
-      candidatesCount: 32,
-      sentCount: 32,
-      deliveredRate: 100,
-      openedRate: 90.6,
-      repliedRate: 53.1,
-      interestedCount: 12,
-      status: "Active",
-      createdAt: "3 days ago",
-    },
-    {
-      id: "camp-3",
-      name: "Enterprise Account Executive · Mumbai",
-      role: "Enterprise Account Executive",
-      channel: "Executive Email",
-      workMode: "In office",
-      expRange: "4–8 yrs",
-      candidatesCount: 25,
-      sentCount: 25,
-      deliveredRate: 96.0,
-      openedRate: 72.0,
-      repliedRate: 36.0,
-      interestedCount: 7,
-      status: "Completed",
-      createdAt: "1 week ago",
-    },
-  ])
+  const [campaigns, setCampaigns] = useState<NViteCampaign[]>([])
+
+  const totalDispatched = campaigns.reduce((sum, camp) => sum + camp.sentCount, 0)
+  const totalTargeted = campaigns.reduce((sum, camp) => sum + camp.candidatesCount, 0)
+  const interestedCount = campaigns.reduce((sum, camp) => sum + camp.interestedCount, 0)
+  const avgOpenRate =
+    campaigns.length === 0
+      ? 0
+      : Math.round(
+          (campaigns.reduce((sum, camp) => sum + camp.openedRate, 0) / campaigns.length) * 10,
+        ) / 10
+  const interestRate =
+    totalTargeted === 0 ? 0 : Math.round((interestedCount / totalTargeted) * 1000) / 10
 
   const toggleChannel = (ch: string) => {
     setSelectedChannels((prev) =>
@@ -117,26 +84,26 @@ export function OutreachCampaignPage() {
     setCampaigns([
       {
         id: `camp-${Date.now()}`,
-        name: `${campaignRole} · ${workMode} · ${targetCity.split(" ")[0]}`,
+        name: [campaignRole, workMode, targetCity].filter(Boolean).join(" · "),
         role: campaignRole,
         channel: selectedChannels.includes("WhatsApp Business API")
           ? "WhatsApp + Email"
           : "Multi-Channel (App + Email + Inbox)",
         workMode: workMode,
         expRange: `${minExp}–${maxExp} yrs`,
-        candidatesCount: 24,
-        sentCount: 24,
-        deliveredRate: 100,
-        openedRate: 85,
-        repliedRate: 38,
-        interestedCount: 8,
-        status: "Active",
+        candidatesCount: 0,
+        sentCount: 0,
+        deliveredRate: 0,
+        openedRate: 0,
+        repliedRate: 0,
+        interestedCount: 0,
+        status: "Draft",
         createdAt: "Just now",
       },
       ...campaigns,
     ])
     setNewCampaignOpen(false)
-    setToast("Dispatched personalized NVite campaign with interactive response options to 24 targeted candidates!")
+    setToast(`Created NVite campaign draft for ${campaignRole}. No messages have been sent yet.`)
   }
 
   return (
@@ -174,25 +141,29 @@ export function OutreachCampaignPage() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         <Card className="p-4 border-l-4 border-l-blue-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Total NVites Dispatched</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">105 Candidates</strong>
-          <span className="text-xs text-blue-600 font-bold mt-1 block">100% verified Indian mobile & email</span>
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">{totalDispatched} Candidates</strong>
+          <span className="text-xs text-blue-600 font-bold mt-1 block">
+            Across {campaigns.length} {campaigns.length === 1 ? "campaign" : "campaigns"}
+          </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">WhatsApp Open Rate</span>
-          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">86.2%</strong>
-          <span className="text-xs text-gray-500 mt-1 block">Industry average is 24%</span>
+          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">{avgOpenRate}%</strong>
+          <span className="text-xs text-gray-500 mt-1 block">Average across recorded campaigns</span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">"Yes, I'm Interested"</span>
-          <strong className="text-2xl font-extrabold text-emerald-700 mt-1 block">44.8%</strong>
-          <span className="text-xs text-emerald-600 font-bold mt-1 block">35 positive candidate replies</span>
+          <strong className="text-2xl font-extrabold text-emerald-700 mt-1 block">{interestRate}%</strong>
+          <span className="text-xs text-emerald-600 font-bold mt-1 block">
+            {interestedCount} positive {interestedCount === 1 ? "candidate reply" : "candidate replies"}
+          </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Consent & Opt-Outs</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">0.9% Opt-Out</strong>
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">—</strong>
           <span className="text-xs text-gray-500 mt-1 block">Strictly respects DPDPA withdrawal</span>
         </Card>
       </div>
@@ -210,6 +181,11 @@ export function OutreachCampaignPage() {
         </div>
 
         <div className="space-y-3.5">
+          {campaigns.length === 0 && (
+            <p className="p-4 text-xs text-gray-500">
+              No outreach campaigns yet. Launch one to start reaching candidates.
+            </p>
+          )}
           {campaigns.map((camp) => (
             <div
               key={camp.id}
@@ -323,10 +299,15 @@ export function OutreachCampaignPage() {
                   }}
                   className="mt-1 text-xs"
                 >
-                  <option>Senior Product Designer (Active Requisition · ₹24–36 LPA)</option>
-                  <option>Staff Backend Architect (Active Requisition · ₹40–55 LPA)</option>
-                  <option>Growth Marketing Lead (Active Requisition · ₹18–26 LPA)</option>
-                  <option>AI Research & LLM Intern (Campus Requisition · ₹50k/mo)</option>
+                  {activeJobs.length === 0 ? (
+                    <option value="">No active requisitions</option>
+                  ) : (
+                    activeJobs.map((job) => (
+                      <option key={job.id} value={`${job.title} (${job.location || "Location TBD"})`}>
+                        {job.title} ({job.location || "Location TBD"})
+                      </option>
+                    ))
+                  )}
                 </Select>
               </label>
             ) : (
@@ -397,7 +378,7 @@ export function OutreachCampaignPage() {
                 {[
                   { id: "App notification", label: "App notification (Instant Mobile Push)" },
                   { id: "Email", label: "Email (Executive Letterhead)" },
-                  { id: "Naukri inbox", label: "Naukri & Talent Network inbox" },
+                  { id: "Naukri inbox", label: "Naukri & MakersCorner inbox" },
                   { id: "WhatsApp Business API", label: "WhatsApp Business API (Verified)" },
                 ].map((ch) => (
                   <label
@@ -444,7 +425,7 @@ export function OutreachCampaignPage() {
                 <Sparkles size={13} /> AI Dynamic Personalization Template:
               </span>
               <p className="text-gray-800 leading-relaxed text-xs">
-                "Hello <code className="bg-white px-1 rounded font-mono text-purple-700">&#123;&#123;candidate_name&#125;&#125;</code>, Nexora Labs has an open <strong>{campaignRole}</strong> role ({workMode}, {minExp}–{maxExp} years exp) matching your verified background. Would you like to explore this opportunity?"
+                "Hello <code className="bg-white px-1 rounded font-mono text-purple-700">&#123;&#123;candidate_name&#125;&#125;</code>, we have an open <strong>{campaignRole}</strong> role ({workMode}, {minExp}–{maxExp} years exp) matching your verified background. Would you like to explore this opportunity?"
               </p>
             </div>
           </form>

@@ -1,19 +1,21 @@
-import type {
-  ButtonHTMLAttributes,
-  InputHTMLAttributes,
-  ReactNode,
-  SelectHTMLAttributes,
+import {
+  useEffect,
+  type ButtonHTMLAttributes,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
 } from "react"
 import { X } from "lucide-react"
 
 export function Button({
   className = "",
   variant = "primary",
+  type = "button",
   ...props
 }: ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "primary" | "secondary" | "ghost" | "danger"
 }) {
-  return <button className={`btn btn-${variant} ${className}`} {...props} />
+  return <button type={type} className={`btn btn-${variant} ${className}`} {...props} />
 }
 
 export function Input({
@@ -31,16 +33,34 @@ export function Select({
 }
 
 export function Card({
+  id,
   children,
   className = "",
   onClick,
 }: {
+  id?: string
   children: ReactNode
   className?: string
   onClick?: () => void
 }) {
   return (
-    <section className={`card ${className}`} onClick={onClick}>
+    <section
+      id={id}
+      className={`card ${className}`}
+      onClick={onClick}
+      role={onClick ? "button" : undefined}
+      tabIndex={onClick ? 0 : undefined}
+      onKeyDown={
+        onClick
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault()
+                onClick()
+              }
+            }
+          : undefined
+      }
+    >
       {children}
     </section>
   )
@@ -63,13 +83,17 @@ export function Avatar({
   name: string
   size?: "sm" | "md" | "lg"
 }) {
-  const initials = name
-    .split(" ")
-    .map((word) => word[0])
-    .slice(0, 2)
-    .join("")
+  const initials =
+    name
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((word) => word[0])
+      .slice(0, 2)
+      .join("")
+      .toUpperCase() || "?"
   return (
-    <span className={`avatar avatar-${size}`} aria-label={name}>
+    <span className={`avatar avatar-${size}`} aria-label={name || "User"}>
       {initials}
     </span>
   )
@@ -82,9 +106,10 @@ export function Progress({
   value: number
   tone?: "blue" | "purple" | "green"
 }) {
+  const safeWidth = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0
   return (
     <div className="progress">
-      <span className={`progress-${tone}`} style={{ width: `${value}%` }} />
+      <span className={`progress-${tone}`} style={{ width: `${safeWidth}%` }} />
     </div>
   )
 }
@@ -102,6 +127,20 @@ export function Modal({
   children: ReactNode
   footer?: ReactNode
 }) {
+  useEffect(() => {
+    if (!open) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = "hidden"
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose()
+    }
+    window.addEventListener("keydown", handleKey)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      window.removeEventListener("keydown", handleKey)
+    }
+  }, [open, onClose])
+
   if (!open) return null
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>

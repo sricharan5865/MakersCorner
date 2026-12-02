@@ -1,59 +1,137 @@
-import { Navigate, Outlet, createBrowserRouter } from "react-router"
+import { Suspense, lazy, type ReactNode } from "react"
+import { Link, Navigate, Outlet, createBrowserRouter } from "react-router"
 import AppShell from "./shells"
-import { LoginPage, SimpleAuthPage } from "../pages/AuthPages"
-import {
-  CandidateProfilePage,
-  CandidatesPage,
-  CommunicationPage,
-  CreateJobPage,
-  EmployerDashboard,
-  InterviewsPage,
-  JobsPage,
-  MatchingPage,
-  PipelinePage,
-} from "../pages/EmployerPages"
-import {
-  CandidateApplicationsPage,
-  CandidateDashboard,
-  CandidateProfileSelfPage,
-  MarketplacePage,
-} from "../pages/CandidatePages"
-import { AdminDashboard } from "../pages/AdminPages"
-import { OnboardingDemo } from "../pages/DemoPages"
-import { ApplicationStudioPage, CompanyIntelligencePage, OpportunityRadarPage } from "../pages/CandidateFeaturePages"
-import { UxAnalysisPage } from "../pages/UxAnalysisPage"
-import { AdvancedSearchPage } from "../pages/AdvancedSearchPage"
-import { AgentControlCenterPage } from "../pages/AgentControlCenterPage"
-import { BillingPage } from "../pages/BillingPage"
-import { EnterprisePage } from "../pages/EnterprisePage"
-import { OutreachCampaignPage } from "../pages/OutreachCampaignPage"
+import { getDashboardPathForRole, useAuth } from "../context/AuthContext"
+import { RegisterPage, SimpleAuthPage } from "../pages/AuthPages"
 import { PublicHomePage } from "../pages/PublicHomePage"
-import { CandidateResumeVaultPage } from "../pages/CandidateResumeVaultPage"
-import { CandidateAssistantPage } from "../pages/CandidateAssistantPage"
-import { CandidateInterviewCenterPage } from "../pages/CandidateInterviewCenterPage"
-import { CandidateSettingsPage } from "../pages/CandidateSettingsPage"
-import { EmployerOffersPage } from "../pages/EmployerOffersPage"
-import { EmployerAutomationsPage } from "../pages/EmployerAutomationsPage"
-import { EmployerSettingsPage } from "../pages/EmployerSettingsPage"
-import {
-  AdminAuditLogsPage,
-  AdminIntegrationsPage,
-  AdminSecurityPage,
-  AdminUsersPage,
-  AnalyticsPage,
-} from "../pages/AdminManagementPages"
+
+const PublicJobPage = lazy(() => import("../pages/PublicJobPage").then((m) => ({ default: m.PublicJobPage })))
+const EmployerDashboard = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.EmployerDashboard })))
+const JobsPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.JobsPage })))
+const CreateJobPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.CreateJobPage })))
+const CandidatesPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.CandidatesPage })))
+const CandidateProfilePage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.CandidateProfilePage })))
+const MatchingPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.MatchingPage })))
+const PipelinePage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.PipelinePage })))
+const CommunicationPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.CommunicationPage })))
+const InterviewsPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.InterviewsPage })))
+
+const CandidateDashboard = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateDashboard })))
+const MarketplacePage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.MarketplacePage })))
+const CandidateApplicationsPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateApplicationsPage })))
+const CandidateProfileSelfPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateProfileSelfPage })))
+const CandidateOffersPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateOffersPage })))
+
+const AdminDashboard = lazy(() => import("../pages/AdminPages").then((m) => ({ default: m.AdminDashboard })))
+const OpportunityRadarPage = lazy(() => import("../pages/CandidateFeaturePages").then((m) => ({ default: m.OpportunityRadarPage })))
+const CompanyIntelligencePage = lazy(() => import("../pages/CandidateFeaturePages").then((m) => ({ default: m.CompanyIntelligencePage })))
+const ApplicationStudioPage = lazy(() => import("../pages/CandidateFeaturePages").then((m) => ({ default: m.ApplicationStudioPage })))
+const UxAnalysisPage = lazy(() => import("../pages/UxAnalysisPage").then((m) => ({ default: m.UxAnalysisPage })))
+const AdvancedSearchPage = lazy(() => import("../pages/AdvancedSearchPage").then((m) => ({ default: m.AdvancedSearchPage })))
+const AgentControlCenterPage = lazy(() => import("../pages/AgentControlCenterPage").then((m) => ({ default: m.AgentControlCenterPage })))
+const BillingPage = lazy(() => import("../pages/BillingPage").then((m) => ({ default: m.BillingPage })))
+const EnterprisePage = lazy(() => import("../pages/EnterprisePage").then((m) => ({ default: m.EnterprisePage })))
+const OutreachCampaignPage = lazy(() => import("../pages/OutreachCampaignPage").then((m) => ({ default: m.OutreachCampaignPage })))
+const CandidateResumeVaultPage = lazy(() => import("../pages/CandidateResumeVaultPage").then((m) => ({ default: m.CandidateResumeVaultPage })))
+const CandidateAssistantPage = lazy(() => import("../pages/CandidateAssistantPage").then((m) => ({ default: m.CandidateAssistantPage })))
+const CandidateInterviewCenterPage = lazy(() => import("../pages/CandidateInterviewCenterPage").then((m) => ({ default: m.CandidateInterviewCenterPage })))
+const CandidateSettingsPage = lazy(() => import("../pages/CandidateSettingsPage").then((m) => ({ default: m.CandidateSettingsPage })))
+const EmployerOffersPage = lazy(() => import("../pages/EmployerOffersPage").then((m) => ({ default: m.EmployerOffersPage })))
+const EmployerAutomationsPage = lazy(() => import("../pages/EmployerAutomationsPage").then((m) => ({ default: m.EmployerAutomationsPage })))
+const EmployerSettingsPage = lazy(() => import("../pages/EmployerSettingsPage").then((m) => ({ default: m.EmployerSettingsPage })))
+const AdminAuditLogsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminAuditLogsPage })))
+const AdminIntegrationsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminIntegrationsPage })))
+const AdminSecurityPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminSecurityPage })))
+const AdminUsersPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminUsersPage })))
+const AnalyticsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AnalyticsPage })))
+const AdminGlobalSettingsPage = lazy(() => import("../pages/AdminPlatformConsoles").then((m) => ({ default: m.AdminGlobalSettingsPage })))
+const AdminOrganizationsPage = lazy(() => import("../pages/AdminPlatformConsoles").then((m) => ({ default: m.AdminOrganizationsPage })))
+const AdminSubscriptionsPage = lazy(() => import("../pages/AdminPlatformConsoles").then((m) => ({ default: m.AdminSubscriptionsPage })))
+const AdminInterviewsPage = lazy(() => import("../pages/AdminInterviewsPage").then((m) => ({ default: m.AdminInterviewsPage })))
+
+function LazyRoute({ children }: { children: ReactNode }) {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-[40vh] flex items-center justify-center text-slate-500 text-sm">
+          Loading view...
+        </div>
+      }
+    >
+      {children}
+    </Suspense>
+  )
+}
+
+function NotFoundPage() {
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 px-4 text-center">
+      <h1 className="text-3xl font-extrabold text-slate-900">404 · Page Not Found</h1>
+      <p className="text-sm text-slate-600 mt-2">
+        The page you requested does not exist or has been moved.
+      </p>
+      <Link to="/" className="btn btn-primary mt-5">
+        Return to Home
+      </Link>
+    </div>
+  )
+}
+
+const EMPLOYER_ROLES = [
+  "RECRUITER",
+  "HIRING_MANAGER",
+  "INTERVIEWER",
+  "COMPANY_ADMIN",
+  "SUPER_ADMIN",
+]
+
+const CANDIDATE_ROLES = ["CANDIDATE", "SUPER_ADMIN"]
+
+const ADMIN_ROLES = ["SUPER_ADMIN"]
+
+function ProtectedRoute({
+  allowedRoles,
+  redirectTo,
+  children,
+}: {
+  allowedRoles: string[]
+  redirectTo: string
+  children: ReactNode
+}) {
+  const { isLoading, isAuthenticated, user } = useAuth()
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600 text-sm font-medium">
+        Verifying session...
+      </div>
+    )
+  }
+
+  if (!isAuthenticated || !user) {
+    return <Navigate to={redirectTo} replace />
+  }
+
+  if (!allowedRoles.includes(user.role)) {
+    return <Navigate to={getDashboardPathForRole(user.role)} replace />
+  }
+
+  return <>{children}</>
+}
 
 export const router = createBrowserRouter([
   { path: "/", element: <PublicHomePage /> },
-  { path: "/employer/login", element: <LoginPage type="employer" /> },
-  { path: "/candidate/login", element: <LoginPage type="candidate" /> },
+  { path: "/jobs/:id", element: <LazyRoute><PublicJobPage /></LazyRoute> },
+  { path: "/login", element: <Navigate to="/?login=1" replace /> },
+  { path: "/employer/login", element: <Navigate to="/?login=1" replace /> },
+  { path: "/candidate/login", element: <Navigate to="/?login=1" replace /> },
   {
     path: "/employer/register",
-    element: <SimpleAuthPage kind="register" portal="employer" />,
+    element: <RegisterPage defaultPortal="employer" />,
   },
   {
     path: "/candidate/register",
-    element: <SimpleAuthPage kind="register" portal="candidate" />,
+    element: <RegisterPage defaultPortal="candidate" />,
   },
   {
     path: "/employer/forgot",
@@ -65,97 +143,109 @@ export const router = createBrowserRouter([
   },
   {
     path: "/employer/onboarding",
-    element: <OnboardingDemo portal="employer" />,
+    element: <Navigate to="/employer" replace />,
   },
   {
     path: "/candidate/onboarding",
-    element: <OnboardingDemo portal="candidate" />,
+    element: <Navigate to="/candidate" replace />,
   },
   {
     path: "/enterprise",
     element: (
-      <AppShell portal="employer">
-        <EnterprisePage />
-      </AppShell>
+      <ProtectedRoute allowedRoles={EMPLOYER_ROLES} redirectTo="/?login=1">
+        <AppShell portal="employer">
+          <LazyRoute><EnterprisePage /></LazyRoute>
+        </AppShell>
+      </ProtectedRoute>
     ),
   },
   {
     path: "/employer",
     element: (
-      <AppShell portal="employer">
-        <Outlet />
-      </AppShell>
+      <ProtectedRoute allowedRoles={EMPLOYER_ROLES} redirectTo="/?login=1">
+        <AppShell portal="employer">
+          <Outlet />
+        </AppShell>
+      </ProtectedRoute>
     ),
     children: [
-      { index: true, element: <EmployerDashboard /> },
-      { path: "jobs", element: <JobsPage /> },
-      { path: "jobs/new", element: <CreateJobPage /> },
-      { path: "candidates", element: <CandidatesPage /> },
-      { path: "candidates/:id", element: <CandidateProfilePage /> },
-      { path: "search", element: <AdvancedSearchPage /> },
-      { path: "matching", element: <MatchingPage /> },
-      { path: "pipeline", element: <PipelinePage /> },
-      { path: "outreach", element: <OutreachCampaignPage /> },
-      { path: "communication", element: <CommunicationPage /> },
-      { path: "interviews", element: <InterviewsPage /> },
-      { path: "agents", element: <AgentControlCenterPage /> },
-      { path: "billing", element: <BillingPage /> },
-      { path: "offers", element: <EmployerOffersPage /> },
-      { path: "analytics", element: <AnalyticsPage portal="employer" /> },
+      { index: true, element: <LazyRoute><EmployerDashboard /></LazyRoute> },
+      { path: "jobs", element: <LazyRoute><JobsPage /></LazyRoute> },
+      { path: "jobs/new", element: <LazyRoute><CreateJobPage /></LazyRoute> },
+      { path: "candidates", element: <LazyRoute><CandidatesPage /></LazyRoute> },
+      { path: "candidates/:id", element: <LazyRoute><CandidateProfilePage /></LazyRoute> },
+      { path: "search", element: <LazyRoute><AdvancedSearchPage /></LazyRoute> },
+      { path: "matching", element: <LazyRoute><MatchingPage /></LazyRoute> },
+      { path: "pipeline", element: <LazyRoute><PipelinePage /></LazyRoute> },
+      { path: "outreach", element: <LazyRoute><OutreachCampaignPage /></LazyRoute> },
+      { path: "communication", element: <LazyRoute><CommunicationPage /></LazyRoute> },
+      { path: "interviews", element: <LazyRoute><InterviewsPage /></LazyRoute> },
+      { path: "calendar", element: <LazyRoute><InterviewsPage /></LazyRoute> },
+      { path: "agents", element: <LazyRoute><AgentControlCenterPage /></LazyRoute> },
+      { path: "billing", element: <LazyRoute><BillingPage /></LazyRoute> },
+      { path: "offers", element: <LazyRoute><EmployerOffersPage /></LazyRoute> },
+      { path: "analytics", element: <LazyRoute><AnalyticsPage portal="employer" /></LazyRoute> },
       {
         path: "automations",
-        element: <EmployerAutomationsPage />,
+        element: <LazyRoute><EmployerAutomationsPage /></LazyRoute>,
       },
-      { path: "ux-analysis", element: <UxAnalysisPage /> },
-      { path: "settings", element: <EmployerSettingsPage /> },
+      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "settings", element: <LazyRoute><EmployerSettingsPage /></LazyRoute> },
     ],
   },
   {
     path: "/candidate",
     element: (
-      <AppShell portal="candidate">
-        <Outlet />
-      </AppShell>
+      <ProtectedRoute allowedRoles={CANDIDATE_ROLES} redirectTo="/?login=1">
+        <AppShell portal="candidate">
+          <Outlet />
+        </AppShell>
+      </ProtectedRoute>
     ),
     children: [
-      { index: true, element: <CandidateDashboard /> },
-      { path: "jobs", element: <MarketplacePage /> },
-      { path: "radar", element: <OpportunityRadarPage /> },
-      { path: "companies", element: <CompanyIntelligencePage /> },
-      { path: "application-studio", element: <ApplicationStudioPage /> },
-      { path: "applications", element: <CandidateApplicationsPage /> },
-      { path: "profile", element: <CandidateProfileSelfPage /> },
-      { path: "resume", element: <CandidateResumeVaultPage /> },
-      { path: "assistant", element: <CandidateAssistantPage /> },
-      { path: "interviews", element: <CandidateInterviewCenterPage /> },
-      { path: "calendar", element: <CandidateInterviewCenterPage initialTab="calendar" /> },
-      { path: "ux-analysis", element: <UxAnalysisPage /> },
-      { path: "settings", element: <CandidateSettingsPage /> },
+      { index: true, element: <LazyRoute><CandidateDashboard /></LazyRoute> },
+      { path: "jobs", element: <LazyRoute><MarketplacePage /></LazyRoute> },
+      { path: "radar", element: <LazyRoute><OpportunityRadarPage /></LazyRoute> },
+      { path: "companies", element: <LazyRoute><CompanyIntelligencePage /></LazyRoute> },
+      { path: "application-studio", element: <LazyRoute><ApplicationStudioPage /></LazyRoute> },
+      { path: "applications", element: <LazyRoute><CandidateApplicationsPage /></LazyRoute> },
+      { path: "offers", element: <LazyRoute><CandidateOffersPage /></LazyRoute> },
+      { path: "profile", element: <LazyRoute><CandidateProfileSelfPage /></LazyRoute> },
+      { path: "resume", element: <LazyRoute><CandidateResumeVaultPage /></LazyRoute> },
+      { path: "assistant", element: <LazyRoute><CandidateAssistantPage /></LazyRoute> },
+      { path: "interviews", element: <LazyRoute><CandidateInterviewCenterPage /></LazyRoute> },
+      { path: "calendar", element: <LazyRoute><CandidateInterviewCenterPage initialTab="calendar" /></LazyRoute> },
+      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "settings", element: <LazyRoute><CandidateSettingsPage /></LazyRoute> },
     ],
   },
   {
     path: "/admin",
     element: (
-      <AppShell portal="admin">
-        <Outlet />
-      </AppShell>
+      <ProtectedRoute allowedRoles={ADMIN_ROLES} redirectTo="/?login=1">
+        <AppShell portal="admin">
+          <Outlet />
+        </AppShell>
+      </ProtectedRoute>
     ),
     children: [
-      { index: true, element: <AdminDashboard /> },
-      { path: "agents", element: <AgentControlCenterPage /> },
-      { path: "organizations", element: <EnterprisePage /> },
-      { path: "users", element: <AdminUsersPage /> },
-      { path: "subscriptions", element: <BillingPage /> },
-      { path: "automations", element: <EmployerAutomationsPage /> },
-      { path: "integrations", element: <AdminIntegrationsPage /> },
-      { path: "analytics", element: <AnalyticsPage portal="admin" /> },
-      { path: "security", element: <AdminSecurityPage /> },
-      { path: "audit", element: <AdminAuditLogsPage /> },
-      { path: "ux-analysis", element: <UxAnalysisPage /> },
-      { path: "settings", element: <EmployerSettingsPage /> },
+      { index: true, element: <LazyRoute><AdminDashboard /></LazyRoute> },
+      { path: "agents", element: <LazyRoute><AgentControlCenterPage /></LazyRoute> },
+      { path: "organizations", element: <LazyRoute><AdminOrganizationsPage /></LazyRoute> },
+      { path: "users", element: <LazyRoute><AdminUsersPage /></LazyRoute> },
+      { path: "subscriptions", element: <LazyRoute><AdminSubscriptionsPage /></LazyRoute> },
+      { path: "interviews", element: <LazyRoute><AdminInterviewsPage /></LazyRoute> },
+      { path: "calendar", element: <LazyRoute><AdminInterviewsPage /></LazyRoute> },
+      { path: "automations", element: <LazyRoute><EmployerAutomationsPage /></LazyRoute> },
+      { path: "integrations", element: <LazyRoute><AdminIntegrationsPage /></LazyRoute> },
+      { path: "analytics", element: <LazyRoute><AnalyticsPage portal="admin" /></LazyRoute> },
+      { path: "security", element: <LazyRoute><AdminSecurityPage /></LazyRoute> },
+      { path: "audit", element: <LazyRoute><AdminAuditLogsPage /></LazyRoute> },
+      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "settings", element: <LazyRoute><AdminGlobalSettingsPage /></LazyRoute> },
     ],
   },
-  { path: "*", element: <Navigate to="/" replace /> },
+  { path: "*", element: <NotFoundPage /> },
 ], {
   basename: import.meta.env.BASE_URL,
 })

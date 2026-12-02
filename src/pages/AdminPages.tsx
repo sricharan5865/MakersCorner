@@ -1,14 +1,6 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts"
+import { useAuth } from "../context/AuthContext"
 import {
   Activity,
   ChevronRight,
@@ -24,14 +16,13 @@ import {
   Sparkles,
   Users,
 } from "lucide-react"
-import { agentCatalog, performance } from "../data/mockData"
+import { agentCatalog } from "../data/mockData"
 import {
   Badge,
   Button,
   Card,
   Input,
   Modal,
-  Progress,
   Select,
 } from "../components/ui"
 
@@ -56,38 +47,124 @@ function Header({
   )
 }
 
+interface AdminDashboardStats {
+  organizations: number
+  users: number
+  activeJobs: number
+  applications: number
+  interviews: number
+}
+
 export function AdminDashboard() {
   const navigate = useNavigate()
+  const { user, token } = useAuth()
+  const [stats, setStats] = useState<AdminDashboardStats | null>(null)
+  const [topOrgs, setTopOrgs] = useState<
+    { id: string; name: string; users: number; jobs: number }[]
+  >([])
+  const [apiHealth, setApiHealth] = useState<"checking" | "ok" | "down">("checking")
+
+  useEffect(() => {
+    let active = true
+
+    void (async () => {
+      try {
+        const res = await fetch("/api/health")
+        if (active) setApiHealth(res.ok ? "ok" : "down")
+      } catch {
+        if (active) setApiHealth("down")
+      }
+    })()
+
+    if (!token) {
+      return () => {
+        active = false
+      }
+    }
+
+    void (async () => {
+      const headers = { Authorization: `Bearer ${token}` }
+      try {
+        const [analyticsRes, orgsRes, usersRes] = await Promise.all([
+          fetch("/api/admin/analytics?timeframe=30d", { headers }),
+          fetch("/api/admin/organizations?limit=3", { headers }),
+          fetch("/api/admin/users?limit=1", { headers }),
+        ])
+        if (!active) return
+        const analytics = analyticsRes.ok
+          ? ((await analyticsRes.json()) as {
+              kpis?: {
+                totalOrganizations?: number
+                activeJobs?: number
+                totalApplications?: number
+                totalInterviews?: number
+              }
+            })
+          : null
+        const orgsPayload = orgsRes.ok
+          ? ((await orgsRes.json()) as {
+              organizations?: {
+                id: string
+                name: string
+                _count?: { users?: number; jobs?: number } | null
+              }[]
+            })
+          : null
+        const usersPayload = usersRes.ok
+          ? ((await usersRes.json()) as { total?: number })
+          : null
+        if (!active) return
+        setStats({
+          organizations: analytics?.kpis?.totalOrganizations ?? 0,
+          users: usersPayload?.total ?? 0,
+          activeJobs: analytics?.kpis?.activeJobs ?? 0,
+          applications: analytics?.kpis?.totalApplications ?? 0,
+          interviews: analytics?.kpis?.totalInterviews ?? 0,
+        })
+        setTopOrgs(
+          (orgsPayload?.organizations ?? []).map((org) => ({
+            id: org.id,
+            name: org.name,
+            users: org._count?.users ?? 0,
+            jobs: org._count?.jobs ?? 0,
+          })),
+        )
+      } catch {
+        // Admin telemetry unavailable
+      }
+    })()
+
+    return () => {
+      active = false
+    }
+  }, [token])
+
   const quickLinks: [string, string, typeof Building2, string][] = [
-    ["Organizations", "286", Building2, "/admin/organizations"],
-    ["Users", "12,842", Users, "/admin/users"],
-    ["AI agents", "14", Bot, "/admin/agents"],
+    ["Organizations", stats ? String(stats.organizations) : "—", Building2, "/admin/organizations"],
+    ["Users", stats ? String(stats.users) : "—", Users, "/admin/users"],
+    ["AI agents", String(agentCatalog.length), Bot, "/admin/agents"],
     ["Audit logs", "Live", Activity, "/admin/audit"],
-  ]
-  const services = [
-    ["Application API", "Operational"],
-    ["AI orchestration", "Operational"],
-    ["Message queue", "Operational"],
-    ["Document processing", "Operational"],
-    ["Analytics pipeline", "Minor latency"],
-  ]
-  const orgs: [string, string, number][] = [
-    ["Nexora Labs", "4,280 users", 86],
-    ["Aarav Fintech", "2,914 users", 72],
-    ["Sarva Health", "2,102 users", 64],
   ]
 
   return (
     <div className="home-simple">
       <aside className="home-left">
         <Card className="home-profile">
-          <div className="home-avatar-ring" style={{ "--p": 99 } as React.CSSProperties}>
-            <span>TN</span>
+          <div className="home-avatar-ring" style={{ "--p": 0 } as React.CSSProperties}>
+            <span>
+              {(user?.fullName || "PA")
+                .split(/\s+/)
+                .filter(Boolean)
+                .map((word) => word[0])
+                .slice(0, 2)
+                .join("")
+                .toUpperCase()}
+            </span>
           </div>
-          <small className="home-ring-label">Platform health 99%</small>
-          <h2>Talent Network HQ</h2>
-          <p>Aditi Rao · Administrator</p>
-          <p className="home-muted">All regions · 5 services</p>
+          <small className="home-ring-label">Platform administration</small>
+          <h2>{user?.fullName || "Platform Administrator"}</h2>
+          <p>{(user?.role || "SUPER_ADMIN").replace(/_/g, " ")}</p>
+          <p className="home-muted">{user?.email || ""}</p>
           <Button
             className="home-pill-btn"
             onClick={() => navigate("/admin/security")}
@@ -119,10 +196,10 @@ export function AdminDashboard() {
           <p>Tenant growth, usage and reliability this month.</p>
           <div className="home-hero-chips">
             {[
-              ["286", "organizations"],
-              ["12.8k", "active users"],
-              ["1.2M", "agent runs"],
-              ["99.99%", "uptime"],
+              [stats ? String(stats.organizations) : "—", "organizations"],
+              [stats ? String(stats.users) : "—", "users"],
+              [stats ? String(stats.activeJobs) : "—", "active jobs"],
+              [stats ? String(stats.applications) : "—", "applications"],
             ].map(([value, label]) => (
               <span key={label}>
                 <strong>{value}</strong>
@@ -135,7 +212,10 @@ export function AdminDashboard() {
         <Card className="home-feature no-media">
           <span className="home-tag">Needs review</span>
           <div className="home-feature-copy">
-            <h3>18 agent actions are waiting for approval</h3>
+            <h3>
+              {agentCatalog.filter((a) => a[4].toLowerCase().includes("approval")).length}{" "}
+              agent actions require human approval
+            </h3>
             <ul>
               {agentCatalog
                 .filter((a) => a[4].toLowerCase().includes("approval"))
@@ -159,8 +239,8 @@ export function AdminDashboard() {
         <Card className="home-section">
           <div className="home-section-head">
             <div>
-              <h3>Platform usage</h3>
-              <p>Monthly active users across all tenants</p>
+              <h3>Platform footprint</h3>
+              <p>Live counts across all tenants</p>
             </div>
             <button
               type="button"
@@ -171,25 +251,18 @@ export function AdminDashboard() {
             </button>
           </div>
           <div className="chart-wrap home-chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart
-                data={performance.map((x, i) => ({
-                  ...x,
-                  users: x.applicants * 12 + i * 600,
-                }))}
-              >
-                <CartesianGrid vertical={false} stroke="var(--border)" />
-                <XAxis dataKey="name" axisLine={false} tickLine={false} />
-                <YAxis axisLine={false} tickLine={false} width={44} />
-                <Tooltip />
-                <Area
-                  dataKey="users"
-                  stroke="var(--primary)"
-                  fill="var(--primary-soft)"
-                  strokeWidth={2}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+            {stats ? (
+              <div className="h-full flex flex-col justify-center gap-2 px-3 text-xs text-slate-500">
+                <span>Organizations: <strong>{stats.organizations}</strong></span>
+                <span>Active jobs: <strong>{stats.activeJobs}</strong></span>
+                <span>Applications: <strong>{stats.applications}</strong></span>
+                <span>Interviews: <strong>{stats.interviews}</strong></span>
+              </div>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                Loading platform telemetry…
+              </div>
+            )}
           </div>
         </Card>
       </section>
@@ -198,15 +271,21 @@ export function AdminDashboard() {
         <Card className="home-side-card">
           <div className="home-section-head">
             <h3>System health</h3>
-            <Badge tone="green">Operational</Badge>
+            <Badge tone={apiHealth === "ok" ? "green" : apiHealth === "down" ? "red" : "amber"}>
+              {apiHealth === "ok" ? "Operational" : apiHealth === "down" ? "Unreachable" : "Checking"}
+            </Badge>
           </div>
-          {services.map(([name, status]) => (
-            <div className="home-status-row" key={name}>
-              <i className={status === "Operational" ? "ok" : "warn"} />
-              <span>{name}</span>
-              <small>{status}</small>
-            </div>
-          ))}
+          <div className="home-status-row">
+            <i className={apiHealth === "ok" ? "ok" : apiHealth === "down" ? "warn" : ""} />
+            <span>Application API</span>
+            <small>
+              {apiHealth === "ok"
+                ? "Operational"
+                : apiHealth === "down"
+                  ? "Unavailable"
+                  : "Checking"}
+            </small>
+          </div>
         </Card>
         <Card className="home-side-card">
           <div className="home-section-head">
@@ -219,15 +298,21 @@ export function AdminDashboard() {
               All
             </button>
           </div>
-          {orgs.map(([name, users, usage]) => (
-            <div className="home-org-row" key={name}>
-              <span>
-                <strong>{name}</strong>
-                <small>{users}</small>
-              </span>
-              <Progress value={usage} />
-            </div>
-          ))}
+          {topOrgs.length === 0 ? (
+            <p className="home-muted">No organizations yet.</p>
+          ) : (
+            topOrgs.map((org) => (
+              <div className="home-org-row" key={org.id}>
+                <span>
+                  <strong>{org.name}</strong>
+                  <small>
+                    {org.users} {org.users === 1 ? "user" : "users"} · {org.jobs}{" "}
+                    {org.jobs === 1 ? "job" : "jobs"}
+                  </small>
+                </span>
+              </div>
+            ))
+          )}
         </Card>
       </aside>
     </div>
@@ -265,26 +350,26 @@ export function AgentManagementPage() {
       </div>
       <div className="agent-stats">
         <Card>
-          <span>Active agents</span>
-          <strong>12</strong>
-          <small>
-            <span className="color-dot green" /> Operating normally
-          </small>
+          <span>Agents in catalog</span>
+          <strong>{agentCatalog.length}</strong>
+          <small>Configured in this catalog</small>
+        </Card>
+        <Card>
+          <span>Approval-gated agents</span>
+          <strong>
+            {agentCatalog.filter((a) => a[4].toLowerCase().includes("approval")).length}
+          </strong>
+          <small>Require human approval</small>
         </Card>
         <Card>
           <span>Executions today</span>
-          <strong>48,291</strong>
-          <small>99.4% successful</small>
-        </Card>
-        <Card>
-          <span>Awaiting approval</span>
-          <strong>18</strong>
-          <small>Across 9 organizations</small>
+          <strong>—</strong>
+          <small>No execution telemetry recorded</small>
         </Card>
         <Card>
           <span>Avg. response time</span>
-          <strong>1.8s</strong>
-          <small>Within target</small>
+          <strong>—</strong>
+          <small>Not measured</small>
         </Card>
       </div>
       <Card className="table-card">
@@ -386,15 +471,15 @@ export function AgentManagementPage() {
               </div>
               <div>
                 <dt>Last execution</dt>
-                <dd>2 minutes ago · Successful</dd>
+                <dd>No execution telemetry recorded</dd>
               </div>
             </dl>
             <h3>Recent execution health</h3>
             <div className="execution-health">
               <CheckCircle2 />
               <span>
-                <strong>99.6% successful</strong>
-                <small>12,428 executions in the last 7 days</small>
+                <strong>No execution telemetry</strong>
+                <small>Execution history is not recorded for this agent</small>
               </span>
             </div>
           </div>

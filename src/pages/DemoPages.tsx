@@ -31,6 +31,8 @@ import {
   Progress,
   Select,
 } from "../components/ui"
+import { useAppState } from "../context/AppStateContext"
+import { useAuth } from "../context/AuthContext"
 
 const screens: Record<string, string[]> = {
   "Offers & onboarding": [
@@ -169,7 +171,7 @@ const tableRows: Record<string, string[][]> = {
     ["Kite Commerce", "Growth", "1,847 users", "Review"],
   ],
   Users: [
-    ["Aditi Rao", "Platform administrator", "Talent Network", "Active"],
+    ["Aditi Rao", "Platform administrator", "MakersCorner", "Active"],
     ["Neha Kapoor", "Employer administrator", "Nexora Labs", "Active"],
     ["Priya Sharma", "Candidate", "Independent", "Active"],
     ["Rohan Sen", "Employer recruiter", "Aarav Fintech", "Review"],
@@ -304,7 +306,7 @@ function SettingsDemo({ active }: { active: string }) {
             Description
             <textarea
               className="textarea"
-              defaultValue={`${active} settings for the Talent Network demonstration workspace.`}
+              defaultValue={`${active} settings for the MakersCorner demonstration workspace.`}
             />
           </label>
           <label className="demo-toggle-row span-2">
@@ -609,11 +611,56 @@ export function OnboardingDemo({
   portal: "employer" | "candidate"
 }) {
   const navigate = useNavigate()
+  const { candidateProfile, updateCandidateProfile } = useAppState()
+  const { user, refreshMe } = useAuth()
   const steps = portal === "employer" ? employerSteps : candidateSteps
   const [step, setStep] = useState(0)
   const [uploaded, setUploaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [completionToast, setCompletionToast] = useState("")
+  const [primaryName, setPrimaryName] = useState(
+    portal === "employer"
+      ? user?.organizationName || "Nexora Labs"
+      : user?.fullName || candidateProfile.fullName || "Priya Sharma",
+  )
+  const [secondaryRole, setSecondaryRole] = useState(
+    portal === "employer"
+      ? "201–500 employees"
+      : candidateProfile.headline || "Senior Product Designer",
+  )
+  const [location, setLocation] = useState(
+    portal === "employer"
+      ? "Bengaluru, Karnataka"
+      : candidateProfile.city || "Bengaluru, Karnataka",
+  )
+  const [industryOrWorkStyle, setIndustryOrWorkStyle] = useState(
+    portal === "employer" ? "B2B Software" : "Hybrid",
+  )
+  const [recentCompany, setRecentCompany] = useState("Razorpay")
+  const [experience, setExperience] = useState("7 years")
   const current = steps[step]
   const final = step === steps.length - 1
+
+  const handleComplete = async () => {
+    setSaving(true)
+    try {
+      if (portal === "candidate") {
+        updateCandidateProfile({
+          fullName: primaryName.trim() || candidateProfile.fullName,
+          headline: secondaryRole.trim() || candidateProfile.headline,
+          city: location.trim() || candidateProfile.city,
+        })
+        setCompletionToast("Candidate profile saved.")
+        navigate("/candidate")
+      } else {
+        await refreshMe()
+        setCompletionToast(`${primaryName || "Workspace"} onboarding complete.`)
+        navigate("/employer")
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
   return (
     <div className="onboarding-page">
       <aside className="onboarding-aside">
@@ -621,7 +668,7 @@ export function OnboardingDemo({
           <span>
             <Sparkles />
           </span>
-          Talent Network
+          MakersCorner
         </div>
         <div>
           <span className="eyebrow light">
@@ -723,15 +770,24 @@ export function OnboardingDemo({
               </div>
               <label>
                 Current role
-                <Input defaultValue="Senior Product Designer" />
+                <Input
+                  value={secondaryRole}
+                  onChange={(e) => setSecondaryRole(e.target.value)}
+                />
               </label>
               <label>
                 Most recent company
-                <Input defaultValue="Razorpay" />
+                <Input
+                  value={recentCompany}
+                  onChange={(e) => setRecentCompany(e.target.value)}
+                />
               </label>
               <label>
                 Experience
-                <Input defaultValue="7 years" />
+                <Input
+                  value={experience}
+                  onChange={(e) => setExperience(e.target.value)}
+                />
               </label>
             </div>
           ) : (
@@ -739,33 +795,65 @@ export function OnboardingDemo({
               <label>
                 {portal === "employer" ? "Organization name" : "Full name"}
                 <Input
-                  defaultValue={
-                    portal === "employer" ? "Nexora Labs" : "Priya Sharma"
-                  }
+                  value={primaryName}
+                  onChange={(e) => setPrimaryName(e.target.value)}
                 />
               </label>
               <label>
                 {portal === "employer" ? "Company size" : "Current role"}
-                <Select>
-                  <option>
-                    {portal === "employer"
-                      ? "201–500 employees"
-                      : "Senior Product Designer"}
-                  </option>
+                <Select
+                  value={secondaryRole}
+                  onChange={(e) => setSecondaryRole(e.target.value)}
+                >
+                  {portal === "employer" ? (
+                    <>
+                      <option value="201–500 employees">201–500 employees</option>
+                      <option value="51–200 employees">51–200 employees</option>
+                      <option value="500+ employees">500+ employees</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="Senior Product Designer">
+                        Senior Product Designer
+                      </option>
+                      <option value="Lead Product Designer">
+                        Lead Product Designer
+                      </option>
+                      <option value="Staff Frontend Engineer">
+                        Staff Frontend Engineer
+                      </option>
+                    </>
+                  )}
                 </Select>
               </label>
               <label>
                 {portal === "employer"
                   ? "Primary location"
                   : "Current location"}
-                <Input defaultValue="Bengaluru, Karnataka" />
+                <Input
+                  value={location}
+                  onChange={(e) => setLocation(e.target.value)}
+                />
               </label>
               <label>
                 {portal === "employer" ? "Industry" : "Preferred work style"}
-                <Select>
-                  <option>
-                    {portal === "employer" ? "B2B Software" : "Hybrid"}
-                  </option>
+                <Select
+                  value={industryOrWorkStyle}
+                  onChange={(e) => setIndustryOrWorkStyle(e.target.value)}
+                >
+                  {portal === "employer" ? (
+                    <>
+                      <option value="B2B Software">B2B Software</option>
+                      <option value="Fintech">Fintech</option>
+                      <option value="Healthcare Tech">Healthcare Tech</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="Hybrid">Hybrid</option>
+                      <option value="Remote">Remote</option>
+                      <option value="On-site">On-site</option>
+                    </>
+                  )}
                 </Select>
               </label>
               {current[0] === "Branding" && (
@@ -782,6 +870,11 @@ export function OnboardingDemo({
               )}
             </div>
           )}
+          {completionToast && (
+            <p className="text-xs font-medium text-emerald-700 mt-2">
+              {completionToast}
+            </p>
+          )}
           <div className="onboarding-actions">
             <Button
               variant="ghost"
@@ -792,10 +885,9 @@ export function OnboardingDemo({
               Back
             </Button>
             <Button
+              disabled={saving}
               onClick={() =>
-                final
-                  ? navigate(portal === "employer" ? "/employer" : "/candidate")
-                  : setStep(step + 1)
+                final ? void handleComplete() : setStep(step + 1)
               }
             >
               {final

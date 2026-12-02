@@ -1,191 +1,602 @@
 import { useState } from "react"
-import { Link, useNavigate } from "react-router"
+import { Link, Navigate, useNavigate } from "react-router"
 import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  Command,
+  Briefcase,
+  Building2,
+  CheckCircle2,
   Eye,
   EyeOff,
-  Home,
-  ShieldCheck,
+  GraduationCap,
   Sparkles,
 } from "lucide-react"
-import { Button, Input } from "../components/ui"
+import { useAuth } from "../context/AuthContext"
 
-export function LoginPage({ type }: { type: "employer" | "candidate" }) {
-  const [show, setShow] = useState(false)
-  const [error, setError] = useState("")
+const CITY_OPTIONS = [
+  "Bengaluru",
+  "Mumbai",
+  "Delhi NCR (Gurugram / Noida)",
+  "Hyderabad",
+  "Pune",
+  "Chennai",
+  "Kolkata",
+  "Ahmedabad",
+  "Remote / Anywhere in India",
+]
+
+/** Legacy LoginPage — redirects to the PublicHomePage slide-over login drawer */
+export function LoginPage() {
+  return <Navigate to="/?login=1" replace />
+}
+
+/** Naukri-style Registration Page for Candidates & Employers */
+export function RegisterPage({
+  defaultPortal = "candidate",
+}: {
+  defaultPortal?: "candidate" | "employer"
+}) {
   const navigate = useNavigate()
-  const isEmployer = type === "employer"
-  const submit = () => {
-    const email = (document.getElementById(`${type}-email`) as HTMLInputElement)
-      ?.value
-    if (!email?.includes("@"))
-      return setError("Enter a valid work email address.")
-    navigate(isEmployer ? "/employer" : "/candidate")
+  const { register } = useAuth()
+
+  const [portal, setPortal] = useState<"candidate" | "employer">(defaultPortal)
+  const [fullName, setFullName] = useState("")
+  const [email, setEmail] = useState("")
+  const [password, setPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [showPassword, setShowPassword] = useState(false)
+  const [phone, setPhone] = useState("")
+  const [workStatus, setWorkStatus] = useState<"experienced" | "fresher">("experienced")
+  const [noticePeriod, setNoticePeriod] = useState("Immediate")
+  const [city, setCity] = useState("Bengaluru")
+  const [headline, setHeadline] = useState("")
+  const [skillsText, setSkillsText] = useState("")
+  const [organizationName, setOrganizationName] = useState("")
+
+  const [error, setError] = useState("")
+  const [pendingNotice, setPendingNotice] = useState("")
+  const [submitting, setSubmitting] = useState(false)
+
+  const switchPortal = (next: "candidate" | "employer") => {
+    if (next === portal) return
+    setError("")
+    setPendingNotice("")
+    setEmail("")
+    setPassword("")
+    setConfirmPassword("")
+    setOrganizationName("")
+    setPortal(next)
   }
+
+  const passwordStrength =
+    password.length >= 10 && /[A-Z]/.test(password) && /\d/.test(password)
+      ? "Strong"
+      : password.length >= 8
+        ? "Medium"
+        : password.length > 0
+          ? "Weak"
+          : ""
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (pendingNotice) return
+    setError("")
+    setPendingNotice("")
+
+    if (!fullName.trim()) {
+      setError("Full name is required.")
+      return
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setError("Enter a valid email address.")
+      return
+    }
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.")
+      return
+    }
+    if (password !== confirmPassword) {
+      setError("Passwords do not match.")
+      return
+    }
+
+    const cleanPhone = phone.replace(/\D/g, "")
+    if (portal === "employer") {
+      setError("Enterprise accounts can only be provisioned by a Platform Admin.")
+      return
+    } else {
+      if (cleanPhone.length !== 10) {
+        setError("Enter a valid 10-digit mobile number.")
+        return
+      }
+      if (!city.trim()) {
+        setError("Current city is required.")
+        return
+      }
+      if (!skillsText.trim()) {
+        setError("Please enter at least one skill (comma-separated).")
+        return
+      }
+    }
+
+    const parsedSkills = skillsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+
+    setSubmitting(true)
+    try {
+      const result = await register({
+        email: email.trim(),
+        password,
+        fullName: fullName.trim(),
+        portal: "candidate",
+        phone: cleanPhone,
+        workStatus,
+        noticePeriod,
+        city: city.trim(),
+        headline: headline.trim() || (workStatus === "fresher" ? "Fresher · Open to opportunities" : undefined),
+        skills: parsedSkills,
+      })
+
+      if (result.pendingApproval) {
+        setPendingNotice(
+          result.message ||
+            "Your account is pending approval.",
+        )
+        return
+      }
+
+      navigate("/candidate")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to create account.")
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   return (
-    <div className="auth-page">
-      <section className="auth-story">
-        <div
-          className="auth-brand cursor-pointer flex items-center justify-between"
-          onClick={() => navigate("/")}
-          title="Return to Public Home"
-        >
-          <div className="flex items-center gap-2">
-            <span>
-              <Command size={20} />
+    <div className="min-h-screen bg-[#F8F9FA] text-slate-900 font-sans">
+      {/* Top Navbar */}
+      <header className="bg-white border-b border-slate-200/80 sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+          <Link to="/" className="flex items-center gap-2.5 no-underline">
+            <div className="w-8 h-8 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs">
+              <Sparkles size={16} className="fill-white" />
+            </div>
+            <span className="font-extrabold text-xl tracking-tight text-slate-900">
+              Talent<span className="text-blue-600">Network</span>
             </span>
-            Talent Network
-          </div>
-          <span className="text-xs text-white/75 hover:text-white flex items-center gap-1 font-medium bg-white/10 px-2.5 py-1 rounded-full transition">
-            <Home size={13} /> Home
-          </span>
-        </div>
-        <div className="story-copy">
-          <span className="eyebrow light">
-            <Sparkles size={15} /> Responsible AI for better hiring
-          </span>
-          <h1>
-            {isEmployer
-              ? "Build exceptional teams, with confidence."
-              : "Your next career move starts here."}
-          </h1>
-          <p>
-            {isEmployer
-              ? "A unified talent intelligence platform for faster, fairer, and more human hiring."
-              : "Discover roles that fit your ambitions and prepare for every opportunity."}
-          </p>
-          <div className="trust-list">
-            <span>
-              <Check /> Explainable candidate matching
-            </span>
-            <span>
-              <Check /> Human decisions at every step
-            </span>
-            <span>
-              <Check /> Enterprise-grade privacy
-            </span>
+          </Link>
+
+          <div className="text-xs sm:text-sm text-slate-600">
+            Already Registered?{" "}
+            <Link
+              to="/?login=1"
+              className="font-semibold text-blue-600 hover:underline"
+            >
+              Login
+            </Link>{" "}
+            here
           </div>
         </div>
-        <div className="story-proof">
-          <div className="proof-avatars">
-            <i>AS</i>
-            <i>RM</i>
-            <i>NK</i>
-          </div>
-          <p>Trusted by talent teams at 250+ growing companies across India</p>
-        </div>
-      </section>
-      <section className="auth-form-wrap">
-        <div className="auth-form">
-          <div className="flex items-center justify-between mb-4">
-            <button
-              type="button"
-              onClick={() => navigate("/")}
-              className="text-xs text-slate-500 hover:text-blue-600 flex items-center gap-1.5 font-medium transition cursor-pointer"
-            >
-              <ArrowLeft size={14} /> Back to Public Home
-            </button>
-          </div>
-          <div
-            className="mobile-auth-brand cursor-pointer"
-            onClick={() => navigate("/")}
-            title="Return to Public Home"
-          >
-            <Command size={20} /> Talent Network
-          </div>
-          <div className="auth-quick-switcher">
-            <button
-              type="button"
-              className={!isEmployer ? "active" : ""}
-              onClick={() => navigate("/candidate/login")}
-            >
-              Candidate
-            </button>
-            <button
-              type="button"
-              className={isEmployer ? "active" : ""}
-              onClick={() => navigate("/employer/login")}
-            >
-              Employer
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate(isEmployer ? "/employer" : "/candidate")}
-            >
-              Open Workspace →
-            </button>
-          </div>
-          <span className="eyebrow">
-            {isEmployer ? "Employer workspace" : "Candidate portal"}
-          </span>
-          <h2>Welcome back</h2>
-          <p>
-            Enter your details to access your{" "}
-            {isEmployer ? "hiring workspace" : "career dashboard"}.
-          </p>
-          <div className="form-stack">
-            <label>
-              Email address
-              <Input
-                id={`${type}-email`}
-                type="email"
-                placeholder={isEmployer ? "you@company.com" : "you@email.com"}
-                defaultValue={
-                  isEmployer ? "neha@nexoralabs.in" : "priya.sharma@email.com"
-                }
-              />
-            </label>
-            <label>
-              Password
-              <div className="password-field">
-                <Input
-                  type={show ? "text" : "password"}
-                  defaultValue="talentnetwork"
-                />
-                <Button
-                  variant="ghost"
-                  aria-label="Toggle password"
-                  onClick={() => setShow(!show)}
-                >
-                  {show ? <EyeOff /> : <Eye />}
-                </Button>
+      </header>
+
+      {/* Main Content */}
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-10">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Info Card */}
+          <aside className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/80 p-6 shadow-2xs lg:sticky lg:top-24">
+            <div className="flex justify-center mb-5">
+              <div className="w-28 h-28 rounded-full bg-blue-50 border border-blue-100 flex items-center justify-center relative">
+                {portal === "candidate" ? (
+                  <GraduationCap size={48} className="text-blue-600" />
+                ) : (
+                  <Building2 size={48} className="text-blue-600" />
+                )}
+                <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-orange-400/90" />
               </div>
-            </label>
-            {error && <span className="form-error">{error}</span>}
-            <div className="form-row">
-              <label className="check-row">
-                <Input type="checkbox" defaultChecked /> Keep me signed in
-              </label>
-              <Link to={`/${type}/forgot`}>Forgot password?</Link>
             </div>
-            <Button className="full-btn" onClick={submit}>
-              Sign in <ArrowRight size={17} />
-            </Button>
-            <div className="or">
-              <span />
-              or continue with
-              <span />
+
+            <h2 className="text-base font-bold text-slate-900 text-center mb-4">
+              {portal === "candidate"
+                ? "On registering, you can"
+                : "For verified employers"}
+            </h2>
+
+            <ul className="space-y-3 text-xs sm:text-sm text-slate-600">
+              {(portal === "candidate"
+                ? [
+                    "Build your profile and let recruiters find you",
+                    "Get job postings delivered right to your email",
+                    "Find a job and grow your career",
+                  ]
+                : [
+                    "Access 1.2M+ pre-vetted tech & leadership profiles",
+                    "Run AI matching, structured interviews & offers",
+                    "Fast admin verification before workspace activation",
+                  ]
+              ).map((item) => (
+                <li key={item} className="flex items-start gap-2.5">
+                  <CheckCircle2
+                    size={16}
+                    className="text-emerald-500 shrink-0 mt-0.5"
+                  />
+                  <span className="leading-snug">{item}</span>
+                </li>
+              ))}
+            </ul>
+          </aside>
+
+          {/* Right Form Card */}
+          <section className="lg:col-span-8 bg-white rounded-2xl border border-slate-200/80 p-6 sm:p-8 shadow-2xs">
+            {/* Portal Switcher */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
+              <div>
+                <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
+                  {portal === "candidate"
+                    ? "Create your TalentNetwork profile"
+                    : "Register your Employer workspace"}
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+                  {portal === "candidate"
+                    ? "Search & apply to jobs from India's Top Tech & Leadership Network"
+                    : "Submit your organization details for quick Admin approval"}
+                </p>
+              </div>
+
+              <div className="inline-grid grid-cols-2 p-1 bg-slate-100 rounded-xl shrink-0">
+                <button
+                  type="button"
+                  onClick={() => switchPortal("candidate")}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    portal === "candidate"
+                      ? "bg-white text-blue-600 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Candidate
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchPortal("employer")}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    portal === "employer"
+                      ? "bg-white text-blue-600 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Employer
+                </button>
+              </div>
             </div>
-            <Button variant="secondary" className="full-btn">
-              <span className="google-g">G</span> Continue with Google
-            </Button>
-          </div>
-          <p className="auth-bottom">
-            New to Talent Network?{" "}
-            <Link to={`/${type}/register`}>Create an account</Link>
-          </p>
-          <div className="security-note">
-            <ShieldCheck size={15} /> Your data is encrypted and protected.
-          </div>
+
+            <form onSubmit={handleSubmit} className="space-y-5">
+              {/* Full Name */}
+              <div>
+                <label
+                  htmlFor="reg-fullname"
+                  className="block text-xs font-bold text-slate-800 mb-1.5"
+                >
+                  Full name<span className="text-rose-500">*</span>
+                </label>
+                <input
+                  id="reg-fullname"
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="What is your name?"
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                />
+              </div>
+
+              {/* Email ID */}
+              <div>
+                <label
+                  htmlFor="reg-email"
+                  className="block text-xs font-bold text-slate-800 mb-1.5"
+                >
+                  {portal === "employer" ? "Work Email ID" : "Email ID"}
+                  <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  id="reg-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={
+                    portal === "employer"
+                      ? "you@company.com"
+                      : "Tell us your Email ID"
+                  }
+                  className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  {portal === "candidate"
+                    ? "We'll send relevant jobs and updates to this email"
+                    : "Your organization approval update will be sent to this address"}
+                </p>
+              </div>
+
+              {/* Password & Confirm Password */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="reg-password"
+                    className="block text-xs font-bold text-slate-800 mb-1.5"
+                  >
+                    Password<span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="reg-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={8}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="(Minimum 8 characters)"
+                      className="w-full px-4 py-2.5 pr-12 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      aria-label="Toggle password visibility"
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    {passwordStrength ? `Strength: ${passwordStrength}` : "Use 8+ chars with uppercase & numbers"}
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="reg-confirm-password"
+                    className="block text-xs font-bold text-slate-800 mb-1.5"
+                  >
+                    Confirm password<span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    id="reg-confirm-password"
+                    type={showPassword ? "text" : "password"}
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                  />
+                </div>
+              </div>
+
+              {portal === "employer" ? (
+                <div>
+                  <label
+                    htmlFor="reg-org"
+                    className="block text-xs font-bold text-slate-800 mb-1.5"
+                  >
+                    Organization name<span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    id="reg-org"
+                    type="text"
+                    required
+                    value={organizationName}
+                    onChange={(e) => setOrganizationName(e.target.value)}
+                    placeholder="Your company name"
+                    className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                  />
+                </div>
+              ) : (
+                <>
+                  {/* Mobile Number */}
+                  <div>
+                    <label
+                      htmlFor="reg-phone"
+                      className="block text-xs font-bold text-slate-800 mb-1.5"
+                    >
+                      Mobile number<span className="text-rose-500">*</span>
+                    </label>
+                    <div className="flex items-center rounded-xl border border-slate-200 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 transition overflow-hidden">
+                      <span className="pl-4 pr-2 text-sm font-semibold text-slate-600 select-none">
+                        +91
+                      </span>
+                      <input
+                        id="reg-phone"
+                        type="tel"
+                        required
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        placeholder="Enter your mobile number"
+                        className="w-full py-2.5 pr-4 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden bg-transparent"
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      Recruiters will contact you on this number
+                    </p>
+                  </div>
+
+                  {/* Work Status */}
+                  <div>
+                    <span className="block text-xs font-bold text-slate-800 mb-2">
+                      Work status<span className="text-rose-500">*</span>
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setWorkStatus("experienced")}
+                        className={`p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition cursor-pointer ${
+                          workStatus === "experienced"
+                            ? "border-blue-500 bg-blue-50/40 ring-1 ring-blue-500"
+                            : "border-slate-200 hover:border-slate-300 bg-white"
+                        }`}
+                      >
+                        <div>
+                          <div className="text-sm font-bold text-slate-900">
+                            I&apos;m experienced
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                            I have work experience (excluding internships)
+                          </div>
+                        </div>
+                        <div className="w-10 h-10 rounded-xl bg-orange-50 text-orange-600 flex items-center justify-center shrink-0">
+                          <Briefcase size={20} />
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setWorkStatus("fresher")}
+                        className={`p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition cursor-pointer ${
+                          workStatus === "fresher"
+                            ? "border-blue-500 bg-blue-50/40 ring-1 ring-blue-500"
+                            : "border-slate-200 hover:border-slate-300 bg-white"
+                        }`}
+                      >
+                        <div>
+                          <div className="text-sm font-bold text-slate-900">
+                            I&apos;m a fresher
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">
+                            I am a student / Haven&apos;t worked after graduation
+                          </div>
+                        </div>
+                        <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                          <GraduationCap size={20} />
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Current City Dropdown & Primary Role */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="reg-city"
+                        className="block text-xs font-bold text-slate-800 mb-1.5"
+                      >
+                        Current city<span className="text-rose-500">*</span>
+                      </label>
+                      <select
+                        id="reg-city"
+                        required
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                      >
+                        {CITY_OPTIONS.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reg-headline"
+                        className="block text-xs font-bold text-slate-800 mb-1.5"
+                      >
+                        Primary role / headline{" "}
+                        <span className="font-normal text-slate-400">(optional)</span>
+                      </label>
+                      <input
+                        id="reg-headline"
+                        type="text"
+                        value={headline}
+                        onChange={(e) => setHeadline(e.target.value)}
+                        placeholder="e.g. Senior Product Designer"
+                        className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Notice Period & Top Skills */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="reg-notice"
+                        className="block text-xs font-bold text-slate-800 mb-1.5"
+                      >
+                        Availability / Notice period
+                      </label>
+                      <select
+                        id="reg-notice"
+                        value={noticePeriod}
+                        onChange={(e) => setNoticePeriod(e.target.value)}
+                        className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                      >
+                        {["Immediate", "15 days", "30 days", "60 days", "90 days"].map((n) => (
+                          <option key={n} value={n}>
+                            {n}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="reg-skills"
+                        className="block text-xs font-bold text-slate-800 mb-1.5"
+                      >
+                        Key skills (comma-separated)<span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        id="reg-skills"
+                        type="text"
+                        required
+                        value={skillsText}
+                        onChange={(e) => setSkillsText(e.target.value)}
+                        placeholder="e.g. React, TypeScript, Figma, System Design"
+                        className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {error && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
+                  {error}
+                </div>
+              )}
+
+              {pendingNotice && (
+                <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-1">
+                  <strong className="block font-bold">
+                    Request Submitted · Pending Admin Approval
+                  </strong>
+                  <p className="leading-relaxed">{pendingNotice}</p>
+                </div>
+              )}
+
+              <div className="pt-2">
+                <button
+                  type="submit"
+                  disabled={submitting || Boolean(pendingNotice)}
+                  className="px-7 py-3 rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition cursor-pointer"
+                >
+                  {submitting
+                    ? "Creating account..."
+                    : pendingNotice
+                      ? "Request Submitted"
+                      : portal === "employer"
+                        ? "Submit Employer Request"
+                        : "Register now"}
+                </button>
+              </div>
+            </form>
+          </section>
         </div>
-      </section>
+      </main>
     </div>
   )
 }
 
+/** Legacy SimpleAuthPage — delegates register to RegisterPage and forgot to login drawer */
 export function SimpleAuthPage({
   kind,
   portal = "employer",
@@ -193,71 +604,8 @@ export function SimpleAuthPage({
   kind: "register" | "forgot"
   portal?: "employer" | "candidate"
 }) {
-  const navigate = useNavigate()
-  return (
-    <div className="center-auth">
-      <div className="simple-auth">
-        <div
-          className="auth-brand dark cursor-pointer flex items-center justify-between"
-          onClick={() => navigate("/")}
-          title="Return to Public Home"
-        >
-          <div className="flex items-center gap-2">
-            <span>
-              <Command size={20} />
-            </span>
-            Talent Network
-          </div>
-          <span className="text-xs text-slate-500 hover:text-blue-600 flex items-center gap-1 font-medium transition">
-            <Home size={13} /> Home
-          </span>
-        </div>
-        <span className="eyebrow">
-          {kind === "register" ? "Create your workspace" : "Account recovery"}
-        </span>
-        <h1>
-          {kind === "register"
-            ? "Start hiring with clarity"
-            : "Reset your password"}
-        </h1>
-        <p>
-          {kind === "register"
-            ? "Set up your organization and invite your hiring team."
-            : "We’ll send a secure reset link to your email address."}
-        </p>
-        <div className="form-stack">
-          <label>
-            Work email
-            <Input placeholder="you@company.com" />
-          </label>
-          {kind === "register" && (
-            <>
-              <label>
-                Full name
-                <Input placeholder="Your name" />
-              </label>
-              <label>
-                Organization
-                <Input placeholder="Company name" />
-              </label>
-            </>
-          )}
-          <Button
-            className="full-btn"
-            onClick={() =>
-              navigate(
-                kind === "register"
-                  ? `/${portal}/onboarding`
-                  : `/${portal}/login`,
-              )
-            }
-          >
-            {kind === "register" ? "Create account" : "Send reset link"}{" "}
-            <ArrowRight size={17} />
-          </Button>
-        </div>
-        <Link to={`/${portal}/login`}>Back to sign in</Link>
-      </div>
-    </div>
-  )
+  if (kind === "register") {
+    return <RegisterPage defaultPortal={portal} />
+  }
+  return <Navigate to="/?login=1" replace />
 }

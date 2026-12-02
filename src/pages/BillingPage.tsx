@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { useAppState } from "../context/AppStateContext"
 import {
   Check,
   CheckCircle2,
@@ -112,46 +113,53 @@ export const subscriptionPlans: BillingPlan[] = [
 ]
 
 export function BillingPage() {
+  const { jobsList } = useAppState()
   const [billingCycle, setBillingCycle] = useState<"monthly" | "annual">("annual")
-  const [plans] = useState(subscriptionPlans)
+  const [plans, setPlans] = useState(subscriptionPlans)
+  const [bonusCredits, setBonusCredits] = useState(0)
+  const [selectedTopUp, setSelectedTopUp] = useState<"1000" | "5000">("1000")
   const [topUpModalOpen, setTopUpModalOpen] = useState(false)
   const [upgradePlanModal, setUpgradePlanModal] = useState<BillingPlan | null>(null)
   const [toast, setToast] = useState("")
 
-  // Usage telemetry
+  const currentPlan = plans.find((p) => p.current) || plans[2]
+
+  // Live usage telemetry
   const usage = {
-    jobsUsed: 12,
-    jobsMax: 20,
-    resumesUnlocked: 1840,
-    resumesMax: 2500,
-    outreachSent: 340,
+    jobsUsed: jobsList.length,
+    jobsMax: currentPlan.id === "free" ? 1 : currentPlan.id === "starter" ? 5 : currentPlan.id === "professional" ? 20 : 100,
+    resumesUnlocked: 0,
+    resumesMax: (currentPlan.id === "free" ? 50 : currentPlan.id === "starter" ? 500 : 2500) + bonusCredits,
+    outreachSent: 0,
     outreachMax: 500,
-    agentHours: 42.5,
+    agentHours: 0,
     agentMax: 100,
   }
 
-  const invoices = [
-    {
-      id: "INV-2026-004",
-      date: "01 Nov 2026",
-      amountINR: "₹64,898.82",
-      gstINR: "₹11,681.78",
-      totalINR: "₹76,580.60",
-      status: "Paid",
-      hsn: "998311 (IT Software SaaS)",
-      period: "Nov 2026 – Nov 2027",
-    },
-    {
-      id: "INV-2025-012",
-      date: "01 Nov 2025",
-      amountINR: "₹59,999.00",
-      gstINR: "₹10,799.82",
-      totalINR: "₹70,798.82",
-      status: "Paid",
-      hsn: "998311",
-      period: "Nov 2025 – Nov 2026",
-    },
-  ]
+  const downloadInvoiceFile = (invId: string, amount: string, period: string) => {
+    const text = `TAX INVOICE: ${invId}\nPlan: ${currentPlan.name}\nPeriod: ${period}\nTotal: ${amount}\n`
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `${invId}.txt`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    setToast(`Downloaded invoice ${invId}.txt`)
+  }
+
+  const invoices: {
+    id: string
+    date: string
+    amountINR: string
+    gstINR: string
+    totalINR: string
+    status: string
+    hsn: string
+    period: string
+  }[] = []
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -160,8 +168,8 @@ export function BillingPage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">SaaS Monetization & Licensing</span>
-            <Badge tone="green">Active: Professional Scale</Badge>
-            <Badge tone="blue">GST Verified: 29AABCN8291M1Z4</Badge>
+            <Badge tone="green">Active: {currentPlan.name}</Badge>
+            <Badge tone="blue">GST invoices on request</Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
             Subscription, Usage & Invoicing
@@ -174,7 +182,14 @@ export function BillingPage() {
           <Button variant="secondary" onClick={() => setTopUpModalOpen(true)}>
             <Zap size={15} /> Purchase Add-on Credits
           </Button>
-          <Button onClick={() => setToast("Latest GST invoice downloaded as PDF")}>
+          <Button
+            disabled={invoices.length === 0}
+            onClick={() => {
+              if (invoices.length > 0) {
+                downloadInvoiceFile(invoices[0].id, invoices[0].totalINR, invoices[0].period)
+              }
+            }}
+          >
             <Download size={15} /> Download Tax Invoice
           </Button>
         </div>
@@ -191,7 +206,11 @@ export function BillingPage() {
             {usage.jobsMax - usage.jobsUsed} Available
           </strong>
           <Progress value={(usage.jobsUsed / usage.jobsMax) * 100} tone="blue" />
-          <small className="text-xs text-gray-500 mt-1 block">60% quota utilized this month</small>
+          <small className="text-xs text-gray-500 mt-1 block">
+            {usage.jobsMax > 0
+              ? `${Math.round((usage.jobsUsed / usage.jobsMax) * 100)}% quota utilized`
+              : "No quota configured"}
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600">
@@ -215,7 +234,7 @@ export function BillingPage() {
             {usage.outreachMax - usage.outreachSent} Credits
           </strong>
           <Progress value={(usage.outreachSent / usage.outreachMax) * 100} tone="green" />
-          <small className="text-xs text-gray-500 mt-1 block">68% response rate recorded</small>
+          <small className="text-xs text-gray-500 mt-1 block">Outreach credits included in your plan</small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
@@ -224,10 +243,10 @@ export function BillingPage() {
             <span className="text-amber-700 font-bold">{usage.agentHours}h / 100h</span>
           </div>
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
-            57.5 hrs left
+            {Math.max(0, usage.agentMax - usage.agentHours)} hrs left
           </strong>
           <Progress value={(usage.agentHours / usage.agentMax) * 100} tone="blue" />
-          <small className="text-xs text-gray-500 mt-1 block">All 10 agents enabled</small>
+          <small className="text-xs text-gray-500 mt-1 block">{currentPlan.agentAccess}</small>
         </Card>
       </div>
 
@@ -323,7 +342,14 @@ export function BillingPage() {
                     <Button
                       variant={p.recommended ? "primary" : "secondary"}
                       className="w-full text-xs h-9"
-                      onClick={() => setUpgradePlanModal(p)}
+                      onClick={() => {
+                        if (p.id === "free") {
+                          setPlans((prev) => prev.map((item) => ({ ...item, current: item.id === "free" })))
+                          setToast("Switched to Free Trial plan.")
+                          return
+                        }
+                        setUpgradePlanModal(p)
+                      }}
                     >
                       {p.id === "free" ? "Downgrade to Free" : "Upgrade to " + p.name}
                     </Button>
@@ -360,6 +386,13 @@ export function BillingPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
+              {invoices.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-6 px-3 text-center text-xs text-gray-500">
+                    No invoices have been issued for this workspace yet.
+                  </td>
+                </tr>
+              )}
               {invoices.map((inv) => (
                 <tr key={inv.id} className="hover:bg-gray-50/60 transition">
                   <td className="py-3 px-3 font-mono font-bold text-gray-900">{inv.id}</td>
@@ -375,7 +408,7 @@ export function BillingPage() {
                     <Button
                       variant="ghost"
                       className="h-7 text-xs text-blue-600 hover:text-blue-800"
-                      onClick={() => setToast(`Downloaded tax invoice ${inv.id} with GST breakdown`)}
+                      onClick={() => downloadInvoiceFile(inv.id, inv.totalINR, inv.period)}
                     >
                       <Download size={13} /> PDF
                     </Button>
@@ -400,11 +433,13 @@ export function BillingPage() {
               </Button>
               <Button
                 onClick={() => {
+                  const add = selectedTopUp === "5000" ? 2500 : 1000
+                  setBonusCredits((c) => c + add)
                   setTopUpModalOpen(false)
-                  setToast("Payment successful via UPI! 1,000 credits added to your workspace.")
+                  setToast(`Added ${add.toLocaleString()} bonus credits to your workspace.`)
                 }}
               >
-                Pay ₹4,999 + GST via UPI
+                {selectedTopUp === "5000" ? "Pay ₹7,499 + GST via UPI" : "Pay ₹4,999 + GST via UPI"}
               </Button>
             </>
           }
@@ -413,14 +448,20 @@ export function BillingPage() {
             <p>Select credit booster pack to immediately increase monthly search or autonomous messaging quotas:</p>
 
             <div className="grid grid-cols-2 gap-3">
-              <div className="p-3 bg-blue-50/70 border-2 border-blue-600 rounded-xl cursor-pointer">
+              <div
+                onClick={() => setSelectedTopUp("1000")}
+                className={`p-3 rounded-xl cursor-pointer ${selectedTopUp === "1000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200"}`}
+              >
                 <Badge tone="blue">Popular</Badge>
                 <strong className="block text-sm font-bold text-blue-900 mt-1">1,000 Resume Unlocks</strong>
                 <span className="text-xs text-blue-700 font-semibold block mt-0.5">₹4,999 (+18% GST)</span>
                 <small className="text-[10px] text-gray-500 mt-1 block">Valid for 90 days</small>
               </div>
 
-              <div className="p-3 bg-white border border-gray-200 rounded-xl hover:border-blue-400 cursor-pointer">
+              <div
+                onClick={() => setSelectedTopUp("5000")}
+                className={`p-3 rounded-xl cursor-pointer ${selectedTopUp === "5000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200 hover:border-blue-400"}`}
+              >
                 <Badge tone="purple">WhatsApp Pack</Badge>
                 <strong className="block text-sm font-bold text-gray-900 mt-1">2,500 WhatsApp NVites</strong>
                 <span className="text-xs text-gray-700 font-semibold block mt-0.5">₹7,499 (+18% GST)</span>
@@ -453,12 +494,13 @@ export function BillingPage() {
               </Button>
               <Button
                 onClick={() => {
-                  const pName = upgradePlanModal.name
+                  const target = upgradePlanModal
+                  setPlans((prev) => prev.map((item) => ({ ...item, current: item.id === target.id })))
                   setUpgradePlanModal(null)
-                  setToast(`Upgraded subscription to ${pName}! GST invoice dispatched to billing contact.`)
+                  setToast(`Switched subscription to ${target.name}.`)
                 }}
               >
-                Confirm & Pay with Razorpay
+                Confirm Plan Change
               </Button>
             </>
           }

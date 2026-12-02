@@ -41,7 +41,8 @@ import {
   Input,
 } from "../ui"
 import { adminNav, candidateNav, employerNav } from "./nav"
-import { candidates, jobs } from "../../data/mockData"
+import { useAppState } from "../../context/AppStateContext"
+import { useAuth } from "../../context/AuthContext"
 
 export type NavItem = {
   label: string
@@ -90,77 +91,13 @@ const readLayout = (): NavLayout => {
     : "topnav"
 }
 
-const portalNotifications = {
-  Candidate: [
-    {
-      id: "c1",
-      title: "Interview tomorrow at 10:00 AM",
-      detail: "Portfolio review with Nexora Labs · Google Meet",
-      time: "14m ago",
-      to: "/candidate/interviews",
-      unread: true,
-    },
-    {
-      id: "c2",
-      title: "92% match: Senior React Developer",
-      detail: "Zentrix Labs · Verified salary ₹18–26 LPA",
-      time: "1h ago",
-      to: "/candidate/jobs",
-      unread: true,
-    },
-    {
-      id: "c3",
-      title: "3 resume improvements ready",
-      detail: "Tailor your profile in Application Studio",
-      time: "3h ago",
-      to: "/candidate/application-studio",
-      unread: false,
-    },
-  ],
-  Employer: [
-    {
-      id: "e1",
-      title: "Priya Sharma (94% match) shortlisted",
-      detail: "Senior Product Designer · Ready for interview",
-      time: "8m ago",
-      to: "/employer/candidates/priya",
-      unread: true,
-    },
-    {
-      id: "e2",
-      title: "New WhatsApp reply from Priya Sharma",
-      detail: "“Tuesday at 11 works for me.”",
-      time: "22m ago",
-      to: "/employer/communication",
-      unread: true,
-    },
-    {
-      id: "e3",
-      title: "AI Match Agent evaluated 38 profiles",
-      detail: "4 strong-evidence candidates surfaced",
-      time: "2h ago",
-      to: "/employer/matching",
-      unread: false,
-    },
-  ],
-  "Platform Admin": [
-    {
-      id: "a1",
-      title: "18 agent actions awaiting approval",
-      detail: "Across 9 enterprise organizations",
-      time: "5m ago",
-      to: "/admin/agents",
-      unread: true,
-    },
-    {
-      id: "a2",
-      title: "Platform uptime at 99.99%",
-      detail: "All 5 core orchestration services healthy",
-      time: "1h ago",
-      to: "/admin",
-      unread: false,
-    },
-  ],
+type ShellNotification = {
+  id: string
+  title: string
+  detail: string
+  time: string
+  to: string
+  createdAt?: string
 }
 
 const nextStepGuide: Record<
@@ -169,7 +106,7 @@ const nextStepGuide: Record<
 > = {
   "/candidate": {
     hint: "Ready to explore roles matched to your verified skills?",
-    label: "Explore 1,240 Matched Jobs",
+    label: "Explore Matched Jobs",
     to: "/candidate/jobs",
   },
   "/candidate/jobs": {
@@ -253,6 +190,18 @@ const signatureTourSteps = [
   },
 ]
 
+const THEME_KEY = "tn-theme"
+const readInitialDark = (): boolean => {
+  try {
+    const saved = localStorage.getItem(THEME_KEY)
+    if (saved === "dark") return true
+    if (saved === "light") return false
+  } catch { /* ignore */ }
+  return typeof document !== "undefined"
+    ? document.documentElement.getAttribute("data-theme") === "dark"
+    : false
+}
+
 export function AppShell({
   portal,
   nav,
@@ -269,19 +218,41 @@ export function AppShell({
   const [commandQuery, setCommandQuery] = useState("")
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [notifOpen, setNotifOpen] = useState(false)
-  const [readIds, setReadIds] = useState<string[]>([])
+  const { user, token, logout } = useAuth()
+  const [notifItems, setNotifItems] = useState<ShellNotification[]>([])
+  const [notifLoading, setNotifLoading] = useState(false)
+  const readNotifKey = `tn-notif-read-${user?.id || "anon"}`
+  const [readIds, setReadIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(readNotifKey)
+      const parsed = raw ? JSON.parse(raw) : []
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  })
   const [tourMinimized, setTourMinimized] = useState(true)
   const [layout, setLayout] = useState<NavLayout>(readLayout)
   const [layoutOpen, setLayoutOpen] = useState(false)
   const [openGroup, setOpenGroup] = useState<string | null>(null)
-  const [dark, setDark] = useState(() =>
-    typeof document !== "undefined"
-      ? document.documentElement.getAttribute("data-theme") === "dark"
-      : false,
-  )
+  const [dark, setDark] = useState<boolean>(readInitialDark)
 
   const location = useLocation()
   const navigate = useNavigate()
+  const { candidatesList, jobsList } = useAppState()
+  const displayName = user?.fullName || "Authenticated User"
+  const displayRole = user?.role || portal
+  const workspaceLabel = user?.organizationName || (portal === "Platform Admin" ? "MakersCorner HQ" : displayName)
+  const workspaceInitials = workspaceLabel
+    .split(" ")
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || "")
+    .join("") || "TN"
+  const handleSignOut = () => {
+    logout()
+    navigate("/")
+  }
   const isAdmin = portal === "Platform Admin"
   const portalSlug =
     portal === "Employer"
@@ -291,11 +262,48 @@ export function AppShell({
         : "admin"
 
   useEffect(() => {
+    try {
+      localStorage.setItem(readNotifKey, JSON.stringify(readIds))
+    } catch { /* ignore */ }
+  }, [readIds, readNotifKey])
+
+  useEffect(() => {
+    if (!token || token.startsWith("demo-local-")) {
+      setNotifItems([])
+      return
+    }
+    let active = true
+    setNotifLoading(true)
+    void (async () => {
+      try {
+        const res = await fetch("/api/notifications", {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = (await res.json()) as { notifications?: ShellNotification[] }
+        if (active && Array.isArray(data.notifications)) {
+          setNotifItems(data.notifications)
+        }
+      } catch {
+        /* offline: keep the last known feed */
+      } finally {
+        if (active) setNotifLoading(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [token, location.pathname])
+
+  useEffect(() => {
     if (dark) {
       document.documentElement.setAttribute("data-theme", "dark")
     } else {
       document.documentElement.removeAttribute("data-theme")
     }
+    try {
+      localStorage.setItem(THEME_KEY, dark ? "dark" : "light")
+    } catch { /* ignore */ }
   }, [dark])
 
   useEffect(() => {
@@ -356,8 +364,12 @@ export function AppShell({
 
   const commandItems = useMemo(() => {
     const q = commandQuery.trim().toLowerCase()
+    const isSuperAdmin = user?.role === "SUPER_ADMIN"
+    const isCandidate = user?.role === "CANDIDATE"
+    const isEmployer = !isCandidate && Boolean(user?.role)
+
     const allScreens = [
-      ...candidateNav.map((item) => ({
+      ...(isCandidate || isSuperAdmin ? candidateNav : []).map((item) => ({
         id: `nav-${item.to}`,
         title: item.label,
         subtitle: item.description || `Candidate · ${item.group || "Page"}`,
@@ -365,7 +377,7 @@ export function AppShell({
         badge: item.badge || "Candidate",
         to: item.to,
       })),
-      ...employerNav.map((item) => ({
+      ...(isEmployer || isSuperAdmin ? employerNav : []).map((item) => ({
         id: `nav-${item.to}`,
         title: item.label,
         subtitle: item.description || `Employer · ${item.group || "Page"}`,
@@ -373,7 +385,7 @@ export function AppShell({
         badge: item.badge || "Employer",
         to: item.to,
       })),
-      ...adminNav.map((item) => ({
+      ...(isSuperAdmin ? adminNav : []).map((item) => ({
         id: `nav-${item.to}`,
         title: item.label,
         subtitle: item.description || `Admin · ${item.group || "Page"}`,
@@ -381,7 +393,7 @@ export function AppShell({
         badge: item.badge || "Admin",
         to: item.to,
       })),
-      ...candidates.map((c) => ({
+      ...(isEmployer || isSuperAdmin ? candidatesList : []).map((c) => ({
         id: `cand-${c.id}`,
         title: c.name,
         subtitle: `${c.role} · ${c.city} · ${c.match}% match`,
@@ -389,38 +401,14 @@ export function AppShell({
         badge: `${c.match}% Match`,
         to: `/employer/candidates/${c.id}`,
       })),
-      ...jobs.map((j) => ({
-        id: `job-${j.title}`,
+      ...jobsList.map((j) => ({
+        id: `job-${j.id}`,
         title: j.title,
         subtitle: `${j.department} · ${j.location} · ${j.salary}`,
         category: "Open Roles",
         badge: j.status,
-        to: "/employer/jobs",
+        to: isCandidate ? "/candidate/jobs" : "/employer/jobs",
       })),
-      {
-        id: "act-onboarding-cand",
-        title: "Candidate Onboarding Wizard",
-        subtitle: "Step-by-step resume extraction & preference setup",
-        category: "Flows & Demos",
-        badge: "Interactive",
-        to: "/candidate/onboarding",
-      },
-      {
-        id: "act-onboarding-emp",
-        title: "Employer Workspace Setup Wizard",
-        subtitle: "6-step organization & team onboarding",
-        category: "Flows & Demos",
-        badge: "Interactive",
-        to: "/employer/onboarding",
-      },
-      {
-        id: "act-login-cand",
-        title: "Candidate Sign-In Experience",
-        subtitle: "Preview split-screen authentication UI",
-        category: "Flows & Demos",
-        badge: "Auth UI",
-        to: "/candidate/login",
-      },
       {
         id: "act-home-public",
         title: "Public Home Page",
@@ -446,11 +434,11 @@ export function AppShell({
           .includes(q),
       )
       .slice(0, 14)
-  }, [commandQuery])
+  }, [commandQuery, candidatesList, jobsList, user?.role])
 
-  const notifications = portalNotifications[portal]
+  const notifications = notifItems
   const unreadCount = notifications.filter(
-    (n) => n.unread && !readIds.includes(n.id),
+    (n) => !readIds.includes(n.id),
   ).length
   const nextStep =
     nextStepGuide[location.pathname] || {
@@ -466,7 +454,9 @@ export function AppShell({
     ) || groupedNav[0]
 
   useEffect(() => {
-    localStorage.setItem(LAYOUT_KEY, layout)
+    try {
+      localStorage.setItem(LAYOUT_KEY, layout)
+    } catch { /* ignore */ }
   }, [layout])
 
   useEffect(() => {
@@ -474,18 +464,19 @@ export function AppShell({
     setLayoutOpen(false)
   }, [location.pathname])
 
-  const currentTourIdx = Math.max(
-    0,
-    signatureTourSteps.findIndex((s) => s.to === location.pathname),
-  )
-  const activeTourStep = signatureTourSteps[currentTourIdx]
+  const rawTourIdx = signatureTourSteps.findIndex((s) => s.to === location.pathname)
+  const currentTourIdx = rawTourIdx >= 0 ? rawTourIdx : 0
+  const activeTourStep = rawTourIdx >= 0 ? signatureTourSteps[rawTourIdx] : null
   const prevTour =
     signatureTourSteps[
-      (currentTourIdx - 1 + signatureTourSteps.length) %
-        signatureTourSteps.length
+      rawTourIdx >= 0
+        ? (rawTourIdx - 1 + signatureTourSteps.length) % signatureTourSteps.length
+        : signatureTourSteps.length - 1
     ]
   const nextTour =
-    signatureTourSteps[(currentTourIdx + 1) % signatureTourSteps.length]
+    signatureTourSteps[
+      rawTourIdx >= 0 ? (rawTourIdx + 1) % signatureTourSteps.length : 0
+    ]
 
   return (
     <div
@@ -509,7 +500,7 @@ export function AppShell({
             <Command size={18} />
           </span>
           <div className="brand-title-wrap">
-            <span>Talent Network</span>
+            <span>MakersCorner</span>
             <small>Intelligence OS</small>
           </div>
           <button
@@ -536,24 +527,23 @@ export function AppShell({
         <div className="workspace-switcher">
           <Button variant="ghost" onClick={() => setSwitchOpen(!switchOpen)}>
             <span className="workspace-logo">
-              {isAdmin ? "TN" : portal === "Employer" ? "NL" : "PS"}
+              {isAdmin ? "TN" : workspaceInitials}
             </span>
             <span>
               <small>{portal}</small>
-              <strong>
-                {isAdmin
-                  ? "Talent Network HQ"
-                  : portal === "Employer"
-                    ? "Nexora Labs"
-                    : "Priya Sharma"}
-              </strong>
+              <strong>{workspaceLabel}</strong>
             </span>
             <ChevronDown size={15} />
           </Button>
           {switchOpen && (
             <div className="switch-menu" style={{ width: "290px", maxHeight: "480px", overflowY: "auto" }}>
-              <div className="switch-menu-label">Switch Persona Portal</div>
-              {["Candidate", "Employer", "Enterprise", "Platform Admin"].map((item) => (
+              <div className="switch-menu-label">Workspace Portal</div>
+              {(user?.role === "SUPER_ADMIN"
+                ? ["Candidate", "Employer", "Enterprise", "Platform Admin"]
+                : user?.role === "CANDIDATE"
+                  ? ["Candidate"]
+                  : ["Employer", "Enterprise"]
+              ).map((item) => (
                 <Button
                   key={item}
                   variant="ghost"
@@ -565,42 +555,15 @@ export function AppShell({
                 </Button>
               ))}
               <div className="switch-menu-divider" />
-              <div className="switch-menu-label">Role-Based Access Control (10 Roles)</div>
-              {[
-                { role: "1. Super Administrator", to: "/admin" },
-                { role: "2. Company Administrator", to: "/employer/settings" },
-                { role: "3. HR Manager", to: "/employer" },
-                { role: "4. Recruiter", to: "/employer/candidates" },
-                { role: "5. Hiring Manager", to: "/employer/pipeline" },
-                { role: "6. Interviewer", to: "/employer/interviews" },
-                { role: "7. Candidate", to: "/candidate" },
-                { role: "8. Enterprise Customer", to: "/enterprise" },
-                { role: "9. Finance & Billing Admin", to: "/employer/billing" },
-                { role: "10. Support Administrator", to: "/admin/users" },
-              ].map((r) => (
-                <Button
-                  key={r.role}
-                  variant="ghost"
-                  className="text-xs justify-between w-full"
-                  onClick={() => {
-                    setSwitchOpen(false)
-                    navigate(r.to)
-                  }}
-                >
-                  <span className="truncate">{r.role}</span>
-                  <ChevronRight size={12} className="text-gray-400 flex-shrink-0" />
-                </Button>
-              ))}
-              <div className="switch-menu-divider" />
-              <div className="switch-menu-label">Auth & Onboarding Flows</div>
+              <div className="switch-menu-label">Role: {displayRole}</div>
               <Button
                 variant="ghost"
                 onClick={() => {
                   setSwitchOpen(false)
-                  navigate("/candidate/onboarding")
+                  navigate(`/${portalSlug}`)
                 }}
               >
-                <Sparkles size={14} /> Candidate Onboarding
+                <Sparkles size={14} /> Workspace Home
               </Button>
               <Button
                 variant="ghost"
@@ -638,7 +601,7 @@ export function AppShell({
                 className="text-rose-600 hover:text-rose-700 hover:bg-rose-50"
                 onClick={() => {
                   setSwitchOpen(false)
-                  navigate("/")
+                  handleSignOut()
                 }}
               >
                 <LogOut size={14} /> Sign Out
@@ -682,10 +645,10 @@ export function AppShell({
           >
             <span>
               <Sparkles size={14} />{" "}
-              {portal === "Candidate" ? "Career Readiness" : "AI Copilot Credits"}
+              {portal === "Candidate" ? "Career Readiness" : "AI Copilot"}
             </span>
             <strong>
-              {portal === "Candidate" ? "92 / 100" : "7,420 / 10k"}
+              {portal === "Candidate" ? "Profile & CV" : "Active"}
             </strong>
             <div>
               <i />
@@ -693,36 +656,15 @@ export function AppShell({
           </div>
           <div className="user-card flex items-center justify-between">
             <div className="flex items-center gap-2 min-w-0">
-              <Avatar
-                name={
-                  isAdmin
-                    ? "Aditi Rao"
-                    : portal === "Employer"
-                      ? "Neha Kapoor"
-                      : "Priya Sharma"
-                }
-                size="sm"
-              />
+              <Avatar name={displayName} size="sm" />
               <span className="truncate">
-                <strong className="truncate block">
-                  {isAdmin
-                    ? "Aditi Rao"
-                    : portal === "Employer"
-                      ? "Neha Kapoor"
-                      : "Priya Sharma"}
-                </strong>
-                <small className="truncate block">
-                  {isAdmin
-                    ? "Platform administrator"
-                    : portal === "Employer"
-                      ? "Talent acquisition lead"
-                      : "Product designer"}
-                </small>
+                <strong className="truncate block">{displayName}</strong>
+                <small className="truncate block">{displayRole}</small>
               </span>
             </div>
             <button
               type="button"
-              onClick={() => navigate("/")}
+              onClick={handleSignOut}
               title="Sign Out to Public Home"
               aria-label="Sign Out"
               className="p-1.5 text-slate-400 hover:text-rose-400 hover:bg-white/10 rounded-md transition shrink-0 ml-1"
@@ -753,7 +695,7 @@ export function AppShell({
                 <Command size={16} />
               </span>
               <span className="topnav-brand-text">
-                <strong>Talent Network</strong>
+                <strong>MakersCorner</strong>
                 <small>{portal}</small>
               </span>
             </button>
@@ -907,16 +849,7 @@ export function AppShell({
                   onClick={() => setLayoutOpen(!layoutOpen)}
                 >
                   <Menu size={18} />
-                  <Avatar
-                    name={
-                      isAdmin
-                        ? "Aditi Rao"
-                        : portal === "Employer"
-                          ? "Neha Kapoor"
-                          : "Priya Sharma"
-                    }
-                    size="sm"
-                  />
+                  <Avatar name={displayName} size="sm" />
                 </button>
               ) : (
                 <Button
@@ -955,65 +888,13 @@ export function AppShell({
                       </button>
                     ))}
                   </div>
-                  <div className="layout-section-label">Navigation style</div>
-                  {layoutOptions.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      className={`layout-option ${layout === opt.id ? "active" : ""}`}
-                      onClick={() => {
-                        setLayout(opt.id)
-                        setLayoutOpen(false)
-                      }}
-                    >
-                      <span className={`layout-preview preview-${opt.id}`}>
-                        <i />
-                        <i />
-                        <i />
-                      </span>
-                      <span className="layout-option-copy">
-                        <strong>{opt.label}</strong>
-                        <small>{opt.inspiration}</small>
-                        <em>{opt.description}</em>
-                      </span>
-                      {layout === opt.id && <Check size={16} />}
-                    </button>
-                  ))}
-                  <div className="layout-section-label">More</div>
-                  <button
-                    type="button"
-                    className="layout-row text-blue-600 hover:text-blue-700 font-medium"
-                    onClick={() => {
-                      setLayoutOpen(false)
-                      navigate("/")
-                    }}
-                  >
-                    <Home size={16} />
-                    <span>Public Home Page</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="layout-row"
-                    onClick={() => setDark(!dark)}
-                  >
-                    {dark ? <Sun size={16} /> : <Moon size={16} />}
-                    <span>{dark ? "Light mode" : "Dark mode"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="layout-row"
-                    onClick={() => navigate(`/${portalSlug}/ux-analysis`)}
-                  >
-                    <Layers size={16} />
-                    <span>UX design lens</span>
-                  </button>
                   <div className="switch-menu-divider" style={{ margin: "6px 0" }} />
                   <button
                     type="button"
                     className="layout-row text-rose-600 hover:text-rose-700 hover:bg-rose-50 font-medium"
                     onClick={() => {
                       setLayoutOpen(false)
-                      navigate("/")
+                      handleSignOut()
                     }}
                   >
                     <LogOut size={16} />
@@ -1060,9 +941,13 @@ export function AppShell({
                     </Button>
                   </div>
                   <div className="notif-list">
+                    {notifications.length === 0 && (
+                      <div style={{ padding: "18px 16px", fontSize: 12, color: "#6b7280" }}>
+                        {notifLoading ? "Loading notifications…" : "You're all caught up."}
+                      </div>
+                    )}
                     {notifications.map((item) => {
-                      const isUnread =
-                        item.unread && !readIds.includes(item.id)
+                      const isUnread = !readIds.includes(item.id)
                       return (
                         <button
                           type="button"
@@ -1125,7 +1010,7 @@ export function AppShell({
             <Button
               variant="ghost"
               className="sign-out-btn text-xs font-semibold text-rose-600 hover:text-rose-700 hover:bg-rose-50 h-9 px-2.5 flex items-center gap-1.5 transition border border-rose-200/60"
-              onClick={() => navigate("/")}
+              onClick={handleSignOut}
               title="Sign Out to Public Home"
             >
               <LogOut size={15} />
@@ -1252,11 +1137,11 @@ export function AppShell({
             <>
               <div className="tour-dock-brand">
                 <span className="tour-dock-badge">
-                  <Sparkles size={12} /> {activeTourStep.company}
+                  <Sparkles size={12} /> {activeTourStep?.company ?? "TalentNetwork"}
                 </span>
                 <div>
                   <strong>
-                    Step {currentTourIdx + 1}/6 · {activeTourStep.title}
+                    {activeTourStep ? `Step ${currentTourIdx + 1}/6 · ${activeTourStep.title}` : "Guided UX Tour"}
                   </strong>
                   <small>Click Next to tour redesigned customer flows</small>
                 </div>
@@ -1362,7 +1247,11 @@ export function AppShell({
                     setSelectedIndex((i) => Math.max(i - 1, 0))
                   } else if (e.key === "Enter" && commandItems[selectedIndex]) {
                     e.preventDefault()
-                    navigate(commandItems[selectedIndex].to)
+                    if (commandItems[selectedIndex].id === "act-signout") {
+                      handleSignOut()
+                    } else {
+                      navigate(commandItems[selectedIndex].to)
+                    }
                     setCommandOpen(false)
                   }
                 }}
@@ -1418,7 +1307,11 @@ export function AppShell({
                   className={`spotlight-item ${idx === selectedIndex ? "selected" : ""}`}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => {
-                    navigate(item.to)
+                    if (item.id === "act-signout") {
+                      handleSignOut()
+                    } else {
+                      navigate(item.to)
+                    }
                     setCommandOpen(false)
                   }}
                 >

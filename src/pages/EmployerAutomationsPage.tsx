@@ -35,8 +35,8 @@ export const initialAutomations: AutomationRule[] = [
     condition: "Candidate education has IIT / BITS / NIT AND exp >= 5 yrs",
     action: "Tag as 'Tier-1 Candidate' and fast-track to Recruiter Screening stage",
     status: "Active",
-    executionsCount: 248,
-    lastTriggered: "14m ago",
+    executionsCount: 0,
+    lastTriggered: "Never",
   },
   {
     id: "auto-2",
@@ -45,8 +45,8 @@ export const initialAutomations: AutomationRule[] = [
     condition: "Panel scorecard submission is pending",
     action: "Dispatch WhatsApp & Slack nudge to interview panel members",
     status: "Active",
-    executionsCount: 84,
-    lastTriggered: "2h ago",
+    executionsCount: 0,
+    lastTriggered: "Never",
   },
   {
     id: "auto-3",
@@ -55,8 +55,8 @@ export const initialAutomations: AutomationRule[] = [
     condition: "Candidate work authorization is 'Requires Visa Sponsorship'",
     action: "Send polite automated rejection email after 24h delay buffer",
     status: "Active",
-    executionsCount: 112,
-    lastTriggered: "Yesterday",
+    executionsCount: 0,
+    lastTriggered: "Never",
   },
   {
     id: "auto-4",
@@ -65,8 +65,8 @@ export const initialAutomations: AutomationRule[] = [
     condition: "Candidate notice period is 'Immediate' or '<= 15 days'",
     action: "Queue personalized NVite invitation draft in Recruiter Approval Queue",
     status: "Active",
-    executionsCount: 62,
-    lastTriggered: "3h ago",
+    executionsCount: 0,
+    lastTriggered: "Never",
   },
 ]
 

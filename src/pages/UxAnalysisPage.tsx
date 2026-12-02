@@ -21,7 +21,6 @@ import {
   Badge,
   Button,
   Card,
-  Progress,
 } from "../components/ui"
 
 const companyBenchmarks = [
@@ -192,7 +191,7 @@ const customerJourneys = [
   {
     persona: "Admin",
     title: "AI Agent Governance & Safety",
-    description: "Monitor 14 autonomous recruitment agents, toggle execution state, and audit approval policies.",
+    description: "Monitor autonomous recruitment agents, toggle execution state, and audit approval policies.",
     to: "/admin/agents",
     badge: "Enterprise control",
     tone: "amber" as const,
@@ -237,34 +236,34 @@ export function UxAnalysisPage() {
         <div className="ux-hero-scorecard">
           <div className="ux-score-ring-wrap">
             <div className="ux-score-ring">
-              <strong>98</strong>
-              <span>UX Index</span>
+              <strong>UX</strong>
+              <span>Design review</span>
             </div>
             <div>
-              <Badge tone="green">Benchmark Verified</Badge>
+              <Badge tone="blue">Pattern reference</Badge>
               <h3>Navigation & Clarity Audit</h3>
               <p>Tested against Apple HIG & Linear interaction standards</p>
             </div>
           </div>
           <div className="ux-kpi-mini-grid">
             <div>
-              <small>Clicks to any destination</small>
-              <strong>1 click</strong>
-              <span>via ⌘K or Clustered Nav</span>
+              <small>Navigation</small>
+              <strong>⌘K</strong>
+              <span>Command palette or clustered nav</span>
             </div>
             <div>
               <small>Minimum type scale</small>
               <strong>12px+</strong>
-              <span>Up from 7px–8px micro-text</span>
+              <span>Legibility floor</span>
             </div>
             <div>
-              <small>Sidebar cognitive load</small>
-              <strong>-48%</strong>
-              <span>3 logical groups vs. 12 flat links</span>
+              <small>Sidebar groups</small>
+              <strong>3</strong>
+              <span>Discover, Apply & Grow, Identity</span>
             </div>
             <div>
               <small>Persona switching</small>
-              <strong>Instant</strong>
+              <strong>1 click</strong>
               <span>Segmented topbar control</span>
             </div>
           </div>
@@ -318,7 +317,7 @@ export function UxAnalysisPage() {
                     <small>DISCOVER</small>
                     <div className="ux-sim-nav-row active">
                       <span>Find Jobs</span>
-                      <Badge tone="blue">1.2k</Badge>
+                      <Badge tone="blue">Jobs</Badge>
                     </div>
                     <div className="ux-sim-nav-row">
                       <span>Opportunity Radar</span>
@@ -327,9 +326,8 @@ export function UxAnalysisPage() {
                   </div>
                 </div>
                 <p className="ux-sim-caption">
-                  <strong>Why it works:</strong> Customers locate any tool in{" "}
-                  <b>1.1 seconds</b> using grouped mental models or keyboard
-                  Spotlight.
+                  <strong>Why it works:</strong> Customers reach any tool quickly
+                  through grouped mental models or the keyboard Spotlight.
                 </p>
               </div>
 
@@ -342,17 +340,17 @@ export function UxAnalysisPage() {
                 </div>
                 <div className="ux-sim-job-card">
                   <div className="ux-sim-job-head">
-                    <span className="company-logo">Z</span>
+                    <span className="company-logo">—</span>
                     <div>
-                      <strong>Senior React Developer</strong>
-                      <small>Zentrix Labs · Verified Employer · Bengaluru</small>
+                      <strong>Role title</strong>
+                      <small>Company · Location · Work mode</small>
                     </div>
-                    <Badge tone="green">92% match</Badge>
+                    <Badge tone="green">Match %</Badge>
                   </div>
                   <div className="ux-sim-trust-pills">
-                    <Badge tone="blue">₹18–26 LPA</Badge>
-                    <Badge tone="purple">Responds in 2 days</Badge>
-                    <Badge>Culture 4.6/5</Badge>
+                    <Badge tone="blue">Salary range</Badge>
+                    <Badge tone="purple">Posted date</Badge>
+                    <Badge>Department</Badge>
                   </div>
                 </div>
                 <p className="ux-sim-caption">
@@ -437,7 +435,6 @@ export function UxAnalysisPage() {
               <div className="ux-principle-card" key={p.title}>
                 <div className="ux-principle-top">
                   <strong>{p.title}</strong>
-                  <Badge tone="green">{p.metric}</Badge>
                 </div>
                 <div className="ux-before-after">
                   <div className="ux-ba-box before">
@@ -538,24 +535,22 @@ export function UxAnalysisPage() {
             </ul>
           </div>
           <div className="ux-arch-metrics">
-            <h4>System Quality Benchmarks</h4>
-            {[
-              ["Visual Hierarchy & Contrast (WCAG AA+)", 98, "green"],
-              ["Navigation Speed & Wayfinding Clarity", 96, "blue"],
-              ["Explainable AI Transparency", 95, "purple"],
-              ["Mobile & Responsive Touch Ergonomics", 94, "green"],
-            ].map(([label, score, tone]) => (
-              <div className="ux-metric-bar-row" key={String(label)}>
-                <div>
-                  <strong>{label}</strong>
-                  <span>{score}/100</span>
-                </div>
-                <Progress
-                  value={Number(score)}
-                  tone={tone as "green" | "blue" | "purple"}
-                />
-              </div>
-            ))}
+            <h4>Design qualities reviewed</h4>
+            <ul className="ux-arch-list">
+              {[
+                "Visual hierarchy & contrast (WCAG AA)",
+                "Navigation speed & wayfinding clarity",
+                "Explainable AI transparency",
+                "Mobile & responsive touch ergonomics",
+              ].map((label) => (
+                <li key={label}>
+                  <Check size={16} />
+                  <div>
+                    <strong>{label}</strong>
+                  </div>
+                </li>
+              ))}
+            </ul>
             <div className="ux-arch-callout">
               <BadgeCheck size={18} />
               <span>

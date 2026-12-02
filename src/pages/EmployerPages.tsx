@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router"
 import {
   Area,
@@ -43,12 +43,22 @@ import {
   X,
   Zap,
 } from "lucide-react"
-import { candidates, performance } from "../data/mockData"
+import { useAuth } from "../context/AuthContext"
+import { useAppState } from "../context/AppStateContext"
+import {
+  useInterviewCalendar,
+  type InterviewEvent,
+} from "../context/InterviewCalendarContext"
+import { SharedCalendarView } from "../components/calendar/SharedCalendarView"
+import { AvailableSlotsPanel } from "../components/interviews/AvailableSlotsPanel"
+import { InterviewFeedbackModal } from "../components/interviews/InterviewFeedbackModal"
+import { ScheduleInterviewModal } from "../components/interviews/ScheduleInterviewModal"
 import {
   Avatar,
   Badge,
   Button,
   Card,
+  EmptyState,
   Input,
   Modal,
   Progress,
@@ -83,12 +93,43 @@ const employerHomeImage =
 
 export function EmployerDashboard() {
   const navigate = useNavigate()
-  const topMatches = candidates.slice(0, 3)
+  const { user } = useAuth()
+  const { jobsList, candidatesList, applicationsList } = useAppState()
+  const { events } = useInterviewCalendar()
+
+  const orgName = user?.organizationName?.trim() || "Your workspace"
+  const displayName = user?.fullName?.trim() || "Recruiter"
+  const firstName = displayName.split(/\s+/)[0]
+  const orgInitials =
+    orgName
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((word) => word[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase() || "TN"
+  const roleLabel =
+    user?.role === "HIRING_MANAGER"
+      ? "Hiring Manager"
+      : user?.role === "INTERVIEWER"
+        ? "Interviewer"
+        : user?.role === "COMPANY_ADMIN"
+          ? "Company Admin"
+          : user?.role === "SUPER_ADMIN"
+            ? "Platform Admin"
+            : "Recruiter"
+
+  const topMatches = candidatesList.slice(0, 3)
+  const recentCandidates = candidatesList.slice(0, 4)
+  const openJobs = jobsList.filter((job) => job.status === "Active").length
+  const shortlisted = candidatesList.filter((c) => c.stage === "Shortlisted").length
+  const hires = candidatesList.filter((c) => c.stage === "Offer" || c.stage === "Joined" || c.stage === "Hired").length
+
   const quickLinks: [string, string, typeof BriefcaseBusiness, string][] = [
-    ["Open jobs", "24", BriefcaseBusiness, "/employer/jobs"],
-    ["Candidates", "1,248", Users, "/employer/candidates"],
-    ["Applications", "128", UserCheck, "/employer/pipeline"],
-    ["Interviews", "32", CalendarDays, "/employer/interviews"],
+    ["Open jobs", String(openJobs), BriefcaseBusiness, "/employer/jobs"],
+    ["Candidates", String(candidatesList.length), Users, "/employer/candidates"],
+    ["Applications", String(applicationsList.length), UserCheck, "/employer/pipeline"],
+    ["Interviews", String(events.length), CalendarDays, "/employer/interviews"],
   ]
   const activity = [
     "was shortlisted for",
@@ -101,13 +142,15 @@ export function EmployerDashboard() {
     <div className="home-simple">
       <aside className="home-left">
         <Card className="home-profile">
-          <div className="home-avatar-ring" style={{ "--p": 86 } as React.CSSProperties}>
-            <span>NL</span>
+          <div className="home-avatar-ring" style={{ "--p": 0 } as React.CSSProperties}>
+            <span>{orgInitials}</span>
           </div>
-          <small className="home-ring-label">Workspace 86% set up</small>
-          <h2>Nexora Labs</h2>
-          <p>Neha Kapoor · Talent lead</p>
-          <p className="home-muted">Bengaluru · 201–500 employees</p>
+          <small className="home-ring-label">Workspace</small>
+          <h2>{orgName}</h2>
+          <p>
+            {displayName} · {roleLabel}
+          </p>
+          <p className="home-muted">{user?.email ?? ""}</p>
           <Button
             className="home-pill-btn"
             onClick={() => navigate("/employer/jobs/new")}
@@ -134,15 +177,15 @@ export function EmployerDashboard() {
           onClick={() => navigate("/employer/pipeline")}
         >
           <h2>
-            Good morning, <span>Neha</span>
+            Good morning, <span>{firstName}</span>
           </h2>
           <p>Here is your hiring at a glance this month.</p>
           <div className="home-hero-chips">
             {[
-              ["1,248", "applicants"],
-              ["86", "shortlisted"],
-              ["32", "interviews"],
-              ["31", "hires"],
+              [String(applicationsList.length), "applicants"],
+              [String(shortlisted), "shortlisted"],
+              [String(events.length), "interviews"],
+              [String(hires), "hires"],
             ].map(([value, label]) => (
               <span key={label}>
                 <strong>{value}</strong>
@@ -179,7 +222,7 @@ export function EmployerDashboard() {
           <div className="home-section-head">
             <div>
               <h3>Hiring performance</h3>
-              <p>Applicants per month, last 6 months</p>
+              <p>Applicants by open requisition</p>
             </div>
             <button
               type="button"
@@ -190,26 +233,37 @@ export function EmployerDashboard() {
             </button>
           </div>
           <div className="chart-wrap home-chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={performance}>
-                <defs>
-                  <linearGradient id="applicants" x1="0" x2="0" y1="0" y2="1">
-                    <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.18} />
-                    <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid vertical={false} stroke="var(--border)" />
-                <XAxis dataKey="name" axisLine={false} tickLine={false} />
-                <YAxis axisLine={false} tickLine={false} width={36} />
-                <Tooltip />
-                <Area
-                  dataKey="applicants"
-                  stroke="var(--primary)"
-                  fill="url(#applicants)"
-                  strokeWidth={2}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
+            {jobsList.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                Publish a job requisition to track applicant velocity.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart
+                  data={jobsList.slice(0, 6).map((j) => ({
+                    name: j.title.split(" ").slice(0, 2).join(" "),
+                    applicants: j.applicants,
+                  }))}
+                >
+                  <defs>
+                    <linearGradient id="applicants" x1="0" x2="0" y1="0" y2="1">
+                      <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.18} />
+                      <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid vertical={false} stroke="var(--border)" />
+                  <XAxis dataKey="name" axisLine={false} tickLine={false} />
+                  <YAxis axisLine={false} tickLine={false} width={36} />
+                  <Tooltip />
+                  <Area
+                    dataKey="applicants"
+                    stroke="var(--primary)"
+                    fill="url(#applicants)"
+                    strokeWidth={2}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </Card>
       </section>
@@ -226,7 +280,10 @@ export function EmployerDashboard() {
               All
             </button>
           </div>
-          {candidates.slice(0, 4).map((c, i) => (
+          {recentCandidates.length === 0 && (
+            <p className="home-muted">No candidate activity yet.</p>
+          )}
+          {recentCandidates.map((c, i) => (
             <button
               type="button"
               className="home-activity-row"
@@ -235,8 +292,8 @@ export function EmployerDashboard() {
             >
               <Avatar name={c.name} size="sm" />
               <span>
-                <strong>{c.name}</strong> {activity[i]} Senior Product Designer
-                <small>{i + 1}h ago</small>
+                <strong>{c.name}</strong> {activity[i % activity.length]} {c.role}
+                <small>{c.stage}</small>
               </span>
             </button>
           ))}
@@ -262,6 +319,8 @@ export function EmployerDashboard() {
 }
 
 export function JobsPage() {
+  const { user } = useAuth()
+  const { jobsList, candidatesList, updateCandidateStage } = useAppState()
   const [query, setQuery] = useState("")
   const [toast, setToast] = useState("")
   const navigate = useNavigate()
@@ -283,201 +342,80 @@ export function JobsPage() {
   const [contactCandidateModal, setContactCandidateModal] = useState<any | null>(null)
   const [contactChannel, setContactChannel] = useState<"whatsapp" | "email">("whatsapp")
 
-  // Enhanced Jobs List
-  const [allJobsList] = useState([
-    {
-      id: "j-1",
-      title: "Senior Product Designer",
-      department: "Product & Design",
-      location: "Bengaluru (Indiranagar)",
-      applicants: 128,
-      shortlisted: 18,
-      status: "Active",
-      category: "Hot Vacancy",
-      postedBy: "Me",
-      age: "2d",
-      salary: "₹24–36 LPA",
-    },
-    {
-      id: "j-2",
-      title: "Staff Backend Architect (Go / K8s)",
-      department: "Engineering",
-      location: "Bengaluru (Bellandur)",
-      applicants: 94,
-      shortlisted: 12,
-      status: "Active",
-      category: "Hot Vacancy",
-      postedBy: "Me",
-      age: "3d",
-      salary: "₹40–55 LPA",
-    },
-    {
-      id: "j-3",
-      title: "Growth Marketing Lead (Fintech)",
-      department: "Marketing",
-      location: "Mumbai (BKC)",
-      applicants: 42,
-      shortlisted: 6,
-      status: "Active",
-      category: "SMB Job",
-      postedBy: "Team",
-      age: "5d",
-      salary: "₹18–26 LPA",
-    },
-    {
-      id: "j-4",
-      title: "AI Research & LLM Intern",
-      department: "AI & ML",
-      location: "Bengaluru (Hybrid)",
-      applicants: 215,
-      shortlisted: 24,
-      status: "Active",
-      category: "Internship",
-      postedBy: "Me",
-      age: "1d",
-      salary: "₹50k–75k / mo",
-    },
-    {
-      id: "j-5",
-      title: "Principal Security Architect",
-      department: "Security",
-      location: "Delhi NCR / Gurugram",
-      applicants: 31,
-      shortlisted: 4,
-      status: "Active",
-      category: "Private",
-      postedBy: "Team",
-      age: "1w",
-      salary: "₹45–65 LPA",
-    },
-    {
-      id: "j-6",
-      title: "Lead Frontend Engineer (Next.js)",
-      department: "Engineering",
-      location: "Pune (Hinjawadi)",
-      applicants: 86,
-      shortlisted: 14,
-      status: "Closed",
-      category: "Hot Vacancy",
-      postedBy: "Me",
-      age: "3w",
-      salary: "₹28–38 LPA",
-    },
-    {
-      id: "j-7",
-      title: "VP of People & Talent Acquisition",
-      department: "HR & Talent",
-      location: "Bengaluru",
-      applicants: 0,
-      shortlisted: 0,
-      status: "Draft",
-      category: "NVite",
-      postedBy: "Me",
-      age: "Just now",
-      salary: "₹50–70 LPA",
-    },
-    {
-      id: "j-8",
-      title: "Senior DevOps Engineer",
-      department: "Infrastructure",
-      location: "Hyderabad",
-      applicants: 54,
-      shortlisted: 8,
-      status: "Expired",
-      category: "SMB Job",
-      postedBy: "Team",
-      age: "45d",
-      salary: "₹22–32 LPA",
-    },
-  ])
+  const allJobsList = jobsList.map((j) => ({
+    id: j.id,
+    title: j.title,
+    department: j.department,
+    location: j.location,
+    applicants: j.applicants,
+    shortlisted: j.shortlisted,
+    status: j.status as string,
+    category:
+      j.type === "hot"
+        ? "Hot Vacancy"
+        : j.type === "smb"
+          ? "SMB Job"
+          : j.type === "internship"
+            ? "Internship"
+            : "Hot Vacancy",
+    postedBy: "Me",
+    age: j.age,
+    salary: j.salary,
+  }))
 
-  // Candidate Responses mock data
-  const [candidateResponses, setCandidateResponses] = useState([
-    {
-      id: "resp-1",
-      candidateName: "Priya Sharma",
-      jobTitle: "Senior Product Designer",
-      appliedDate: "Today 10:30 AM",
-      exp: "7 yrs",
-      ctc: "₹24L → ₹34L",
-      status: "Shortlisted",
-      viewStatus: "New",
-      match: 96,
-      notice: "30 days",
-      resume: "Priya_Sharma_Product_Design_Lead_2026.pdf",
-      location: "Bengaluru",
-    },
-    {
-      id: "resp-2",
-      candidateName: "Karan Singhania",
-      jobTitle: "Staff Backend Architect",
-      appliedDate: "Yesterday",
-      exp: "8 yrs",
-      ctc: "₹35L → ₹48L",
-      status: "Contacted",
-      viewStatus: "Action pending",
-      match: 93,
-      notice: "15 days",
-      resume: "Karan_Singhania_Distributed_Go.pdf",
-      location: "Bengaluru",
-    },
-    {
-      id: "resp-3",
-      candidateName: "Ananya Deshpande",
-      jobTitle: "Senior Product Designer",
-      appliedDate: "2 days ago",
-      exp: "5 yrs",
-      ctc: "₹20L → ₹28L",
-      status: "Maybe",
-      viewStatus: "Not viewed",
-      match: 88,
-      notice: "Immediate",
-      resume: "Ananya_Deshpande_AI_UX.pdf",
-      location: "Pune",
-    },
-    {
-      id: "resp-4",
-      candidateName: "Vikram Nambiar",
-      jobTitle: "Lead Frontend Engineer",
-      appliedDate: "3 days ago",
-      exp: "6 yrs",
-      ctc: "₹22L → ₹30L",
-      status: "Shortlisted",
-      viewStatus: "New",
-      match: 91,
-      notice: "Serving notice (10 days)",
-      resume: "Vikram_Nambiar_React_Next.pdf",
-      location: "Hyderabad",
-    },
-    {
-      id: "resp-5",
-      candidateName: "Rahul Bansal",
-      jobTitle: "Senior Product Designer",
-      appliedDate: "4 days ago",
-      exp: "2 yrs",
-      ctc: "₹8L → ₹14L",
-      status: "Rejected",
-      viewStatus: "Viewed",
-      match: 65,
-      notice: "60 days",
-      resume: "Rahul_Bansal_Junior.pdf",
-      location: "Delhi NCR",
-    },
-  ])
+  // Candidate Responses derived from live candidate pool (#114)
+  const [candidateResponses, setCandidateResponses] = useState<
+    Array<{
+      id: string
+      candidateName: string
+      jobTitle: string
+      appliedDate: string
+      exp: string
+      ctc: string
+      status: string
+      viewStatus: string
+      match: number
+      notice: string
+      resume: string
+      location: string
+    }>
+  >([])
+
+  useEffect(() => {
+    setCandidateResponses(
+      candidatesList.map((c) => ({
+        id: c.id,
+        candidateName: c.name,
+        jobTitle: c.role,
+        appliedDate: "Recent",
+        exp: c.exp,
+        ctc: `${c.currentCtc || "—"} → ${c.expectedCtc || "—"}`,
+        status: c.stage || "Applied",
+        viewStatus: "Active",
+        match: c.match,
+        notice: c.notice,
+        resume: c.resumeFile || "Resume.pdf",
+        location: c.city,
+      })),
+    )
+  }, [candidatesList])
 
   // Filtered jobs
-  const shownJobs = allJobsList.filter((job) => {
-    if (query && !job.title.toLowerCase().includes(query.toLowerCase()) && !job.department.toLowerCase().includes(query.toLowerCase())) {
-      return false
-    }
-    if (jobStatusTab === "active" && job.status !== "Active") return false
-    if (jobStatusTab === "drafts" && job.status !== "Draft") return false
-    if (jobStatusTab === "closed" && job.status !== "Closed") return false
-    if (jobStatusTab === "expired" && job.status !== "Expired") return false
-    if (categoryFilter !== "All Categories" && job.category !== categoryFilter) return false
-    if (postedByFilter === "Me" && job.postedBy !== "Me") return false
-    return true
-  })
+  const shownJobs = allJobsList
+    .filter((job) => {
+      if (query && !job.title.toLowerCase().includes(query.toLowerCase()) && !job.department.toLowerCase().includes(query.toLowerCase())) {
+        return false
+      }
+      if (jobStatusTab === "active" && job.status !== "Active") return false
+      if (jobStatusTab === "drafts" && job.status !== "Draft") return false
+      if (jobStatusTab === "closed" && job.status !== "Closed") return false
+      if (jobStatusTab === "expired" && job.status !== "Expired") return false
+      if (categoryFilter !== "All Categories" && job.category !== categoryFilter) return false
+      if (postedByFilter === "Me" && job.postedBy !== "Me") return false
+      return true
+    })
+    .sort((a, b) => (sortByDate === "Applicants (high to low)" ? b.applicants - a.applicants : 0))
+    .slice(0, Number(showCount) || 60)
 
   // Filtered responses
   const shownResponses = candidateResponses.filter((resp) => {
@@ -497,6 +435,7 @@ export function JobsPage() {
     setCandidateResponses(
       candidateResponses.map((r) => (r.id === respId ? { ...r, status: newStatus } : r)),
     )
+    updateCandidateStage(respId, newStatus)
     setToast(`Updated candidate status to: ${newStatus}`)
   }
 
@@ -750,7 +689,7 @@ export function JobsPage() {
                   </Badge>
                 </span>
                 <span className="text-xs text-gray-600 font-medium">{job.postedBy}</span>
-                <span>{job.age} ago</span>
+                <span>{job.age === "Today" || job.age === "Just now" ? job.age : `${job.age} ago`}</span>
                 <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                   <Button
                     variant="secondary"
@@ -995,7 +934,8 @@ export function JobsPage() {
             <div>
               <span className="font-bold text-gray-800 block mb-1">Message Preview</span>
               <textarea
-                defaultValue={`Hi ${contactCandidateModal.candidateName}, thanks for applying for the ${contactCandidateModal.jobTitle} position at Nexora Labs. We are impressed by your background (${contactCandidateModal.exp} exp) and would love to schedule a preliminary discussion.`}
+                key={`${contactCandidateModal.id}-${user?.organizationName || "org"}`}
+                defaultValue={`Hi ${contactCandidateModal.candidateName}, thanks for applying for the ${contactCandidateModal.jobTitle} position at ${user?.organizationName || "our team"}. We are impressed by your background (${contactCandidateModal.exp} exp) and would love to schedule a preliminary discussion.`}
                 className="w-full text-xs p-2.5 bg-gray-50 border border-gray-200 rounded-lg h-24 outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
@@ -1016,12 +956,34 @@ export function JobsPage() {
 }
 
 export function CreateJobPage() {
+  const { user, token } = useAuth()
+  const { addJob } = useAppState()
   const [step, setStep] = useState(1)
   const [assistant, setAssistant] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [published, setPublished] = useState(false)
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const jobTypeParam = searchParams.get("type")
+
+  const [title, setTitle] = useState("")
+  const [department, setDepartment] = useState("Engineering")
+  const [employmentType, setEmploymentType] = useState(
+    jobTypeParam === "internship" ? "Internship" : "Full-time",
+  )
+  const [workplaceType, setWorkplaceType] = useState("Hybrid")
+  const [location, setLocation] = useState("Bengaluru, Karnataka")
+  const [minSalary, setMinSalary] = useState("")
+  const [maxSalary, setMaxSalary] = useState("")
+  const [description, setDescription] = useState("")
+  const [requiredSkills, setRequiredSkills] = useState("")
+  const [experienceRange, setExperienceRange] = useState(jobTypeParam === "internship" ? "0–1 years" : "3–6 years")
+  const [screeningQ1, setScreeningQ1] = useState("")
+  const [screeningQ2, setScreeningQ2] = useState("")
+  const [autoShortlistThreshold, setAutoShortlistThreshold] = useState(80)
+  const [hiringManager, setHiringManager] = useState(user?.fullName || "")
+  const [addingManager, setAddingManager] = useState(false)
+  const [newManagerInput, setNewManagerInput] = useState("")
 
   const vacancyTitle =
     jobTypeParam === "hot"
@@ -1032,20 +994,185 @@ export function CreateJobPage() {
       ? "Campus / Internship Requisition"
       : "Standard Job Requisition"
 
+  const applyFormatSnippet = (snippet: string) => {
+    setDescription((prev) => `${prev.trimEnd()}\n${snippet}`)
+  }
+
+  const [aiSuggestions, setAiSuggestions] = useState<{ provider: string; text: string } | null>(null)
+  const [aiError, setAiError] = useState("")
+  const [aiLoading, setAiLoading] = useState(false)
+
+  const requestAiSuggestions = async () => {
+    setAssistant(true)
+    if (!token) {
+      setAiError("Sign in again to use the AI assistant.")
+      return
+    }
+    setAiLoading(true)
+    setAiError("")
+    setAiSuggestions(null)
+    try {
+      const res = await fetch("/api/ai/jd-suggest", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          title: title.trim() || "Untitled role",
+          description,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        text?: string
+        provider?: string
+        error?: string
+        detail?: string
+      }
+      if (!res.ok || !data.text) {
+        setAiError(
+          [data.error || "AI request failed.", data.detail].filter(Boolean).join("\n"),
+        )
+        return
+      }
+      setAiSuggestions({ provider: data.provider || "AI", text: data.text })
+    } catch {
+      setAiError("Network error while contacting the AI service.")
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  const handleApplyAiSuggestions = () => {
+    if (!aiSuggestions?.text) return
+    setDescription((prev) => `${prev.trimEnd()}\n\n${aiSuggestions.text}`)
+    setAssistant(false)
+  }
+
+  const [formError, setFormError] = useState("")
+
+  const parseNumericSal = (val: string): number => {
+    const cleaned = val.replace(/[₹,\s]/g, "")
+    if (cleaned.toLowerCase().endsWith("l")) {
+      return Number(cleaned.slice(0, -1)) * 100000
+    }
+    return Number(cleaned.replace(/[^\d.]/g, ""))
+  }
+
+  const validateStep = (s: number): string | null => {
+    if (s === 1) {
+      if (!title.trim()) return "Job title is required before continuing."
+      if (!location.trim()) return "Primary location is required before continuing."
+      if (!minSalary.trim() || !maxSalary.trim()) return "Minimum and maximum salary are required before continuing."
+      const minNum = parseNumericSal(minSalary)
+      const maxNum = parseNumericSal(maxSalary)
+      if (Number.isFinite(minNum) && Number.isFinite(maxNum) && minNum > 0 && maxNum > 0 && maxNum < minNum) {
+        return "Maximum salary must be greater than or equal to minimum salary."
+      }
+      if (!description.trim()) return "Job description is required before continuing."
+    }
+    if (s === 2) {
+      const skillsList = requiredSkills.split(",").map((sk) => sk.trim()).filter(Boolean)
+      if (skillsList.length === 0) return "Please add at least one core skill before continuing."
+    }
+    if (s === 3) {
+      if (!screeningQ1.trim() && !screeningQ2.trim()) {
+        return "Please enter at least one screening question before continuing."
+      }
+    }
+    if (s === 4) {
+      if (autoShortlistThreshold < 50 || autoShortlistThreshold > 98) {
+        return "AI auto-shortlist threshold must be between 50% and 98%."
+      }
+      if (!hiringManager.trim()) return "Assigned hiring manager is required before continuing."
+    }
+    return null
+  }
+
+  const goToStep = (targetStep: number) => {
+    if (targetStep <= step) {
+      setFormError("")
+      setStep(targetStep)
+      return
+    }
+    for (let s = step; s < targetStep; s += 1) {
+      const err = validateStep(s)
+      if (err) {
+        setStep(s)
+        setFormError(err)
+        return
+      }
+    }
+    setFormError("")
+    setStep(targetStep)
+  }
+
+  const handlePublish = (asDraft = false) => {
+    setFormError("")
+    if (!title.trim()) {
+      setFormError("Job title is required.")
+      return
+    }
+    if (!asDraft && (!location.trim() || !description.trim() || !requiredSkills.trim())) {
+      setFormError("Location, description, and required skills are required to publish.")
+      return
+    }
+    const minNum = parseNumericSal(minSalary)
+    const maxNum = parseNumericSal(maxSalary)
+    if (Number.isFinite(minNum) && Number.isFinite(maxNum) && minNum > 0 && maxNum > 0 && maxNum < minNum) {
+      setFormError("Maximum salary must be greater than or equal to minimum salary.")
+      return
+    }
+    const cityShort = location.split(",")[0].trim() || "Bengaluru"
+    const formatSal = (val: string) => {
+      if (/l|\/mo/i.test(val)) return val
+      const num = Number(val.replace(/[^\d.]/g, ""))
+      if (!Number.isFinite(num) || num <= 0) return val
+      if (num >= 100000) return `₹${Math.round((num / 100000) * 10) / 10}L`
+      return `₹${Math.round(num).toLocaleString("en-IN")}`
+    }
+    addJob({
+      title: title.trim(),
+      company: user?.organizationName?.trim() || "Your organization",
+      department,
+      location: `${cityShort} · ${workplaceType}`,
+      status: asDraft ? "Draft" : "Active",
+      salary: `${formatSal(minSalary)}–${formatSal(maxSalary)}`,
+      type: (jobTypeParam as "hot" | "smb" | "internship") || "standard",
+      workMode: `${workplaceType} · ${employmentType}`,
+      experience: experienceRange,
+      skills: requiredSkills.split(",").map((s) => s.trim()).filter(Boolean),
+      description,
+      hiringManager,
+      screeningQuestions: [screeningQ1, screeningQ2].filter(Boolean),
+      autoShortlistThreshold,
+    })
+    if (asDraft) {
+      setSaved(true)
+    } else {
+      setPublished(true)
+    }
+  }
+
   return (
     <>
       <div className="back-row">
         <Button variant="ghost" onClick={() => navigate("/employer/jobs")}>
           <ArrowLeft size={16} /> Back to jobs
         </Button>
-        <span>Draft saved just now</span>
+        <span>Step {step} of 5{saved ? " · Draft saved" : ""}</span>
       </div>
+      {formError && (
+        <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
+          {formError}
+        </div>
+      )}
       <PageHeader
         eyebrow="New Requisition Studio"
         title={`Create Job · ${vacancyTitle}`}
         description="Define the role, requirements, compensation, and autonomous screening workflow."
         actions={
-          <Button variant="secondary" onClick={() => setSaved(true)}>
+          <Button variant="secondary" onClick={() => handlePublish(true)}>
             Save draft
           </Button>
         }
@@ -1080,7 +1207,7 @@ export function CreateJobPage() {
               </strong>
               <span className="text-[11px] opacity-90">
                 {jobTypeParam === "hot"
-                  ? "Priority indexing on Naukri & Talent Network search results with automated daily candidate alerts."
+                  ? "Priority indexing on Naukri & MakersCorner search results with automated daily candidate alerts."
                   : jobTypeParam === "smb"
                   ? "Cost-effective distribution optimized for quick response times and high-growth teams."
                   : "Includes monthly stipend ranges, academic major prerequisites, and graduation year filters."}
@@ -1095,110 +1222,239 @@ export function CreateJobPage() {
       <div className="stepper">
         {["Job details", "Requirements", "Screening", "Workflow", "Review"].map(
           (label, i) => (
-            <div className={step >= i + 1 ? "step active" : "step"} key={label}>
+            <button
+              type="button"
+              className={step >= i + 1 ? "step active" : "step"}
+              key={label}
+              onClick={() => goToStep(i + 1)}
+              style={{ background: "transparent", border: 0, textAlign: "left" }}
+            >
               <span>{step > i + 1 ? <Check size={14} /> : i + 1}</span>
               <strong>{label}</strong>
-            </div>
+            </button>
           ),
         )}
       </div>
       <div className="form-layout">
         <Card className="job-form-card">
-          <div className="section-title">
-            <span>01</span>
-            <div>
-              <h2>Role details</h2>
-              <p>Start with the basics candidates need to understand.</p>
-            </div>
-          </div>
-          <div className="form-grid">
-            <label className="span-2">
-              Job title
-              <Input defaultValue="Senior Product Designer" />
-            </label>
-            <label>
-              Department
-              <Select defaultValue="design">
-                <option value="design">Product & Design</option>
-                <option>Engineering</option>
-              </Select>
-            </label>
-            <label>
-              Employment type
-              <Select>
-                <option>Full-time</option>
-                <option>Contract</option>
-              </Select>
-            </label>
-            <label>
-              Workplace type
-              <Select>
-                <option>Hybrid</option>
-                <option>Remote</option>
-                <option>On-site</option>
-              </Select>
-            </label>
-            <label>
-              Primary location
-              <Input defaultValue="Bengaluru, Karnataka" />
-            </label>
-            <label>
-              Minimum salary
-              <Input defaultValue="₹28,00,000" />
-            </label>
-            <label>
-              Maximum salary
-              <Input defaultValue="₹36,00,000" />
-            </label>
-            <div className="span-2">
-              <label htmlFor="job-description" className="block text-xs font-semibold mb-1">
-                Job description
-              </label>
-              <div className="editor-toolbar">
-                <Button variant="ghost" aria-label="Bold">
-                  <b>B</b>
-                </Button>
-                <Button variant="ghost" aria-label="Italic">
-                  <i>I</i>
-                </Button>
-                <Button variant="ghost" aria-label="Bulleted list">
-                  <ListFilter />
-                </Button>
-                <Button variant="ghost" onClick={() => setAssistant(true)} aria-label="Improve with AI">
-                  <WandSparkles /> Improve with AI
-                </Button>
+          {step === 1 && (
+            <>
+              <div className="section-title">
+                <span>01</span>
+                <div>
+                  <h2>Role details</h2>
+                  <p>Start with the basics candidates need to understand.</p>
+                </div>
               </div>
-              <textarea
-                id="job-description"
-                className="textarea"
-                defaultValue={
-                  "As a Senior Product Designer, you will shape end-to-end experiences for our enterprise platform. You will partner closely with product and engineering to turn complex hiring workflows into clear, intuitive products.\n\nWhat you’ll do\n• Lead discovery and design for high-impact product areas\n• Evolve our design system and raise product quality\n• Mentor designers and champion customer insight"
-                }
-              />
-            </div>
-          </div>
+              <div className="form-grid">
+                <label className="span-2">
+                  Job title
+                  <Input value={title} onChange={(e) => setTitle(e.target.value)} />
+                </label>
+                <label>
+                  Department
+                  <Select value={department} onChange={(e) => setDepartment(e.target.value)}>
+                    <option value="Product & Design">Product & Design</option>
+                    <option value="Engineering">Engineering</option>
+                    <option value="Sales">Sales</option>
+                    <option value="People">People</option>
+                  </Select>
+                </label>
+                <label>
+                  Employment type
+                  <Select value={employmentType} onChange={(e) => setEmploymentType(e.target.value)}>
+                    <option>Full-time</option>
+                    <option>Contract</option>
+                    <option>Internship</option>
+                  </Select>
+                </label>
+                <label>
+                  Workplace type
+                  <Select value={workplaceType} onChange={(e) => setWorkplaceType(e.target.value)}>
+                    <option>Hybrid</option>
+                    <option>Remote</option>
+                    <option>On-site</option>
+                  </Select>
+                </label>
+                <label>
+                  Primary location
+                  <Input value={location} onChange={(e) => setLocation(e.target.value)} />
+                </label>
+                <label>
+                  Minimum salary
+                  <Input value={minSalary} onChange={(e) => setMinSalary(e.target.value)} />
+                </label>
+                <label>
+                  Maximum salary
+                  <Input value={maxSalary} onChange={(e) => setMaxSalary(e.target.value)} />
+                </label>
+                <div className="span-2">
+                  <label htmlFor="job-description" className="block text-xs font-semibold mb-1">
+                    Job description
+                  </label>
+                  <div className="editor-toolbar">
+                    <Button variant="ghost" aria-label="Bold" onClick={() => applyFormatSnippet("**Key Highlight:** ")}>
+                      <b>B</b>
+                    </Button>
+                    <Button variant="ghost" aria-label="Italic" onClick={() => applyFormatSnippet("_Note:_ ")}>
+                      <i>I</i>
+                    </Button>
+                    <Button variant="ghost" aria-label="Bulleted list" onClick={() => applyFormatSnippet("• ")}>
+                      <ListFilter />
+                    </Button>
+                    <Button variant="ghost" onClick={requestAiSuggestions} aria-label="Improve with AI">
+                      <WandSparkles /> Improve with AI
+                    </Button>
+                  </div>
+                  <textarea
+                    id="job-description"
+                    className="textarea"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {step === 2 && (
+            <>
+              <div className="section-title">
+                <span>02</span>
+                <div>
+                  <h2>Skills &amp; Requirements</h2>
+                  <p>Specify must-have competencies and experience bands for AI matching.</p>
+                </div>
+              </div>
+              <div className="form-grid">
+                <label className="span-2">
+                  Core skills (comma-separated)
+                  <Input value={requiredSkills} onChange={(e) => setRequiredSkills(e.target.value)} />
+                </label>
+                <label>
+                  Experience range
+                  <Select value={experienceRange} onChange={(e) => setExperienceRange(e.target.value)}>
+                    <option>0–1 years</option>
+                    <option>2–4 years</option>
+                    <option>5–8 years</option>
+                    <option>8–12 years</option>
+                  </Select>
+                </label>
+                <label>
+                  Preferred notice period
+                  <Select defaultValue="30 days">
+                    <option>Immediate</option>
+                    <option>15 days</option>
+                    <option>30 days</option>
+                    <option>60 days</option>
+                  </Select>
+                </label>
+              </div>
+            </>
+          )}
+
+          {step === 3 && (
+            <>
+              <div className="section-title">
+                <span>03</span>
+                <div>
+                  <h2>Autonomous Screening Questions</h2>
+                  <p>Questions asked automatically during application or WhatsApp survey.</p>
+                </div>
+              </div>
+              <div className="form-grid">
+                <label className="span-2">
+                  Screening Question 1
+                  <Input value={screeningQ1} onChange={(e) => setScreeningQ1(e.target.value)} />
+                </label>
+                <label className="span-2">
+                  Screening Question 2
+                  <Input value={screeningQ2} onChange={(e) => setScreeningQ2(e.target.value)} />
+                </label>
+              </div>
+            </>
+          )}
+
+          {step === 4 && (
+            <>
+              <div className="section-title">
+                <span>04</span>
+                <div>
+                  <h2>Hiring Workflow &amp; AI Thresholds</h2>
+                  <p>Configure autonomous shortlisting and interview stages.</p>
+                </div>
+              </div>
+              <div className="form-grid">
+                <label>
+                  AI Auto-Shortlist Threshold ({autoShortlistThreshold}%)
+                  <Input
+                    type="number"
+                    min={50}
+                    max={98}
+                    value={autoShortlistThreshold}
+                    onChange={(e) => setAutoShortlistThreshold(Number(e.target.value) || 80)}
+                  />
+                </label>
+                <label>
+                  Assigned Hiring Manager
+                  <Input value={hiringManager} onChange={(e) => setHiringManager(e.target.value)} />
+                </label>
+              </div>
+            </>
+          )}
+
+          {step === 5 && (
+            <>
+              <div className="section-title">
+                <span>05</span>
+                <div>
+                  <h2>Review &amp; Publish Requisition</h2>
+                  <p>Verify all details before publishing to the live Candidate Marketplace.</p>
+                </div>
+              </div>
+              <div className="space-y-3 text-sm">
+                <div className="p-3.5 rounded-xl border border-gray-200 bg-gray-50/70 space-y-1">
+                  <strong>{title}</strong>
+                  <p className="text-xs text-gray-600">{department} · {employmentType} · {location} ({workplaceType})</p>
+                  <p className="text-xs text-gray-600">Compensation: {minSalary} – {maxSalary} · Exp: {experienceRange}</p>
+                  <p className="text-xs text-gray-600">Skills: {requiredSkills}</p>
+                  <p className="text-xs text-gray-600">AI Shortlist Threshold: {autoShortlistThreshold}% · Hiring Manager: {hiringManager}</p>
+                </div>
+              </div>
+            </>
+          )}
+
           <div className="form-actions">
-            <Button
-              variant="secondary"
-              onClick={() => navigate("/employer/jobs")}
-            >
-              Cancel
-            </Button>
-            <Button onClick={() => setStep(Math.min(step + 1, 5))}>
-              Continue to requirements <ArrowRight size={16} />
-            </Button>
+            {step > 1 ? (
+              <Button variant="secondary" onClick={() => setStep(step - 1)}>
+                <ArrowLeft size={16} /> Back
+              </Button>
+            ) : (
+              <Button variant="secondary" onClick={() => navigate("/employer/jobs")}>
+                Cancel
+              </Button>
+            )}
+            {step < 5 ? (
+              <Button onClick={() => goToStep(step + 1)}>
+                Continue <ArrowRight size={16} />
+              </Button>
+            ) : (
+              <Button onClick={() => handlePublish(false)}>
+                <Check size={16} /> Publish Job Live
+              </Button>
+            )}
           </div>
         </Card>
         <aside className="form-aside">
           <Card className="quality-card">
             <div className="quality-score">
-              <span>86</span>
+              <span>{description.includes("90-Day") ? 94 : 86}</span>
               <div>
                 <strong>Strong job brief</strong>
                 <small>Quality score</small>
               </div>
             </div>
-            <Progress value={86} tone="green" />
+            <Progress value={description.includes("90-Day") ? 94 : 86} tone="green" />
             <ul>
               <li>
                 <Check /> Clear role outcomes
@@ -1207,22 +1463,48 @@ export function CreateJobPage() {
                 <Check /> Inclusive language
               </li>
               <li>
-                <CircleAlert /> Add success measures
+                {description.includes("90-Day") ? <Check /> : <CircleAlert />} Add success measures
               </li>
             </ul>
           </Card>
           <Card>
             <h3>Hiring team</h3>
             <div className="mini-person">
-              <Avatar name="Neha Kapoor" size="sm" />
+              <Avatar name={user?.fullName || "Recruiter"} size="sm" />
               <span>
-                <strong>Neha Kapoor</strong>
+                <strong>{user?.fullName || "Recruiter"}</strong>
                 <small>Recruiter</small>
               </span>
             </div>
-            <Button variant="ghost">
-              <Plus size={15} /> Add hiring manager
-            </Button>
+            <div className="mini-person">
+              <Avatar name={hiringManager} size="sm" />
+              <span>
+                <strong>{hiringManager}</strong>
+                <small>Hiring Manager</small>
+              </span>
+            </div>
+            {addingManager ? (
+              <div className="flex gap-2 mt-2">
+                <Input
+                  placeholder="Manager name"
+                  value={newManagerInput}
+                  onChange={(e) => setNewManagerInput(e.target.value)}
+                />
+                <Button
+                  onClick={() => {
+                    if (newManagerInput.trim()) setHiringManager(newManagerInput.trim())
+                    setNewManagerInput("")
+                    setAddingManager(false)
+                  }}
+                >
+                  Save
+                </Button>
+              </div>
+            ) : (
+              <Button variant="ghost" onClick={() => setAddingManager(true)}>
+                <Plus size={15} /> Add hiring manager
+              </Button>
+            )}
           </Card>
         </aside>
       </div>
@@ -1235,43 +1517,65 @@ export function CreateJobPage() {
             <Button variant="secondary" onClick={() => setAssistant(false)}>
               Keep original
             </Button>
-            <Button onClick={() => setAssistant(false)}>
+            <Button onClick={handleApplyAiSuggestions} disabled={!aiSuggestions?.text}>
               <Sparkles size={15} /> Apply suggestions
             </Button>
           </>
         }
       >
-        <div className="ai-callout">
-          <Sparkles />
-          <div>
-            <strong>3 suggestions ready</strong>
-            <p>
-              These suggestions improve clarity and inclusivity. You remain in
-              control of every change.
+        {aiLoading ? (
+          <p className="text-sm text-gray-600">
+            Asking your configured AI provider for suggestions…
+          </p>
+        ) : aiError ? (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 whitespace-pre-wrap">
+            {aiError}
+          </div>
+        ) : aiSuggestions ? (
+          <>
+            <div className="ai-callout">
+              <Sparkles />
+              <div>
+                <strong>Suggestions from {aiSuggestions.provider}</strong>
+                <p>
+                  Generated from the title and description in this form. Review
+                  before applying — nothing is inserted automatically.
+                </p>
+              </div>
+            </div>
+            <p className="text-xs text-gray-700 whitespace-pre-wrap">
+              {aiSuggestions.text}
             </p>
-          </div>
-        </div>
-        <div className="suggestion-list">
-          <div>
-            <Badge tone="purple">Clarity</Badge>
-            <p>Add measurable 90-day outcomes for the role.</p>
-          </div>
-          <div>
-            <Badge tone="blue">Inclusivity</Badge>
-            <p>
-              Replace “rockstar” language with specific collaboration
-              expectations.
-            </p>
-          </div>
-          <div>
-            <Badge tone="green">Market insight</Badge>
-            <p>The salary range is competitive for Bengaluru at this level.</p>
-          </div>
-        </div>
+          </>
+        ) : (
+          <p className="text-sm text-gray-600">No suggestions requested yet.</p>
+        )}
       </Modal>
       <Modal open={saved} onClose={() => setSaved(false)} title="Draft saved">
         <p>
-          Your job draft is safe. You can return and continue editing anytime.
+          Your job draft "{title}" has been saved to Manage Jobs.
+        </p>
+      </Modal>
+      <Modal
+        open={published}
+        onClose={() => {
+          setPublished(false)
+          navigate("/employer/jobs")
+        }}
+        title="Requisition published live"
+        footer={
+          <Button
+            onClick={() => {
+              setPublished(false)
+              navigate("/employer/jobs")
+            }}
+          >
+            Go to Manage Jobs
+          </Button>
+        }
+      >
+        <p>
+          <strong>{title}</strong> is now live in Manage Jobs &amp; Responses and visible in the Candidate Marketplace.
         </p>
       </Modal>
     </>
@@ -1279,31 +1583,86 @@ export function CreateJobPage() {
 }
 
 export function CandidatesPage() {
+  const { candidatesList, addCandidate } = useAppState()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const isFoldersTab = searchParams.get("tab") === "folders"
   const [query, setQuery] = useState("")
   const [filters, setFilters] = useState(false)
+  const [locFilter, setLocFilter] = useState("All locations")
+  const [stageFilter, setStageFilter] = useState("All stages")
+  const [sortBy, setSortBy] = useState<"match" | "name">("match")
+  const [selectedFolder, setSelectedFolder] = useState<string>("All Pools")
+  const [addModal, setAddModal] = useState(false)
+  const [newName, setNewName] = useState("")
+  const [newEmail, setNewEmail] = useState("")
+  const [newPhone, setNewPhone] = useState("")
+  const [newRole, setNewRole] = useState("")
+  const [newCity, setNewCity] = useState("Bengaluru")
+  const [newSkills, setNewSkills] = useState("Figma, Prototyping")
+  const [addCandError, setAddCandError] = useState("")
+  const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([])
   const navigate = useNavigate()
-  const shown = candidates.filter((c) =>
-    `${c.name} ${c.role} ${c.skills.join(" ")}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
-  )
+
+  const toggleSelectCandidate = (id: string) => {
+    setSelectedCandidateIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    )
+  }
+
+  const allFolders = Array.from(new Set(candidatesList.flatMap((c) => c.folders)))
+
+  const shown = candidatesList
+    .filter((c) => {
+      const qMatch = `${c.name} ${c.role} ${c.skills.join(" ")}`
+        .toLowerCase()
+        .includes(query.toLowerCase())
+      const lMatch = locFilter === "All locations" || c.city === locFilter
+      const sMatch = stageFilter === "All stages" || c.stage === stageFilter
+      const fMatch =
+        !isFoldersTab ||
+        selectedFolder === "All Pools" ||
+        c.folders.includes(selectedFolder)
+      return qMatch && lMatch && sMatch && fMatch
+    })
+    .sort((a, b) =>
+      sortBy === "match" ? b.match - a.match : a.name.localeCompare(b.name),
+    )
+
   return (
     <>
       <PageHeader
         eyebrow="Talent CRM"
-        title="Candidates"
+        title={isFoldersTab ? "Candidate Folders & Pools" : "Candidates"}
         description="Search, review, and nurture your entire talent network."
         actions={
           <>
-            <Button variant="secondary">
-              <Upload size={16} /> Bulk upload
+            <Button
+              variant="secondary"
+              onClick={() =>
+                setSearchParams(isFoldersTab ? {} : { tab: "folders" })
+              }
+            >
+              {isFoldersTab ? "All Candidates" : "View Folders"}
             </Button>
-            <Button>
+            <Button onClick={() => setAddModal(true)}>
               <Plus size={16} /> Add candidate
             </Button>
           </>
         }
       />
+      {isFoldersTab && (
+        <div className="flex flex-wrap gap-2 mb-4">
+          {["All Pools", ...allFolders].map((folder) => (
+            <Button
+              key={folder}
+              variant={selectedFolder === folder ? "primary" : "secondary"}
+              onClick={() => setSelectedFolder(folder)}
+            >
+              {folder}
+            </Button>
+          ))}
+        </div>
+      )}
       <Card className="table-card">
         <div className="table-toolbar">
           <div className="search-box">
@@ -1321,25 +1680,42 @@ export function CandidatesPage() {
             >
               <SlidersHorizontal size={16} /> Advanced filters
             </Button>
-            <Button variant="secondary">Sort: Best match</Button>
+            <Button
+              variant="secondary"
+              onClick={() => setSortBy(sortBy === "match" ? "name" : "match")}
+            >
+              Sort: {sortBy === "match" ? "Best match" : "Name (A–Z)"}
+            </Button>
           </div>
         </div>
         {filters && (
           <div className="filter-strip">
-            <Select>
+            <Select value={locFilter} onChange={(e) => setLocFilter(e.target.value)}>
               <option>All locations</option>
               <option>Bengaluru</option>
               <option>Mumbai</option>
+              <option>Chennai</option>
+              <option>Gurugram</option>
+              <option>Hyderabad</option>
             </Select>
-            <Select>
-              <option>Any experience</option>
-              <option>5–8 years</option>
-            </Select>
-            <Select>
+            <Select value={stageFilter} onChange={(e) => setStageFilter(e.target.value)}>
               <option>All stages</option>
+              <option>New</option>
+              <option>Screening</option>
               <option>Shortlisted</option>
+              <option>Assessment</option>
+              <option>Interview</option>
             </Select>
-            <Button variant="ghost">Clear all</Button>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setLocFilter("All locations")
+                setStageFilter("All stages")
+                setQuery("")
+              }}
+            >
+              Clear all
+            </Button>
           </div>
         )}
         <div className="candidate-table">
@@ -1352,6 +1728,8 @@ export function CandidatesPage() {
               <Input
                 aria-label={`Select ${c.name}`}
                 type="checkbox"
+                checked={selectedCandidateIds.includes(c.id)}
+                onChange={() => toggleSelectCandidate(c.id)}
                 onClick={(e) => e.stopPropagation()}
               />
               <Avatar name={c.name} />
@@ -1366,7 +1744,7 @@ export function CandidatesPage() {
                 {c.skills.slice(0, 2).map((s) => (
                   <Badge key={s}>{s}</Badge>
                 ))}
-                <Badge>+{c.skills.length - 2}</Badge>
+                {c.skills.length > 2 && <Badge>+{c.skills.length - 2}</Badge>}
               </div>
               <div>
                 <span className="match-score">{c.match}%</span>
@@ -1383,21 +1761,139 @@ export function CandidatesPage() {
               >
                 {c.stage}
               </Badge>
-              <Button variant="ghost" aria-label="More conversation options">
+              <Button variant="ghost" aria-label={`More options for ${c.name}`}>
                 <MoreHorizontal />
               </Button>
             </div>
           ))}
         </div>
       </Card>
+      <Modal
+        open={addModal}
+        onClose={() => {
+          setAddCandError("")
+          setAddModal(false)
+        }}
+        title="Add candidate to CRM"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setAddCandError("")
+                setAddModal(false)
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => {
+                if (!newName.trim()) {
+                  setAddCandError("Full name is required.")
+                  return
+                }
+                if (!newEmail.trim() || !newEmail.includes("@")) {
+                  setAddCandError("A valid email address is required.")
+                  return
+                }
+                const created = addCandidate({
+                  name: newName.trim(),
+                  role: newRole.trim() || "Product Designer",
+                  city: newCity,
+                  exp: "5 years",
+                  match: 88,
+                  skills: newSkills.split(",").map((s) => s.trim()).filter(Boolean),
+                  stage: "New",
+                  source: "Direct Add",
+                  notice: "30 days",
+                  email: newEmail.trim().toLowerCase(),
+                  phone: newPhone.trim(),
+                  currentCtc: "",
+                  expectedCtc: "",
+                  resumeFile: `${newName.trim().replace(/\s+/g, "_")}_Resume.pdf`,
+                  summary: "Added directly by talent acquisition team.",
+                })
+                if (!created) {
+                  setAddCandError("Candidate with this email already exists or is invalid.")
+                  return
+                }
+                setAddCandError("")
+                setNewName("")
+                setNewEmail("")
+                setNewPhone("")
+                setNewRole("")
+                setAddModal(false)
+              }}
+            >
+              Add candidate
+            </Button>
+          </>
+        }
+      >
+        <div className="form-grid">
+          <label className="span-2">
+            Full name *
+            <Input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="e.g. Meera Krishnan" />
+          </label>
+          <label>
+            Email address *
+            <Input type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="meera@example.com" />
+          </label>
+          <label>
+            Phone number
+            <Input type="tel" value={newPhone} onChange={(e) => setNewPhone(e.target.value)} placeholder="+91 98765 43210" />
+          </label>
+          <label>
+            Target role
+            <Input value={newRole} onChange={(e) => setNewRole(e.target.value)} placeholder="e.g. Senior UX Designer" />
+          </label>
+          <label>
+            Location
+            <Input value={newCity} onChange={(e) => setNewCity(e.target.value)} />
+          </label>
+          <label className="span-2">
+            Skills (comma-separated)
+            <Input value={newSkills} onChange={(e) => setNewSkills(e.target.value)} />
+          </label>
+          {addCandError && <span className="form-error span-2">{addCandError}</span>}
+        </div>
+      </Modal>
     </>
   )
 }
 
 export function CandidateProfilePage() {
   const { id } = useParams()
-  const c = candidates.find((item) => item.id === id) || candidates[0]
+  const { candidatesList, updateCandidateStage, addCandidateNote } = useAppState()
+  const c = candidatesList.find((item) => item.id === id)
   const navigate = useNavigate()
+  const [noteInput, setNoteInput] = useState("")
+  const [resumeOpen, setResumeOpen] = useState(false)
+
+  if (!c) {
+    return (
+      <>
+        <div className="back-row">
+          <Button variant="ghost" onClick={() => navigate("/employer/candidates")}>
+            <ArrowLeft /> Back to candidates
+          </Button>
+        </div>
+        <Card className="p-8">
+          <EmptyState
+            icon={<Users />}
+            title="Candidate not found"
+            description="This candidate profile does not exist or belongs to another workspace."
+            action={
+              <Button onClick={() => navigate("/employer/candidates")}>
+                Return to candidate pool
+              </Button>
+            }
+          />
+        </Card>
+      </>
+    )
+  }
+
   return (
     <>
       <div className="back-row">
@@ -1407,29 +1903,37 @@ export function CandidateProfilePage() {
         >
           <ArrowLeft /> Back to candidates
         </Button>
-        <span>Profile updated 2 hours ago</span>
+        <span>Current Stage: {c.stage}</span>
       </div>
       <Card className="profile-hero">
         <Avatar name={c.name} size="lg" />
         <div className="profile-info">
           <div>
             <h1>{c.name}</h1>
-            <Badge tone="green">Open to opportunities</Badge>
+            <Badge tone={c.stage === "Shortlisted" ? "green" : "blue"}>{c.stage}</Badge>
           </div>
           <p>
             {c.role} · {c.exp}
           </p>
           <span>
             <MapPin /> {c.city}
-            <Mail /> priya.sharma@email.com
+            <Mail /> {c.email}
           </span>
         </div>
         <div className="profile-actions">
-          <Button variant="secondary">
+          <Button variant="secondary" onClick={() => navigate("/employer/communication")}>
             <MessageCircle /> Message
           </Button>
-          <Button>
-            <UserCheck /> Shortlist
+          <Button
+            onClick={() =>
+              updateCandidateStage(
+                c.id,
+                c.stage === "Shortlisted" ? "Screening" : "Shortlisted",
+              )
+            }
+            variant={c.stage === "Shortlisted" ? "secondary" : "primary"}
+          >
+            <UserCheck /> {c.stage === "Shortlisted" ? "Shortlisted (Undo)" : "Shortlist"}
           </Button>
           <Button variant="ghost" aria-label="More actions">
             <MoreHorizontal />
@@ -1441,22 +1945,11 @@ export function CandidateProfilePage() {
           <Card>
             <div className="card-head">
               <h2>Professional overview</h2>
-              <Button variant="ghost">Edit</Button>
             </div>
-            <p>
-              Product designer with 7 years of experience crafting B2B SaaS
-              products. Strong track record simplifying complex enterprise
-              workflows and scaling design systems across product teams.
-            </p>
+            <p>{c.summary}</p>
             <h3>Core skills</h3>
             <div className="skill-cloud">
-              {[
-                ...c.skills,
-                "Product Strategy",
-                "Prototyping",
-                "Facilitation",
-                "B2B SaaS",
-              ].map((s) => (
+              {c.skills.map((s) => (
                 <Badge key={s} tone="blue">
                   {s}
                 </Badge>
@@ -1466,45 +1959,43 @@ export function CandidateProfilePage() {
           <Card>
             <h2>Experience</h2>
             <div className="timeline">
-              <div>
-                <i />
-                <span>
-                  <strong>Lead Product Designer</strong>
-                  <b>Razorpay · Bengaluru</b>
-                  <small>Apr 2022 – Present · 3 yrs 2 mos</small>
-                  <p>
-                    Led design for merchant onboarding, improving activation by
-                    24%. Built and governed a multi-product design system.
-                  </p>
-                </span>
-              </div>
-              <div>
-                <i />
-                <span>
-                  <strong>Senior UX Designer</strong>
-                  <b>Freshworks · Chennai</b>
-                  <small>Jul 2019 – Mar 2022 · 2 yrs 9 mos</small>
-                </span>
-              </div>
+              {c.timeline.map((t, i) => (
+                <div key={i}>
+                  <i />
+                  <span>
+                    <strong>{t.role}</strong>
+                    <b>{t.company}</b>
+                    <small>{t.period}</small>
+                    <p>{t.highlight}</p>
+                  </span>
+                </div>
+              ))}
             </div>
           </Card>
           <Card>
-            <h2>Activity timeline</h2>
-            <div className="plain-timeline">
-              <p>
-                <CheckCircle2 /> Shortlisted for Senior Product Designer{" "}
-                <small>Today, 10:42 AM</small>
-              </p>
-              <p>
-                <FileText /> Resume information extracted{" "}
-                <small>Yesterday, 4:18 PM</small>
-              </p>
-              <p>
-                <MessageCircle /> Replied to outreach message{" "}
-                <small>10 June, 2:20 PM</small>
-              </p>
+            <h2>Recruiter Notes</h2>
+            <div className="space-y-2 mb-3">
+              {c.notes.map((n, idx) => (
+                <p key={idx} className="text-xs p-2.5 rounded-lg bg-gray-50 border border-gray-200">{n}</p>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <Input
+                placeholder="Add evaluation note..."
+                value={noteInput}
+                onChange={(e) => setNoteInput(e.target.value)}
+              />
+              <Button
+                onClick={() => {
+                  addCandidateNote(c.id, noteInput)
+                  setNoteInput("")
+                }}
+              >
+                Save note
+              </Button>
             </div>
           </Card>
+          <CandidateQAPanel candidateId={c.id} />
         </div>
         <aside className="profile-side">
           <Card className="match-summary">
@@ -1534,11 +2025,11 @@ export function CandidateProfilePage() {
               </div>
               <div>
                 <dt>Current CTC</dt>
-                <dd>₹24L</dd>
+                <dd>{c.currentCtc}</dd>
               </div>
               <div>
                 <dt>Expected CTC</dt>
-                <dd>₹32L</dd>
+                <dd>{c.expectedCtc}</dd>
               </div>
               <div>
                 <dt>Source</dt>
@@ -1550,20 +2041,66 @@ export function CandidateProfilePage() {
             <div>
               <FileText />
               <span>
-                <strong>Priya_Sharma_Resume.pdf</strong>
-                <small>PDF · 1.8 MB</small>
+                <strong>{c.resumeFile}</strong>
+                <small>PDF · Verified</small>
               </span>
             </div>
-            <Button variant="secondary">Preview resume</Button>
+            <Button variant="secondary" onClick={() => setResumeOpen(true)}>
+              Preview resume
+            </Button>
           </Card>
         </aside>
       </div>
+      <Modal
+        open={resumeOpen}
+        onClose={() => setResumeOpen(false)}
+        title={c.resumeFile}
+        footer={<Button onClick={() => setResumeOpen(false)}>Close</Button>}
+      >
+        <div className="space-y-2 text-sm">
+          <strong>{c.name} — {c.role}</strong>
+          <p className="text-xs text-gray-600">{c.summary}</p>
+          <p className="text-xs"><strong>Skills:</strong> {c.skills.join(", ")}</p>
+        </div>
+      </Modal>
     </>
   )
 }
 
 export function MatchingPage() {
-  const [selected, setSelected] = useState(candidates[0])
+  const navigate = useNavigate()
+  const { candidatesList, updateCandidateStage } = useAppState()
+  const [selectedId, setSelectedId] = useState("")
+  const [sortMode, setSortMode] = useState("Best match")
+  const selected = candidatesList.find((c) => c.id === selectedId) || candidatesList[0]
+  const sortedList = [...candidatesList].sort((a, b) =>
+    sortMode === "Best match" ? b.match - a.match : a.name.localeCompare(b.name),
+  )
+
+  if (candidatesList.length === 0 || !selected) {
+    return (
+      <>
+        <PageHeader
+          eyebrow="Talent intelligence"
+          title="AI candidate matching"
+          description="Review explainable candidate recommendations synced from your talent pool."
+        />
+        <Card className="p-8">
+          <EmptyState
+            icon={<Sparkles />}
+            title="No candidates in pool yet"
+            description="Add or import candidates to generate explainable AI match rankings and evidence cards."
+            action={
+              <Button onClick={() => navigate("/employer/candidates")}>
+                Go to candidate pool
+              </Button>
+            }
+          />
+        </Card>
+      </>
+    )
+  }
+
   return (
     <>
       <PageHeader
@@ -1592,19 +2129,19 @@ export function MatchingPage() {
           <div className="card-head">
             <div>
               <h2>Recommended candidates</h2>
-              <p>38 profiles evaluated · Updated 12 min ago</p>
+              <p>{sortedList.length} profiles evaluated · Updated live</p>
             </div>
-            <Select>
+            <Select value={sortMode} onChange={(e) => setSortMode(e.target.value)}>
               <option>Best match</option>
-              <option>Recently active</option>
+              <option>Name (A–Z)</option>
             </Select>
           </div>
-          {candidates.map((c, i) => (
+          {sortedList.map((c, i) => (
             <button
               className={`recommendation-item ${
                 selected.id === c.id ? "selected" : ""
               }`}
-              onClick={() => setSelected(c)}
+              onClick={() => setSelectedId(c.id)}
               key={c.id}
             >
               <span className="rank">#{i + 1}</span>
@@ -1629,7 +2166,7 @@ export function MatchingPage() {
           <div className="match-person">
             <Avatar name={selected.name} size="lg" />
             <div>
-              <span className="eyebrow">Recommendation details</span>
+              <span className="eyebrow">Recommendation details · {selected.stage}</span>
               <h2>{selected.name}</h2>
               <p>
                 {selected.role} · {selected.exp} · {selected.city}
@@ -1642,10 +2179,10 @@ export function MatchingPage() {
           </div>
           <div className="compat-grid">
             {[
-              ["Skills", 96, "green"],
-              ["Experience", 90, "blue"],
-              ["Education", 82, "purple"],
-              ["Location", 100, "green"],
+              ["Skills", selected.compatibilityScores[0] ?? 90, "green"],
+              ["Experience", selected.compatibilityScores[1] ?? 86, "blue"],
+              ["Domain", selected.compatibilityScores[2] ?? 84, "purple"],
+              ["Availability", selected.compatibilityScores[3] ?? 92, "green"],
             ].map(([l, v, t]) => (
               <div key={String(l)}>
                 <span>
@@ -1660,63 +2197,35 @@ export function MatchingPage() {
             ))}
           </div>
           <div className="explanation">
-            <h3>Why this candidate stands out</h3>
-            <p>
-              Priya has led end-to-end design for complex B2B SaaS products and
-              has direct evidence of scaling a design system—both high-priority
-              outcomes for this role.
-            </p>
+            <h3>Why {selected.name.split(" ")[0]} stands out</h3>
+            <p>{selected.summary}</p>
             <div className="evidence-grid">
-              <div>
-                <Badge tone="green">
-                  <Check /> Strong evidence
-                </Badge>
-                <strong>Enterprise design systems</strong>
-                <p>
-                  “Built and governed a multi-product design system used by 12
-                  squads.”
-                </p>
-                <small>Razorpay · Work experience</small>
-              </div>
-              <div>
-                <Badge tone="green">
-                  <Check /> Strong evidence
-                </Badge>
-                <strong>Product strategy</strong>
-                <p>
-                  Led discovery and design for merchant onboarding, improving
-                  activation by 24%.
-                </p>
-                <small>Razorpay · Work experience</small>
-              </div>
-              <div>
-                <Badge tone="amber">
-                  <CircleAlert /> Partial evidence
-                </Badge>
-                <strong>People leadership</strong>
-                <p>
-                  Mentoring experience found; direct team management is not
-                  explicit.
-                </p>
-                <small>Resume · Professional summary</small>
-              </div>
-              <div>
-                <Badge tone="red">
-                  <X /> Missing skill
-                </Badge>
-                <strong>Fintech compliance</strong>
-                <p>
-                  No explicit evidence of regulatory or compliance design work.
-                </p>
-                <small>Needs human verification</small>
-              </div>
+              {selected.evidenceCards.map((ev) => (
+                <div key={ev.title}>
+                  <Badge tone="green">
+                    <Check /> {ev.badge}
+                  </Badge>
+                  <strong>{ev.title}</strong>
+                  <p>{ev.detail}</p>
+                </div>
+              ))}
             </div>
           </div>
           <div className="review-actions">
-            <Button variant="secondary">Not a fit</Button>
-            <Button variant="secondary">Save for later</Button>
-            <Button>
-              <UserCheck /> Move to shortlist
+            <Button
+              variant="secondary"
+              onClick={() => updateCandidateStage(selected.id, "Archived")}
+            >
+              Not a fit
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => updateCandidateStage(selected.id, "Screening")}
+            >
+              Save for later
+            </Button>
+            <Button onClick={() => updateCandidateStage(selected.id, "Shortlisted")}>
+              <UserCheck /> {selected.stage === "Shortlisted" ? "Shortlisted" : "Move to shortlist"}
             </Button>
           </div>
         </Card>
@@ -1741,126 +2250,29 @@ export interface PipelineCandidateItem {
 }
 
 const initial14StageColumns: { name: string; stageId: string; tone: "blue" | "purple" | "green" | "amber" | "neutral" | "red"; items: PipelineCandidateItem[] }[] = [
-  {
-    name: "1. Applied",
-    stageId: "applied",
-    tone: "blue",
-    items: [
-      { id: "c-101", name: "Vikram Malhotra", role: "Senior Product Designer", city: "Bengaluru", exp: "6 yrs", match: 91, skills: ["Figma", "Design Systems"], notice: "30 days", stage: "Applied", daysInStage: 1 },
-      { id: "c-102", name: "Ananya Sen", role: "UX Designer", city: "Kolkata", exp: "5 yrs", match: 86, skills: ["Research", "Prototyping"], notice: "15 days", stage: "Applied", daysInStage: 2 },
-    ],
-  },
-  {
-    name: "2. AI Screening",
-    stageId: "ai_screening",
-    tone: "purple",
-    items: [
-      { id: "c-103", name: "Rahul Verma", role: "Senior Product Designer", city: "Mumbai", exp: "7 yrs", match: 93, skills: ["Fintech UX", "Figma"], notice: "Immediate", stage: "AI Screening", daysInStage: 1 },
-    ],
-  },
-  {
-    name: "3. Recruiter Screening",
-    stageId: "recruiter_screening",
-    tone: "blue",
-    items: [
-      { id: "sneha", name: "Sneha Iyer", role: "UX Designer", city: "Chennai", exp: "6 years", match: 86, skills: ["Research", "Interaction"], notice: "45 days", stage: "Recruiter Screening", daysInStage: 3 },
-    ],
-  },
-  {
-    name: "4. Shortlisted",
-    stageId: "shortlisted",
-    tone: "purple",
-    items: [
-      { id: "priya", name: "Priya Sharma", role: "Senior Product Designer", city: "Bengaluru", exp: "7 years", match: 96, skills: ["Figma", "Design Systems"], notice: "30 days", stage: "Shortlisted", daysInStage: 2 },
-    ],
-  },
-  {
-    name: "5. Assessment",
-    stageId: "assessment",
-    tone: "amber",
-    items: [
-      { id: "rohan", name: "Rohan Kapoor", role: "Design Lead", city: "Gurugram", exp: "9 years", match: 88, skills: ["Leadership", "SaaS"], notice: "60 days", stage: "Assessment", daysInStage: 5, slaRisk: true },
-    ],
-  },
-  {
-    name: "6. Interview Scheduled",
-    stageId: "interview_scheduled",
-    tone: "blue",
-    items: [
-      { id: "arjun", name: "Arjun Mehta", role: "Product Designer", city: "Mumbai", exp: "5 years", match: 89, skills: ["Figma", "UX Strategy"], notice: "Immediate", stage: "Interview Scheduled", daysInStage: 1 },
-    ],
-  },
-  {
-    name: "7. Interview Completed",
-    stageId: "interview_completed",
-    tone: "purple",
-    items: [
-      { id: "c-107", name: "Siddharth Rao", role: "Staff Product Designer", city: "Bengaluru", exp: "8 yrs", match: 94, skills: ["Design Tokens", "React"], notice: "30 days", stage: "Interview Completed", daysInStage: 2, scorecardAvg: "4.8 / 5.0" },
-    ],
-  },
-  {
-    name: "8. Selected",
-    stageId: "selected",
-    tone: "green",
-    items: [
-      { id: "c-108", name: "Meera Krishnan", role: "Senior UX Architect", city: "Bengaluru", exp: "7 yrs", match: 95, skills: ["Information Architecture"], notice: "15 days", stage: "Selected", daysInStage: 1 },
-    ],
-  },
-  {
-    name: "9. Offer Released",
-    stageId: "offer_released",
-    tone: "green",
-    items: [
-      { id: "c-109", name: "Tanvi Desai", role: "Senior Product Designer", city: "Pune", exp: "6 yrs", match: 92, skills: ["Micro-interactions"], notice: "30 days", stage: "Offer Released", daysInStage: 3 },
-    ],
-  },
-  {
-    name: "10. Offer Accepted",
-    stageId: "offer_accepted",
-    tone: "green",
-    items: [
-      { id: "c-110", name: "Aditya Joshi", role: "Lead Product Designer", city: "Bengaluru", exp: "8 yrs", match: 96, skills: ["Systems Design"], notice: "Joining Nov 18", stage: "Offer Accepted", daysInStage: 2 },
-    ],
-  },
-  {
-    name: "11. Joined",
-    stageId: "joined",
-    tone: "green",
-    items: [
-      { id: "c-111", name: "Neha Agarwal", role: "Product Designer II", city: "Bengaluru", exp: "4 yrs", match: 90, skills: ["Figma", "Prototyping"], notice: "Joined Oct 28", stage: "Joined", daysInStage: 10 },
-    ],
-  },
-  {
-    name: "12. Rejected",
-    stageId: "rejected",
-    tone: "red",
-    items: [
-      { id: "c-112", name: "Kunal Shah", role: "UI Designer", city: "Ahmedabad", exp: "3 yrs", match: 72, skills: ["Visuals"], notice: "30 days", stage: "Rejected", daysInStage: 4 },
-    ],
-  },
-  {
-    name: "13. Withdrawn",
-    stageId: "withdrawn",
-    tone: "neutral",
-    items: [
-      { id: "c-113", name: "Ritu Singhal", role: "Senior Designer", city: "Delhi", exp: "6 yrs", match: 84, skills: ["Figma"], notice: "Withdrew for startup offer", stage: "Withdrawn", daysInStage: 6 },
-    ],
-  },
-  {
-    name: "14. On Hold",
-    stageId: "on_hold",
-    tone: "neutral",
-    items: [
-      { id: "kavya", name: "Kavya Nair", role: "Product Designer II", city: "Hyderabad", exp: "4 years", match: 79, skills: ["Visual Design"], notice: "30 days", stage: "On Hold", daysInStage: 8 },
-    ],
-  },
+  { name: "1. Applied", stageId: "applied", tone: "blue", items: [] },
+  { name: "2. AI Screening", stageId: "ai_screening", tone: "purple", items: [] },
+  { name: "3. Recruiter Screening", stageId: "recruiter_screening", tone: "blue", items: [] },
+  { name: "4. Shortlisted", stageId: "shortlisted", tone: "purple", items: [] },
+  { name: "5. Assessment", stageId: "assessment", tone: "amber", items: [] },
+  { name: "6. Interview Scheduled", stageId: "interview_scheduled", tone: "blue", items: [] },
+  { name: "7. Interview Completed", stageId: "interview_completed", tone: "purple", items: [] },
+  { name: "8. Selected", stageId: "selected", tone: "green", items: [] },
+  { name: "9. Offer Released", stageId: "offer_released", tone: "green", items: [] },
+  { name: "10. Offer Accepted", stageId: "offer_accepted", tone: "green", items: [] },
+  { name: "11. Joined", stageId: "joined", tone: "green", items: [] },
+  { name: "12. Rejected", stageId: "rejected", tone: "red", items: [] },
+  { name: "13. Withdrawn", stageId: "withdrawn", tone: "neutral", items: [] },
+  { name: "14. On Hold", stageId: "on_hold", tone: "neutral", items: [] },
 ]
 
 export function PipelinePage() {
+  const { jobsList } = useAppState()
+  const activeJobs = jobsList.filter((job) => job.status === "Active")
   const [columns, setColumns] = useState(initial14StageColumns)
   const [drawer, setDrawer] = useState<PipelineCandidateItem | null>(null)
   const [viewMode, setViewMode] = useState<"kanban" | "table">("kanban")
-  const [selectedJob, setSelectedJob] = useState("Senior Product Designer")
+  const [selectedJob, setSelectedJob] = useState("")
   const [searchQuery, setSearchQuery] = useState("")
 
   const move = (candidate: PipelineCandidateItem, from: number, to: number) => {
@@ -1883,6 +2295,10 @@ export function PipelinePage() {
   }
 
   const allCandidatesCount = columns.reduce((acc, col) => acc + col.items.length, 0)
+  const slaRiskCount = columns.reduce(
+    (acc, col) => acc + col.items.filter((item) => item.slaRisk).length,
+    0,
+  )
 
   return (
     <>
@@ -1927,9 +2343,12 @@ export function PipelinePage() {
             onChange={(e) => setSelectedJob(e.target.value)}
             className="h-9 text-xs font-bold w-64 bg-white"
           >
-            <option>Senior Product Designer (Bengaluru · 128 Apps)</option>
-            <option>Staff Backend Engineer (Indiranagar · 94 Apps)</option>
-            <option>Enterprise Account Executive (Mumbai · 67 Apps)</option>
+            <option value="">All requisitions</option>
+            {activeJobs.map((job) => (
+              <option key={job.id} value={job.title}>
+                {job.title} ({job.location || "Location TBD"} · {job.applicants} apps)
+              </option>
+            ))}
           </Select>
           <span className="text-xs text-gray-500 font-medium">
             Total in Requisition: <strong>{allCandidatesCount} Active Candidates</strong>
@@ -1937,10 +2356,12 @@ export function PipelinePage() {
         </div>
         <div className="flex items-center gap-4 text-xs">
           <span>
-            <span className="color-dot green" /> Pipeline Velocity: <strong>14.2 days avg</strong>
+            <span className="color-dot green" /> Pipeline candidates:{" "}
+            <strong>{allCandidatesCount}</strong>
           </span>
           <span className="text-amber-700 font-medium">
-            ⚠️ 1 Candidate at SLA Risk (&gt;5 days in stage)
+            ⚠️ {slaRiskCount} {slaRiskCount === 1 ? "candidate" : "candidates"} at SLA risk
+            (&gt;5 days in stage)
           </span>
         </div>
       </div>
@@ -2199,16 +2620,68 @@ export function PipelinePage() {
   )
 }
 
-const chats = [
-  ["Priya Sharma", "Thanks, Neha. Tuesday at 11 works for me.", "2m", "PS"],
-  ["Arjun Mehta", "I’ve completed the assessment.", "1h", "AM"],
-  ["Sneha Iyer", "Could we move the call to Thursday?", "3h", "SI"],
-  ["Rohan Kapoor", "Looking forward to speaking with the team.", "1d", "RK"],
-]
 export function CommunicationPage() {
+  const navigate = useNavigate()
+  const { candidatesList } = useAppState()
   const [active, setActive] = useState(0)
+  const [tab, setTab] = useState<"all" | "unread" | "automated">("all")
+  const [search, setSearch] = useState("")
   const [message, setMessage] = useState("")
-  const [sent, setSent] = useState<string[]>([])
+  const [sentByChat, setSentByChat] = useState<Record<string, string[]>>({})
+  const [autoPaused, setAutoPaused] = useState<Record<string, boolean>>({})
+
+  const chats = candidatesList.map((c) => ({
+    id: c.id,
+    name: c.name,
+    role: c.role,
+    stage: c.stage,
+    lastMsg: c.notes[0] || `Stage: ${c.stage}`,
+    time: "Live",
+    unread: false,
+    automated: false,
+  }))
+
+  if (chats.length === 0) {
+    return (
+      <>
+        <PageHeader
+          eyebrow="Candidate engagement"
+          title="Communication center"
+          description="Manage consented WhatsApp and email conversations in one place."
+        />
+        <Card className="p-8">
+          <EmptyState
+            icon={<MessageSquare />}
+            title="No candidate conversations yet"
+            description="Conversations appear here once candidates are added to your talent pool or apply to a job."
+            action={
+              <Button onClick={() => navigate("/employer/candidates")}>
+                View candidates
+              </Button>
+            }
+          />
+        </Card>
+      </>
+    )
+  }
+
+  const filteredChats = chats.filter((c) => {
+    const tabOk = tab === "all" || (tab === "unread" ? c.unread : c.automated)
+    const qOk = c.name.toLowerCase().includes(search.toLowerCase()) || c.role.toLowerCase().includes(search.toLowerCase())
+    return tabOk && qOk
+  })
+  const activeChat = chats[active] || chats[0]
+  const threadMessages = sentByChat[activeChat.id] || []
+
+  const sendCurrentMessage = () => {
+    if (!message.trim()) return
+    setSentByChat((prev) => ({
+      ...prev,
+      [activeChat.id]: [...(prev[activeChat.id] || []), message.trim()],
+    }))
+    setMessage("")
+  }
+
   return (
     <>
       <PageHeader
@@ -2220,46 +2693,61 @@ export function CommunicationPage() {
         <aside className="chat-list">
           <div className="chat-search">
             <Search />
-            <Input placeholder="Search conversations…" />
+            <Input
+              placeholder="Search conversations…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
           <div className="chat-tabs">
-            <Button variant="ghost" className="tab-active">
-              All
-            </Button>
-            <Button variant="ghost">Unread</Button>
-            <Button variant="ghost">Automated</Button>
+            {(["all", "unread", "automated"] as const).map((t) => (
+              <Button
+                key={t}
+                variant="ghost"
+                className={tab === t ? "tab-active" : ""}
+                onClick={() => setTab(t)}
+              >
+                {t[0].toUpperCase() + t.slice(1)}
+              </Button>
+            ))}
           </div>
-          {chats.map((c, i) => (
-            <button
-              className={`chat-item ${active === i ? "active" : ""}`}
-              onClick={() => setActive(i)}
-              key={c[0]}
-            >
-              <Avatar name={c[0]} />
-              <span>
-                <strong>
-                  {c[0]}
-                  <small>{c[2]}</small>
-                </strong>
-                <b>Senior Product Designer</b>
-                <p>{c[1]}</p>
-              </span>
-              {i === 0 && <i />}
-            </button>
-          ))}
+          {filteredChats.map((c) => {
+            const idx = chats.findIndex((x) => x.id === c.id)
+            return (
+              <button
+                className={`chat-item ${active === idx ? "active" : ""}`}
+                onClick={() => setActive(idx)}
+                key={c.id}
+              >
+                <Avatar name={c.name} />
+                <span>
+                  <strong>
+                    {c.name}
+                    <small>{c.time}</small>
+                  </strong>
+                  <b>{c.role}</b>
+                  <p>{c.lastMsg}</p>
+                </span>
+                {c.unread && <i />}
+              </button>
+            )
+          })}
         </aside>
         <section className="conversation">
           <header>
-            <Avatar name={chats[active][0]} />
+            <Avatar name={activeChat.name} />
             <div>
-              <strong>{chats[active][0]}</strong>
+              <strong>{activeChat.name}</strong>
               <span>
                 <span className="color-dot green" /> Online ·{" "}
                 <Badge tone="green">WhatsApp consented</Badge>
               </span>
             </div>
             <div>
-              <Button variant="secondary">
+              <Button
+                variant="secondary"
+                onClick={() => navigate(`/employer/candidates/${activeChat.id}`)}
+              >
                 <UserCheck /> View candidate
               </Button>
               <Button variant="ghost" aria-label="More conversation options">
@@ -2268,34 +2756,12 @@ export function CommunicationPage() {
             </div>
           </header>
           <div className="messages">
-            <span className="date-pill">Today</span>
-            <div className="message outbound">
-              <p>
-                Hi {chats[active][0].split(" ")[0]}, your profile looks relevant
-                for our Senior Product Designer role at Nexora Labs. Would you
-                be open to a short conversation?
-              </p>
-              <small>10:24 AM · Delivered</small>
-            </div>
-            <div className="message inbound">
-              <p>
-                Hi Neha, thank you for reaching out. Yes, I’d be happy to learn
-                more about the role.
-              </p>
-              <small>10:31 AM</small>
-            </div>
-            <div className="message outbound">
-              <p>
-                Great. I have Tuesday at 11:00 AM or Wednesday at 3:30 PM
-                available. Which works better?
-              </p>
-              <small>10:34 AM · Read</small>
-            </div>
-            <div className="message inbound">
-              <p>{chats[active][1]}</p>
-              <small>10:36 AM</small>
-            </div>
-            {sent.map((m, i) => (
+            {threadMessages.length === 0 && (
+              <div className="message inbound">
+                <p>{activeChat.lastMsg}</p>
+              </div>
+            )}
+            {threadMessages.map((m, i) => (
               <div className="message outbound" key={i}>
                 <p>{m}</p>
                 <small>Just now · Sent</small>
@@ -2304,36 +2770,42 @@ export function CommunicationPage() {
           </div>
           <footer>
             <div>
-              <Button variant="ghost" aria-label="Attach file">
+              <Button
+                variant="ghost"
+                aria-label="Attach template"
+                onClick={() =>
+                  setMessage(
+                    `Hi ${activeChat.name.split(" ")[0]}, here is the interview prep guide and calendar link for your ${activeChat.role} round.`,
+                  )
+                }
+              >
                 <Plus />
               </Button>
               <Input
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && message) {
-                    setSent([...sent, message])
-                    setMessage("")
-                  }
+                  if (e.key === "Enter") sendCurrentMessage()
                 }}
                 placeholder="Write a message…"
                 aria-label="Message text"
               />
-              <Button
-                aria-label="Send message"
-                onClick={() => {
-                  if (message) {
-                    setSent([...sent, message])
-                    setMessage("")
-                  }
-                }}
-              >
+              <Button aria-label="Send message" onClick={sendCurrentMessage}>
                 <Send />
               </Button>
             </div>
             <small>
               Messages are sent only through consented channels.{" "}
-              <Button variant="ghost">Use template</Button>
+              <Button
+                variant="ghost"
+                onClick={() =>
+                  setMessage(
+                    `Hi ${activeChat.name.split(" ")[0]}, can we confirm your availability for a 45-min panel interview this week?`,
+                  )
+                }
+              >
+                Use template
+              </Button>
             </small>
           </footer>
         </section>
@@ -2352,18 +2824,32 @@ export function CommunicationPage() {
             <span>
               <Sparkles /> Interview scheduling
             </span>
-            <p>Human takeover is active. Automated replies are paused.</p>
-            <Button variant="secondary">Resume automation</Button>
+            <p>
+              {autoPaused[activeChat.id]
+                ? "Human takeover is active. Automated replies are paused."
+                : "Autonomous scheduling assistant is active for this thread."}
+            </p>
+            <Button
+              variant="secondary"
+              onClick={() =>
+                setAutoPaused((prev) => ({
+                  ...prev,
+                  [activeChat.id]: !prev[activeChat.id],
+                }))
+              }
+            >
+              {autoPaused[activeChat.id] ? "Resume automation" : "Pause automation"}
+            </Button>
           </div>
           <h3>Candidate context</h3>
           <dl>
             <div>
               <dt>Role</dt>
-              <dd>Senior Product Designer</dd>
+              <dd>{activeChat.role}</dd>
             </div>
             <div>
               <dt>Stage</dt>
-              <dd>Shortlisted</dd>
+              <dd>{activeChat.stage}</dd>
             </div>
             <div>
               <dt>Owner</dt>
@@ -2376,169 +2862,250 @@ export function CommunicationPage() {
   )
 }
 
-const days = Array.from({ length: 30 }, (_, i) => i + 1)
 export function InterviewsPage() {
-  const [month, setMonth] = useState(0)
-  const [schedule, setSchedule] = useState(false)
+  const { events, feedbacks } = useInterviewCalendar()
+  const [activeTab, setActiveTab] = useState<"calendar" | "availability" | "scorecards">("calendar")
+  const [scheduleOpen, setScheduleOpen] = useState(false)
+  const [scheduleInitialMode, setScheduleInitialMode] = useState<"direct" | "availability">("direct")
+  const [feedbackInterview, setFeedbackInterview] = useState<InterviewEvent | null>(null)
+  const [toast, setToast] = useState("")
+
+  const pendingScorecards = events.filter(
+    (ev) =>
+      ev.type === "interview" &&
+      !feedbacks.some((f) => f.interviewId === ev.id && f.reviewerRole !== "Candidate"),
+  )
+
   return (
     <>
       <PageHeader
         eyebrow="Interview operations"
-        title="Interview calendar"
-        description="Coordinate interviews, panels, and feedback."
+        title="Interview calendar, availability &amp; feedback"
+        description="Coordinate interviews, publish interviewer free-time slots, and submit structured scorecards."
         actions={
-          <Button onClick={() => setSchedule(true)}>
-            <Plus /> Schedule interview
-          </Button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setScheduleInitialMode("availability")
+                setScheduleOpen(true)
+              }}
+            >
+              <CalendarDays size={15} /> Publish Free Slots
+            </Button>
+            <Button
+              onClick={() => {
+                setScheduleInitialMode("direct")
+                setScheduleOpen(true)
+              }}
+            >
+              <Plus size={15} /> Schedule interview
+            </Button>
+          </div>
         }
       />
-      <div className="calendar-layout">
-        <Card className="calendar-card">
-          <div className="calendar-toolbar">
-            <div>
-              <Button variant="secondary" onClick={() => setMonth(month - 1)}>
-                <ChevronLeft />
-              </Button>
-              <h2>
-                {month === 0
-                  ? "June 2025"
-                  : month > 0
-                    ? "July 2025"
-                    : "May 2025"}
-              </h2>
-              <Button variant="secondary" onClick={() => setMonth(month + 1)}>
-                <ChevronRight />
-              </Button>
-              <Button variant="ghost" onClick={() => setMonth(0)}>
-                Today
-              </Button>
-            </div>
-            <div>
-              <Button variant="ghost" className="tab-active">
-                Month
-              </Button>
-              <Button variant="ghost">Week</Button>
-              <Button variant="ghost">Day</Button>
-            </div>
-          </div>
-          <div className="calendar-grid">
-            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
-              <strong className="day-name" key={d}>
-                {d}
-              </strong>
-            ))}
-            {days.map((day) => (
-              <div
-                className={`calendar-day ${day === 12 ? "today" : ""}`}
-                key={day}
-              >
-                <span>{day}</span>
-                {day === 12 && (
-                  <>
-                    <button className="event blue">10:00 · Priya Sharma</button>
-                    <button className="event purple">
-                      14:30 · Arjun Mehta
-                    </button>
-                  </>
-                )}
-                {day === 16 && (
-                  <button className="event green">11:00 · Sneha Iyer</button>
-                )}
-                {day === 19 && (
-                  <button className="event amber">
-                    15:00 · Panel interview
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </Card>
-        <aside className="interview-aside">
-          <Card>
-            <div className="card-head">
-              <div>
-                <h2>Today</h2>
-                <p>Thursday, 12 June</p>
-              </div>
-              <Badge tone="blue">2 interviews</Badge>
-            </div>
-            <div className="agenda-item">
-              <span>10:00</span>
-              <i />
-              <div>
-                <strong>Priya Sharma</strong>
-                <p>Portfolio review · 60 min</p>
-                <small>
-                  <Avatar name="Neha Kapoor" size="sm" /> Neha + 2 interviewers
-                </small>
-              </div>
-            </div>
-            <div className="agenda-item">
-              <span>14:30</span>
-              <i className="purple" />
-              <div>
-                <strong>Arjun Mehta</strong>
-                <p>Hiring manager round · 45 min</p>
-                <small>
-                  <Avatar name="Vikram S" size="sm" /> Vikram Singh
-                </small>
-              </div>
-            </div>
-          </Card>
-          <Card className="feedback-card">
-            <CircleAlert />
-            <div>
-              <strong>3 feedback forms overdue</strong>
-              <p>Pending scorecards can slow hiring decisions.</p>
-              <Button variant="ghost">
-                Review scorecards <ArrowRight />
-              </Button>
-            </div>
-          </Card>
-        </aside>
-      </div>
-      <Modal
-        open={schedule}
-        onClose={() => setSchedule(false)}
-        title="Schedule interview"
-        footer={
-          <>
-            <Button variant="secondary" onClick={() => setSchedule(false)}>
-              Cancel
-            </Button>
-            <Button onClick={() => setSchedule(false)}>Send invitation</Button>
-          </>
-        }
-      >
-        <div className="form-grid">
-          <label>
-            Candidate
-            <Select>
-              <option>Priya Sharma</option>
-              <option>Arjun Mehta</option>
-            </Select>
-          </label>
-          <label>
-            Interview type
-            <Select>
-              <option>Portfolio review</option>
-              <option>Hiring manager round</option>
-            </Select>
-          </label>
-          <label>
-            Date
-            <Input type="date" defaultValue="2025-06-16" />
-          </label>
-          <label>
-            Time
-            <Input type="time" defaultValue="11:00" />
-          </label>
-          <label className="span-2">
-            Interviewers
-            <Input defaultValue="Neha Kapoor, Vikram Singh" />
-          </label>
+
+      {toast && (
+        <div className="p-3 mb-4 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 text-xs flex items-center justify-between">
+          <span>{toast}</span>
+          <button type="button" className="font-bold" onClick={() => setToast("")}>
+            ×
+          </button>
         </div>
-      </Modal>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex gap-2">
+          <Button
+            variant={activeTab === "calendar" ? "primary" : "secondary"}
+            onClick={() => setActiveTab("calendar")}
+          >
+            Calendar &amp; Agenda
+          </Button>
+          <Button
+            variant={activeTab === "availability" ? "primary" : "secondary"}
+            onClick={() => setActiveTab("availability")}
+          >
+            Interviewer Free Time &amp; Slots
+          </Button>
+          <Button
+            variant={activeTab === "scorecards" ? "primary" : "secondary"}
+            onClick={() => setActiveTab("scorecards")}
+          >
+            Feedback &amp; Scorecards ({pendingScorecards.length} pending)
+          </Button>
+        </div>
+        {pendingScorecards.length > 0 && (
+          <Button
+            variant="ghost"
+            onClick={() => setFeedbackInterview(pendingScorecards[0])}
+          >
+            <CircleAlert size={15} /> {pendingScorecards.length} scorecard(s) pending · Review now
+          </Button>
+        )}
+      </div>
+
+      {activeTab === "calendar" && (
+        <SharedCalendarView
+          portal="employer"
+          onOpenFeedback={(ev) => setFeedbackInterview(ev)}
+          onScheduleClick={() => {
+            setScheduleInitialMode("direct")
+            setScheduleOpen(true)
+          }}
+        />
+      )}
+
+      {activeTab === "availability" && (
+        <AvailableSlotsPanel
+          mode="employer"
+          onOpenPublishAvailability={() => {
+            setScheduleInitialMode("availability")
+            setScheduleOpen(true)
+          }}
+        />
+      )}
+
+      {activeTab === "scorecards" && (
+        <div className="space-y-4">
+          <Card className="p-5 space-y-3">
+            <h2 className="text-base font-bold">Pending Interview Scorecards ({pendingScorecards.length})</h2>
+            {pendingScorecards.length === 0 ? (
+              <p className="text-xs text-gray-500">All scheduled/completed interviews have submitted scorecards.</p>
+            ) : (
+              pendingScorecards.map((ev) => (
+                <div key={ev.id} className="p-3 rounded-xl border border-gray-200 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <strong className="text-sm block">{ev.candidateName} — {ev.title}</strong>
+                    <small className="text-xs text-gray-500">
+                      {ev.role} · {ev.timeLabel} · Panel: {ev.panelMembers.join(", ")}
+                    </small>
+                  </div>
+                  <Button onClick={() => setFeedbackInterview(ev)}>
+                    Submit Scorecard
+                  </Button>
+                </div>
+              ))
+            )}
+          </Card>
+
+          <Card className="p-5 space-y-3">
+            <h2 className="text-base font-bold">Submitted Feedback History ({feedbacks.length})</h2>
+            {feedbacks.map((fb) => {
+              const ev = events.find((e) => e.id === fb.interviewId)
+              return (
+                <div key={fb.id} className="p-3 rounded-xl border border-gray-200 space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <strong>
+                      {ev?.candidateName || "Candidate"} · {ev?.roundType || "Interview"} ({fb.reviewerName})
+                    </strong>
+                    <Badge tone={fb.recommendation === "Strong Hire" || fb.recommendation === "Hire" ? "green" : "amber"}>
+                      {fb.recommendation}
+                    </Badge>
+                  </div>
+                  <p className="text-gray-700">{fb.summary}</p>
+                </div>
+              )
+            })}
+          </Card>
+        </div>
+      )}
+
+      <ScheduleInterviewModal
+        open={scheduleOpen}
+        onClose={() => setScheduleOpen(false)}
+        initialMode={scheduleInitialMode}
+        portal="employer"
+        onSuccess={(msg) => setToast(msg)}
+      />
+
+      <InterviewFeedbackModal
+        open={Boolean(feedbackInterview)}
+        onClose={() => setFeedbackInterview(null)}
+        interview={feedbackInterview}
+        portal="employer"
+      />
     </>
+  )
+}
+
+function CandidateQAPanel({ candidateId }: { candidateId: string }) {
+  const { token } = useAuth()
+  const [tab, setTab] = useState<"hr" | "technical">("hr")
+  const [hrQuestions, setHrQuestions] = useState<Array<{ question: string; answer: string }>>([])
+  const [technicalQuestions, setTechnicalQuestions] = useState<Array<{ question: string; answer: string }>>([])
+  const [loading, setLoading] = useState(false)
+  const [provider, setProvider] = useState("")
+  const [error, setError] = useState("")
+
+  const generateQA = async () => {
+    if (!token || candidateId.startsWith("cand-")) return
+    setLoading(true)
+    setError("")
+    try {
+      const res = await fetch(`/api/candidates/${encodeURIComponent(candidateId)}/generate-questions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        hrQuestions?: Array<{ question: string; answer: string }>
+        technicalQuestions?: Array<{ question: string; answer: string }>
+        provider?: string
+        error?: string
+      }
+      if (!res.ok) {
+        setError(data.error || "Unable to generate Q&A")
+        return
+      }
+      setHrQuestions(data.hrQuestions || [])
+      setTechnicalQuestions(data.technicalQuestions || [])
+      setProvider(data.provider || "")
+    } catch {
+      setError("Network error while generating Q&A.")
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const activeList = tab === "hr" ? hrQuestions : technicalQuestions
+
+  return (
+    <Card className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2>AI Interview Q&amp;A Kit</h2>
+          {provider && <Badge tone="purple">{provider}</Badge>}
+        </div>
+        <Button variant="secondary" onClick={() => void generateQA()} disabled={loading}>
+          <Sparkles size={14} /> {loading ? "Generating..." : "Regenerate Q&A"}
+        </Button>
+      </div>
+
+      <div className="flex gap-2">
+        <Button variant={tab === "hr" ? "primary" : "ghost"} onClick={() => setTab("hr")}>
+          HR Q&amp;A ({hrQuestions.length})
+        </Button>
+        <Button variant={tab === "technical" ? "primary" : "ghost"} onClick={() => setTab("technical")}>
+          Technical Q&amp;A ({technicalQuestions.length})
+        </Button>
+      </div>
+
+      {error && <p className="text-xs text-rose-600">{error}</p>}
+
+      {activeList.length === 0 ? (
+        <p className="text-xs text-gray-500">
+          Click &quot;Regenerate Q&amp;A&quot; to generate tailored HR and Technical interview questions for this candidate.
+        </p>
+      ) : (
+        <div className="space-y-2.5">
+          {activeList.map((item, idx) => (
+            <div key={idx} className="p-3 rounded-xl bg-gray-50 border border-gray-200 space-y-1">
+              <strong className="text-xs text-gray-900 block">Q{idx + 1}: {item.question}</strong>
+              <p className="text-xs text-gray-600">{item.answer}</p>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
   )
 }

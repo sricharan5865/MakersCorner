@@ -1,5 +1,6 @@
-import { useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useSearchParams } from "react-router"
+import { useAppState, type ManagedCandidate } from "../context/AppStateContext"
 import {
   Bell,
   Bookmark,
@@ -49,12 +50,12 @@ export interface SearchCandidate {
   verifiedEmail: boolean
   hasResume: boolean
   activeDays: number
-  gender: "Female" | "Male"
+  gender: "Female" | "Male" | "Not specified"
   careerBreak: boolean
   differentlyAbled?: string
   defenceBackground?: string
   workPermit: string[]
-  category: "General" | "OBC" | "SC" | "ST" | "EWS"
+  category: "General" | "OBC" | "SC" | "ST" | "EWS" | "Not specified"
   age: number
   department: string
   industry: string
@@ -62,241 +63,42 @@ export interface SearchCandidate {
   employmentType: string
 }
 
-const mockCandidateDatabase: SearchCandidate[] = [
-  {
-    id: "cand-1",
-    name: "Priya Sharma",
-    role: "Senior Product Designer",
-    currentCompany: "Razorpay",
-    prevCompany: "Swiggy",
-    expYears: 7,
-    currentSalary: "₹24 LPA",
-    expectedSalary: "₹34 LPA",
-    location: "Bengaluru",
-    locality: "Indiranagar",
-    availability: "30 days",
-    noticePeriodDays: 30,
-    education: "B.Des, NID Ahmedabad (2019)",
-    ug: "Specific UG qualification",
-    pg: "No PG qualification",
-    tier1: true,
-    skills: ["Figma", "Design Systems", "Fintech UX", "User Research", "Agentic UI"],
-    matchScore: 96,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 2,
-    gender: "Female",
-    careerBreak: false,
-    workPermit: ["India", "United States", "Canada"],
-    category: "General",
-    age: 29,
-    department: "Design & UX",
-    industry: "BFSI / Fintech",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-2",
-    name: "Arjun Mehta",
-    role: "Staff Backend Architect",
-    currentCompany: "CRED",
-    prevCompany: "Flipkart",
-    expYears: 9,
-    currentSalary: "₹38 LPA",
-    expectedSalary: "₹52 LPA",
-    location: "Bengaluru",
-    locality: "Bellandur",
-    availability: "Immediate",
-    noticePeriodDays: 0,
-    education: "B.Tech Computer Science, IIT Bombay (2017)",
-    ug: "Specific UG qualification",
-    pg: "Any PG qualification",
-    tier1: true,
-    skills: ["Go", "Kubernetes", "Distributed Systems", "Kafka", "PostgreSQL"],
-    matchScore: 94,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 1,
-    gender: "Male",
-    careerBreak: false,
-    workPermit: ["India", "Australia", "Singapore"],
-    category: "General",
-    age: 31,
-    department: "Engineering & Technology",
-    industry: "Software Product / SaaS",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-3",
-    name: "Dr. Ananya Nair",
-    role: "Principal AI / ML Researcher",
-    currentCompany: "Microsoft Research India",
-    prevCompany: "IISc Bangalore",
-    expYears: 8,
-    currentSalary: "₹45 LPA",
-    expectedSalary: "₹60 LPA",
-    location: "Bengaluru",
-    locality: "Whitefield",
-    availability: "0–15 days",
-    noticePeriodDays: 15,
-    education: "Ph.D. AI/NLP, IISc Bangalore · B.Tech IIT Madras",
-    ug: "Specific UG qualification",
-    pg: "Specific PG qualification",
-    tier1: true,
-    skills: ["PyTorch", "LLM Reasoning", "Vector Embeddings", "Transformers", "CUDA"],
-    matchScore: 92,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 3,
-    gender: "Female",
-    careerBreak: true,
-    workPermit: ["India", "United States", "Germany"],
-    category: "General",
-    age: 34,
-    department: "Data Science & AI/ML",
-    industry: "Software Product / SaaS",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-4",
-    name: "Rohan Deshmukh",
-    role: "Lead Full Stack Engineer",
-    currentCompany: "PhonePe",
-    prevCompany: "Infosys",
-    expYears: 6,
-    currentSalary: "₹22 LPA",
-    expectedSalary: "₹30 LPA",
-    location: "Pune",
-    locality: "Hinjawadi",
-    availability: "Currently serving notice period",
-    noticePeriodDays: 12,
-    education: "B.E. Information Technology, COEP Pune (2020)",
-    ug: "Specific UG qualification",
-    pg: "No PG qualification",
+function mapManagedToSearchCandidate(c: ManagedCandidate): SearchCandidate {
+  const expNum = Number.parseInt(c.exp, 10)
+  const noticeNum = Number.parseInt(c.notice, 10)
+  return {
+    id: c.id,
+    name: c.name,
+    role: c.role,
+    currentCompany: c.timeline?.[0]?.company || c.source || "",
+    prevCompany: c.timeline?.[1]?.company || "",
+    expYears: Number.isFinite(expNum) ? expNum : 0,
+    currentSalary: c.currentCtc || "—",
+    expectedSalary: c.expectedCtc || "—",
+    location: c.city || "",
+    locality: c.city || "",
+    availability: c.notice || "",
+    noticePeriodDays: Number.isFinite(noticeNum) ? noticeNum : 0,
+    education: "",
+    ug: "",
     tier1: false,
-    skills: ["React", "TypeScript", "Node.js", "Redis", "Micro-frontends"],
-    matchScore: 91,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 4,
-    gender: "Male",
+    skills: c.skills || [],
+    matchScore: c.match ?? 0,
+    verifiedPhone: Boolean(c.phone),
+    verifiedEmail: Boolean(c.email),
+    hasResume: Boolean(c.resumeFile),
+    activeDays: 0,
+    gender: "Not specified",
     careerBreak: false,
-    workPermit: ["India"],
-    category: "OBC",
-    age: 28,
-    department: "Engineering & Technology",
-    industry: "BFSI / Fintech",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-5",
-    name: "Sneha Mukherjee",
-    role: "Lead Product Manager",
-    currentCompany: "Zepto",
-    prevCompany: "Dunzo",
-    expYears: 5,
-    currentSalary: "₹26 LPA",
-    expectedSalary: "₹35 LPA",
-    location: "Mumbai",
-    locality: "Bandra Kurla Complex (BKC)",
-    availability: "1 month",
-    noticePeriodDays: 30,
-    education: "MBA, IIM Bangalore (2021) · B.Tech IIT Madras",
-    ug: "Specific UG qualification",
-    pg: "Specific PG qualification",
-    tier1: true,
-    skills: ["Product Strategy", "Growth Hacking", "Quick Commerce", "SQL", "A/B Testing"],
-    matchScore: 88,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 5,
-    gender: "Female",
-    careerBreak: true,
-    workPermit: ["India", "United Arab Emirates"],
-    category: "General",
-    age: 29,
-    department: "Product Management",
-    industry: "E-commerce / Quick Commerce",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-6",
-    name: "Major Vikram Rathore (Retd.)",
-    role: "VP Operations & Logistics Security",
-    currentCompany: "Delhivery",
-    prevCompany: "Indian Army (Corps of Signals)",
-    expYears: 14,
-    currentSalary: "₹32 LPA",
-    expectedSalary: "₹45 LPA",
-    location: "Delhi NCR",
-    locality: "Cyber City, Gurugram",
-    availability: "Immediate",
-    noticePeriodDays: 0,
-    education: "B.Tech, National Defence Academy (NDA) / JNU",
-    ug: "Specific UG qualification",
-    pg: "Any PG qualification",
-    tier1: true,
-    skills: ["Supply Chain", "Cross-functional Leadership", "Security Infrastructure", "ERP", "Crisis Ops"],
-    matchScore: 89,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 1,
-    gender: "Male",
-    careerBreak: false,
-    defenceBackground: "Army",
-    workPermit: ["India"],
-    category: "General",
-    age: 39,
-    department: "Operations",
-    industry: "Manufacturing & Automotive",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-  {
-    id: "cand-7",
-    name: "Tanvi Saxena",
-    role: "Senior UI/UX Accessibility Specialist",
-    currentCompany: "Tata Consultancy Services",
-    prevCompany: "Cognizant",
-    expYears: 6,
-    currentSalary: "₹18 LPA",
-    expectedSalary: "₹25 LPA",
-    location: "Hyderabad",
-    locality: "HITEC City",
-    availability: "2 months",
-    noticePeriodDays: 60,
-    education: "B.Tech IT, Osmania University",
-    ug: "Specific UG qualification",
-    pg: "No PG qualification",
-    tier1: false,
-    skills: ["WCAG 2.2", "Figma", "Screen Reader Testing", "Inclusive Design", "CSS3"],
-    matchScore: 87,
-    verifiedPhone: true,
-    verifiedEmail: true,
-    hasResume: true,
-    activeDays: 7,
-    gender: "Female",
-    careerBreak: false,
-    differentlyAbled: "Low Vision",
-    workPermit: ["India", "Canada"],
-    category: "General",
-    age: 30,
-    department: "Design & UX",
-    industry: "IT Services & Consulting",
-    jobType: "Full-time",
-    employmentType: "Permanent",
-  },
-]
+    workPermit: [],
+    category: "Not specified",
+    age: 0,
+    department: "",
+    industry: "",
+    jobType: "",
+    employmentType: "",
+  }
+}
 
 // 21 RPwD Act Categories recognized in India
 const rPdwCategories = [
@@ -324,21 +126,35 @@ const rPdwCategories = [
 ]
 
 export function AdvancedSearchPage() {
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
   const isSavedTab = searchParams.get("tab") === "saved"
+  const { candidatesList: appCandidates } = useAppState()
 
-  const [candidatesList, setCandidatesList] = useState(mockCandidateDatabase)
+  const sourceCandidates = useMemo(
+    () => appCandidates.map(mapManagedToSearchCandidate),
+    [appCandidates],
+  )
+
+  const [candidatesList, setCandidatesList] = useState<SearchCandidate[]>(sourceCandidates)
   const [toast, setToast] = useState("")
 
+  useEffect(() => {
+    setCandidatesList(sourceCandidates)
+  }, [sourceCandidates])
+
   // Active view tab: "Search Resumes" vs "Saved Searches"
-  const [activeTab, setActiveTab] = useState<"search" | "saved">(isSavedTab ? "saved" : "search")
+  const [activeTab, setActiveTabState] = useState<"search" | "saved">(isSavedTab ? "saved" : "search")
+  const setActiveTab = (tab: "search" | "saved") => {
+    setActiveTabState(tab)
+    setSearchParams(tab === "saved" ? { tab: "saved" } : {})
+  }
 
   // 1. Keyword search dropdowns & options
   const [searchKeywordIn, setSearchKeywordIn] = useState("Entire resume")
-  const [mandatoryKeywords, setMandatoryKeywords] = useState("React, Figma")
-  const [optionalKeywords, setOptionalKeywords] = useState("Design Systems, Microservices")
-  const [excludedKeywords, setExcludedKeywords] = useState("Intern, Junior")
-  const [booleanSyntax, setBooleanSyntax] = useState("(React OR Figma) AND Senior NOT Intern")
+  const [mandatoryKeywords, setMandatoryKeywords] = useState("")
+  const [optionalKeywords, setOptionalKeywords] = useState("")
+  const [excludedKeywords, setExcludedKeywords] = useState("")
+  const [booleanSyntax, setBooleanSyntax] = useState("")
 
   // Search in Company & Designation
   const [searchCompanyScope, setSearchCompanyScope] = useState("Current company")
@@ -377,8 +193,8 @@ export function AdvancedSearchPage() {
   const [employmentType, setEmploymentType] = useState("All")
 
   // Professional ranges
-  const minExp = 3
-  const maxExp = 15
+  const [minExp, setMinExp] = useState(0)
+  const [maxExp, setMaxExp] = useState(20)
   const [selectedCity, setSelectedCity] = useState("All Cities")
   const [selectedLocality, setSelectedLocality] = useState("All Localities")
 
@@ -406,39 +222,72 @@ export function AdvancedSearchPage() {
   const [savedSearchTitle, setSavedSearchTitle] = useState("Senior Product Designers · Bengaluru (Indiranagar)")
 
   // Saved Searches state
-  const [savedSearches, setSavedSearches] = useState([
+  const [savedSearches, setSavedSearches] = useState<
     {
-      id: "ss-1",
-      name: "Staff Backend Architect · Go / Distributed Systems",
-      criteria: "Notice <= 30d · ₹35L-55L LPA · IIT/NIT · Bengaluru",
-      savedOn: "2 days ago",
-      resultsCount: 42,
-      alertFrequency: "Daily Alert",
-    },
-    {
-      id: "ss-2",
-      name: "Senior Product Designers · Indiranagar / HSR",
-      criteria: "Notice: Any · ₹20L-35L LPA · NID/IIT · Active in 7d",
-      savedOn: "Last week",
-      resultsCount: 28,
-      alertFrequency: "Instant Alert",
-    },
-    {
-      id: "ss-3",
-      name: "Diversity Hiring · Women Returning to Work (Tech)",
-      criteria: "Career Break: Yes · B.Tech · 5+ yrs exp · Pune/Hyd",
-      savedOn: "2 weeks ago",
-      resultsCount: 19,
-      alertFrequency: "Weekly Digest",
-    },
-  ])
+      id: string
+      name: string
+      criteria: string
+      savedOn: string
+      resultsCount: number
+      alertFrequency: string
+    }[]
+  >([])
 
   // Filter execution
-  const executeSearch = () => {
-    let filtered = mockCandidateDatabase
+  const executeSearch = (sortOverride?: string) => {
+    const activeSort = sortOverride ?? sortBy
+    const getSearchableText = (c: SearchCandidate): string => {
+      if (searchKeywordIn === "Resume title only") return c.role.toLowerCase()
+      if (searchKeywordIn === "Resume title & key skills") {
+        return `${c.role} ${c.skills.join(" ")}`.toLowerCase()
+      }
+      return `${c.name} ${c.role} ${c.currentCompany} ${c.prevCompany} ${c.skills.join(" ")} ${c.education} ${c.department} ${c.industry}`.toLowerCase()
+    }
+
+    let filtered = sourceCandidates
+
+    const mandatoryTokens = mandatoryKeywords
+      .split(",")
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean)
+    if (mandatoryTokens.length > 0) {
+      filtered = filtered.filter((c) => {
+        const hay = getSearchableText(c)
+        return mandatoryTokens.every((tok) => hay.includes(tok))
+      })
+    }
+
+    const excludedTokens = excludedKeywords
+      .split(",")
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean)
+    if (excludedTokens.length > 0) {
+      filtered = filtered.filter((c) => {
+        const hay = getSearchableText(c)
+        return !excludedTokens.some((tok) => hay.includes(tok))
+      })
+    }
+
+    if (companyKeyword.trim()) {
+      const ck = companyKeyword.trim().toLowerCase()
+      filtered = filtered.filter((c) => {
+        if (searchCompanyScope === "Current company") return c.currentCompany.toLowerCase().includes(ck)
+        if (searchCompanyScope === "Previous company") return c.prevCompany.toLowerCase().includes(ck)
+        return `${c.currentCompany} ${c.prevCompany}`.toLowerCase().includes(ck)
+      })
+    }
+
+    if (designationKeyword.trim()) {
+      const dk = designationKeyword.trim().toLowerCase()
+      filtered = filtered.filter((c) => c.role.toLowerCase().includes(dk))
+    }
 
     if (selectedCity !== "All Cities") {
       filtered = filtered.filter((c) => c.location === selectedCity)
+    }
+
+    if (selectedLocality !== "All Localities") {
+      filtered = filtered.filter((c) => c.locality === selectedLocality)
     }
 
     if (noticePeriod !== "Any") {
@@ -462,11 +311,25 @@ export function AdvancedSearchPage() {
     }
 
     if (differentlyAbledFilter !== "Any") {
-      filtered = filtered.filter((c) => c.differentlyAbled)
+      filtered = filtered.filter((c) =>
+        selectedRpwdCategory ? c.differentlyAbled === selectedRpwdCategory : Boolean(c.differentlyAbled),
+      )
     }
 
     if (defenceFilter !== "Any") {
-      filtered = filtered.filter((c) => c.defenceBackground === defenceFilter || c.defenceBackground)
+      filtered = filtered.filter((c) => c.defenceBackground === defenceFilter || Boolean(c.defenceBackground))
+    }
+
+    if (workPermitCountry !== "India") {
+      filtered = filtered.filter((c) => c.workPermit.includes(workPermitCountry))
+    }
+
+    if (candidateCategory !== "All") {
+      filtered = filtered.filter((c) => c.category === candidateCategory)
+    }
+
+    if (hasDoctorate) {
+      filtered = filtered.filter((c) => c.education.toLowerCase().includes("ph.d"))
     }
 
     if (tier1Only) {
@@ -481,21 +344,60 @@ export function AdvancedSearchPage() {
       filtered = filtered.filter((c) => c.industry === industry)
     }
 
-    filtered = filtered.filter((c) => c.expYears >= minExp && c.expYears <= maxExp)
+    if (jobType !== "All") {
+      filtered = filtered.filter((c) => c.jobType === jobType)
+    }
+
+    if (employmentType !== "All") {
+      filtered = filtered.filter((c) => c.employmentType === employmentType)
+    }
+
+    if (verifiedPhoneOnly) {
+      filtered = filtered.filter((c) => c.verifiedPhone)
+    }
+
+    if (verifiedEmailOnly) {
+      filtered = filtered.filter((c) => c.verifiedEmail)
+    }
+
+    if (attachedResumeOnly) {
+      filtered = filtered.filter((c) => c.hasResume)
+    }
+
+    filtered = filtered.filter(
+      (c) =>
+        c.expYears >= minExp &&
+        c.expYears <= maxExp &&
+        (c.age <= 0 || (c.age >= minAge && c.age <= maxAge)),
+    )
+
+    // Optional keyword relevance boost
+    const optionalTokens = optionalKeywords
+      .split(",")
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean)
 
     // Sort order
-    if (sortBy === "Salary: High to Low") {
+    if (activeSort === "Salary: High to Low") {
       filtered = [...filtered].sort((a, b) => parseInt(b.expectedSalary.replace(/\D/g, "")) - parseInt(a.expectedSalary.replace(/\D/g, "")))
-    } else if (sortBy === "Salary: Low to High") {
+    } else if (activeSort === "Salary: Low to High") {
       filtered = [...filtered].sort((a, b) => parseInt(a.expectedSalary.replace(/\D/g, "")) - parseInt(b.expectedSalary.replace(/\D/g, "")))
-    } else if (sortBy === "Experience: High to Low") {
+    } else if (activeSort === "Experience: High to Low") {
       filtered = [...filtered].sort((a, b) => b.expYears - a.expYears)
-    } else if (sortBy === "Notice Period: Shortest First") {
+    } else if (activeSort === "Notice Period: Shortest First") {
       filtered = [...filtered].sort((a, b) => a.noticePeriodDays - b.noticePeriodDays)
+    } else if (activeSort === "Recency (Active Date)") {
+      filtered = [...filtered].sort((a, b) => a.activeDays - b.activeDays)
+    } else if (optionalTokens.length > 0) {
+      filtered = [...filtered].sort((a, b) => {
+        const aHits = optionalTokens.filter((t) => getSearchableText(a).includes(t)).length
+        const bHits = optionalTokens.filter((t) => getSearchableText(b).includes(t)).length
+        return bHits - aHits || b.matchScore - a.matchScore
+      })
     }
 
     setCandidatesList(filtered)
-    setToast(`Found ${filtered.length} matching candidates across Indian talent database`)
+    setToast(`Found ${filtered.length} matching candidates`)
   }
 
   const resetAllFilters = () => {
@@ -503,20 +405,34 @@ export function AdvancedSearchPage() {
     setMandatoryKeywords("")
     setOptionalKeywords("")
     setExcludedKeywords("")
+    setBooleanSyntax("")
+    setCompanyKeyword("")
+    setDesignationKeyword("")
     setNoticePeriod("Any")
     setUgQualification("Any UG qualification")
     setPgQualification("Any PG qualification")
     setChooseCourse("All Courses")
+    setHasDoctorate(false)
+    setTier1Only(false)
     setGenderFilter("All candidates")
     setWomenReturningToWork(false)
     setDifferentlyAbledFilter("Any")
+    setSelectedRpwdCategory("")
     setDefenceFilter("Any")
     setWorkPermitCountry("India")
     setCandidateCategory("All")
+    setMinAge(21)
+    setMaxAge(55)
+    setMinExp(0)
+    setMaxExp(20)
     setSelectedCity("All Cities")
+    setSelectedLocality("All Localities")
     setDepartment("All Departments")
     setIndustry("All Industries")
-    setCandidatesList(mockCandidateDatabase)
+    setJobType("All")
+    setEmploymentType("All")
+    setSortBy("Relevance")
+    setCandidatesList(sourceCandidates)
     setToast("All Resdex search filters reset to defaults")
   }
 
@@ -528,7 +444,7 @@ export function AdvancedSearchPage() {
           <div className="flex items-center gap-2 flex-wrap">
             <span className="eyebrow text-blue-700">Resdex Enterprise</span>
             <Badge tone="blue">1.2M+ Active Resumes</Badge>
-            <Badge tone="purple">Naukri & Talent Network Database</Badge>
+            <Badge tone="purple">Naukri & MakersCorner Database</Badge>
             <Badge tone="green">Verified DPDPA Consent</Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
@@ -550,7 +466,7 @@ export function AdvancedSearchPage() {
           <Button variant="secondary" onClick={resetAllFilters} className="text-xs">
             <RotateCcw size={14} /> Reset Filters
           </Button>
-          <Button onClick={executeSearch} className="text-xs bg-blue-600 hover:bg-blue-700 text-white">
+          <Button onClick={() => executeSearch()} className="text-xs bg-blue-600 hover:bg-blue-700 text-white">
             <Search size={14} /> Search Resumes
           </Button>
         </div>
@@ -614,8 +530,11 @@ export function AdvancedSearchPage() {
                     variant="secondary"
                     className="text-xs h-8"
                     onClick={() => {
+                      const keywordMatch = s.name.split("·")[0]?.trim() || ""
+                      setMandatoryKeywords(keywordMatch)
                       setActiveTab("search")
-                      setToast(`Loaded search: ${s.name}`)
+                      executeSearch()
+                      setToast(`Executed saved search: ${s.name}`)
                     }}
                   >
                     Run Search &rarr;
@@ -1214,7 +1133,7 @@ export function AdvancedSearchPage() {
 
               <Button
                 className="w-full text-xs h-10 bg-blue-600 hover:bg-blue-700 text-white font-bold"
-                onClick={executeSearch}
+                onClick={() => executeSearch()}
               >
                 <Search size={15} /> Apply Resdex Filters ({candidatesList.length})
               </Button>
@@ -1262,8 +1181,9 @@ export function AdvancedSearchPage() {
                     <Select
                       value={sortBy}
                       onChange={(e) => {
-                        setSortBy(e.target.value)
-                        executeSearch()
+                        const nextSort = e.target.value
+                        setSortBy(nextSort)
+                        executeSearch(nextSort)
                       }}
                       className="h-8 text-xs bg-white w-40"
                     >
@@ -1306,14 +1226,14 @@ export function AdvancedSearchPage() {
                 </div>
 
                 <div className="text-gray-400 text-[11px]">
-                  Showing 1-{candidatesList.length} of {candidatesList.length}
+                  Showing {candidatesList.length === 0 ? 0 : 1}-{Math.min(candidatesList.length, Number(pageSize) || 40)} of {candidatesList.length}
                 </div>
               </div>
             </div>
 
             {/* CANDIDATE CARDS LIST */}
             <div className="space-y-3">
-              {candidatesList.map((cand) => (
+              {candidatesList.slice(0, Number(pageSize) || 40).map((cand) => (
                 <Card
                   key={cand.id}
                   className="p-5 hover:border-blue-400 hover:shadow-md transition cursor-pointer relative"
@@ -1663,7 +1583,7 @@ export function AdvancedSearchPage() {
               <div className="flex gap-2 flex-wrap">
                 <Badge tone="green">WhatsApp Business API</Badge>
                 <Badge tone="blue">Executive Email</Badge>
-                <Badge tone="purple">Talent Network In-App</Badge>
+                <Badge tone="purple">MakersCorner In-App</Badge>
               </div>
             </div>
 
@@ -1683,7 +1603,7 @@ export function AdvancedSearchPage() {
               <span className="font-bold text-gray-800 block mb-1">Personalized NVite Preview</span>
               <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl font-sans text-xs leading-relaxed space-y-2 text-gray-800">
                 <p>
-                  "Hi {nviteModalCand.name.split(" ")[0]}, we noticed your strong work in {nviteModalCand.skills.slice(0, 2).join(" & ")} at {nviteModalCand.currentCompany}. Nexora Labs has an open {nviteModalCand.role} in {nviteModalCand.location} with compensation matching your expectations ({nviteModalCand.expectedSalary})."
+                  "Hi {nviteModalCand.name.split(" ")[0]}, we noticed your strong work in {nviteModalCand.skills.slice(0, 2).join(" & ")}{nviteModalCand.currentCompany ? ` at ${nviteModalCand.currentCompany}` : ""}. We have an open {nviteModalCand.role} role{nviteModalCand.location ? ` in ${nviteModalCand.location}` : ""} with compensation matching your expectations ({nviteModalCand.expectedSalary})."
                 </p>
                 <p>
                   "Would you be open to an exploratory 15-min chat with our Engineering Leadership?"
@@ -1733,8 +1653,12 @@ export function AdvancedSearchPage() {
               <div>Total Experience: <strong>{selectedCand.expYears} years</strong></div>
               <div>Current CTC: <strong>{selectedCand.currentSalary}</strong></div>
               <div>Education: <strong>{selectedCand.education}</strong></div>
-              <div>Gender: <strong>{selectedCand.gender}</strong></div>
-              <div>Category: <strong>{selectedCand.category}</strong></div>
+              {selectedCand.gender !== "Not specified" && (
+                <div>Gender: <strong>{selectedCand.gender}</strong></div>
+              )}
+              {selectedCand.category !== "Not specified" && (
+                <div>Category: <strong>{selectedCand.category}</strong></div>
+              )}
               <div>Work Permits: <strong>{selectedCand.workPermit.join(", ")}</strong></div>
               <div>Verification: <strong className="text-emerald-700">Phone & Email Verified</strong></div>
             </div>

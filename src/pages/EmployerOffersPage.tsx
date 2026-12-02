@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   CheckCircle2,
   Download,
@@ -31,50 +31,32 @@ export interface OfferCandidate {
   recruiter: string
 }
 
-export const initialOffers: OfferCandidate[] = [
-  {
-    id: "off-1",
-    name: "Aditya Joshi",
-    role: "Lead Product Designer",
-    department: "Product & Design",
-    baseSalary: "₹30,00,000",
-    variableSalary: "₹4,00,000",
-    esopsGrant: "₹12,00,000 (over 4 yrs)",
-    totalCTC: "₹38,00,000",
-    joiningDate: "18 Nov 2026",
-    status: "Accepted",
-    checklistProgress: 85,
-    recruiter: "Neha Kapoor",
-  },
-  {
-    id: "off-2",
-    name: "Tanvi Desai",
-    role: "Senior Product Designer",
-    department: "Product & Design",
-    baseSalary: "₹26,00,000",
-    variableSalary: "₹3,00,000",
-    esopsGrant: "₹8,00,000",
-    totalCTC: "₹32,00,000",
-    joiningDate: "01 Dec 2026",
-    status: "Offer Released",
-    checklistProgress: 40,
-    recruiter: "Neha Kapoor",
-  },
-  {
-    id: "off-3",
-    name: "Priya Sharma",
-    role: "Senior Product Designer",
-    department: "Design System Squad",
-    baseSalary: "₹28,00,000",
-    variableSalary: "₹4,00,000",
-    esopsGrant: "₹10,00,000",
-    totalCTC: "₹35,00,000",
-    joiningDate: "15 Dec 2026",
-    status: "Pending Approval",
-    checklistProgress: 20,
-    recruiter: "Neha Kapoor",
-  },
-]
+export const initialOffers: OfferCandidate[] = []
+
+function formatInrFromLakhs(lakhs: number): string {
+  const safe = Number.isFinite(lakhs) && lakhs >= 0 ? lakhs : 0
+  return `₹${Math.round(safe * 100000).toLocaleString("en-IN")}`
+}
+
+function formatJoiningDate(dateStr?: string | null): string {
+  if (!dateStr) return "TBD"
+  const parsed = new Date(dateStr)
+  if (Number.isNaN(parsed.getTime())) return dateStr
+  return parsed.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  })
+}
+
+function mapApiOfferStatus(status?: string | null): OfferCandidate["status"] {
+  const s = (status || "").toUpperCase().replace(/\s+/g, "_")
+  if (s === "DRAFT") return "Draft"
+  if (s === "OFFER_RELEASED" || s === "RELEASED") return "Offer Released"
+  if (s === "ACCEPTED") return "Accepted"
+  if (s === "JOINED") return "Joined"
+  return "Pending Approval"
+}
 
 export function EmployerOffersPage() {
   const [offersList, setOffersList] = useState<OfferCandidate[]>(initialOffers)
@@ -90,37 +72,160 @@ export function EmployerOffersPage() {
   const [esopVal, setEsopVal] = useState(10)
   const [targetJoinDate, setTargetJoinDate] = useState("2026-12-01")
 
-  const handleCreateOffer = (e: React.FormEvent) => {
+  useEffect(() => {
+    const token = localStorage.getItem("tn-auth-token")
+    if (!token) return
+    let active = true
+    void fetch("/api/offers", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { offers?: Array<{
+        id: string
+        candidateName?: string
+        roleTitle?: string
+        compensation?: string
+        joiningDate?: string
+        status?: string
+        job?: { title?: string } | null
+        organization?: { name?: string } | null
+      }> } | null) => {
+        if (!active || !data?.offers) return
+        setOffersList(
+          data.offers.map((o) => ({
+            id: o.id,
+            name: o.candidateName || "Candidate",
+            role: o.roleTitle || o.job?.title || "Role",
+            department: "Engineering",
+            baseSalary: o.compensation || "Competitive",
+            variableSalary: "Included",
+            esopsGrant: "Included",
+            totalCTC: o.compensation || "Competitive",
+            joiningDate: formatJoiningDate(o.joiningDate),
+            status: mapApiOfferStatus(o.status),
+            checklistProgress: o.status === "Accepted" ? 100 : o.status === "Offer Released" ? 50 : 20,
+            recruiter: o.organization?.name || "Hiring Team",
+          })),
+        )
+      })
+      .catch(() => {
+        // Keep current state when offline
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleCreateOffer = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!candidateName.trim()) return
+    const baseNum = Number(fixedBase) || 0
+    const varNum = Number(variableComp) || 0
+    const esopNum = Number(esopVal) || 0
+    const totalNum = baseNum + varNum + esopNum
+    const tempId = `off-${Date.now()}`
     const newOffer: OfferCandidate = {
-      id: `off-${Date.now()}`,
+      id: tempId,
       name: candidateName.trim(),
       role: candidateRole,
       department: "Engineering Squad",
-      baseSalary: `₹${fixedBase},00,000`,
-      variableSalary: `₹${variableComp},00,000`,
-      esopsGrant: `₹${esopVal},00,000`,
-      totalCTC: `₹${fixedBase + variableComp + esopVal},00,000`,
-      joiningDate: targetJoinDate,
+      baseSalary: formatInrFromLakhs(baseNum),
+      variableSalary: formatInrFromLakhs(varNum),
+      esopsGrant: formatInrFromLakhs(esopNum),
+      totalCTC: formatInrFromLakhs(totalNum),
+      joiningDate: formatJoiningDate(targetJoinDate),
       status: "Pending Approval",
       checklistProgress: 15,
-      recruiter: "Neha Kapoor",
+      recruiter: "Hiring Team",
     }
-    setOffersList([newOffer, ...offersList])
+    setOffersList((prev) => [newOffer, ...prev])
     setCandidateName("")
     setCreateOfferOpen(false)
+
+    const token = localStorage.getItem("tn-auth-token")
+    if (token) {
+      try {
+        const res = await fetch("/api/offers", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            candidateName: newOffer.name,
+            roleTitle: newOffer.role,
+            compensation: newOffer.totalCTC,
+            joiningDate: targetJoinDate,
+          }),
+        })
+        if (res.ok) {
+          const data = (await res.json()) as { offer?: { id: string } }
+          if (data.offer?.id) {
+            setOffersList((prev) =>
+              prev.map((o) => (o.id === tempId ? { ...o, id: data.offer!.id } : o)),
+            )
+          }
+          setToast(`Drafted offer for ${newOffer.name} and submitted to VP approval queue!`)
+        } else {
+          setOffersList((prev) => prev.filter((o) => o.id !== tempId))
+          setToast("Failed to save offer to server.")
+        }
+      } catch {
+        setOffersList((prev) => prev.filter((o) => o.id !== tempId))
+        setToast("Network error while saving offer.")
+      }
+      return
+    }
     setToast(`Drafted offer for ${newOffer.name} and submitted to VP approval queue!`)
   }
 
-  const approveAndRelease = (id: string) => {
-    setOffersList(
-      offersList.map((o) =>
+  const approveAndRelease = async (id: string) => {
+    const existing = offersList.find((o) => o.id === id)
+    if (!existing) return
+    const targetName = existing.name
+    const previousStatus = existing.status
+    const previousProgress = existing.checklistProgress
+    setOffersList((prev) =>
+      prev.map((o) =>
         o.id === id ? { ...o, status: "Offer Released", checklistProgress: 45 } : o,
       ),
     )
-    const target = offersList.find((o) => o.id === id)
-    setToast(`Authorized and released formal digital offer letter to ${target?.name}!`)
+
+    const token = localStorage.getItem("tn-auth-token")
+    if (token && !id.startsWith("off-")) {
+      try {
+        const res = await fetch(`/api/offers/${encodeURIComponent(id)}/status`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ status: "Offer Released" }),
+        })
+        if (!res.ok) {
+          setOffersList((prev) =>
+            prev.map((o) =>
+              o.id === id
+                ? { ...o, status: previousStatus, checklistProgress: previousProgress }
+                : o,
+            ),
+          )
+          setToast("Failed to update offer status on server.")
+          return
+        }
+      } catch {
+        setOffersList((prev) =>
+          prev.map((o) =>
+            o.id === id
+              ? { ...o, status: previousStatus, checklistProgress: previousProgress }
+              : o,
+          ),
+        )
+        setToast("Network error updating offer status.")
+        return
+      }
+    }
+    setToast(`Authorized and released formal digital offer letter to ${targetName}!`)
   }
 
   return (
@@ -159,7 +264,9 @@ export function EmployerOffersPage() {
           <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
             {offersList.length} Offers
           </strong>
-          <small className="text-xs text-blue-600 font-bold mt-1 block">100% within salary bands</small>
+          <small className="text-xs text-blue-600 font-bold mt-1 block">
+            {offersList.length === 0 ? "No offers released yet" : "Tracked in this workspace"}
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
@@ -167,9 +274,21 @@ export function EmployerOffersPage() {
             Offer Acceptance Ratio
           </span>
           <strong className="text-2xl font-extrabold text-emerald-700 mt-1 block">
-            91.4%
+            {offersList.length === 0
+              ? "—"
+              : `${Math.round(
+                  (offersList.filter(
+                    (offer) => offer.status === "Accepted" || offer.status === "Joined",
+                  ).length /
+                    offersList.length) *
+                    100,
+                )}%`}
           </strong>
-          <small className="text-xs text-emerald-600 font-bold mt-1 block">+12% vs. market average</small>
+          <small className="text-xs text-emerald-600 font-bold mt-1 block">
+            {offersList.length === 0
+              ? "No offers to measure yet"
+              : `Based on ${offersList.length} released ${offersList.length === 1 ? "offer" : "offers"}`}
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600">
@@ -177,7 +296,7 @@ export function EmployerOffersPage() {
             Upcoming Joiners
           </span>
           <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">
-            3 Candidates
+            {offersList.filter((offer) => offer.status === "Accepted").length} Candidates
           </strong>
           <small className="text-xs text-purple-600 font-medium mt-1 block">Pre-boarding underway</small>
         </Card>
@@ -262,6 +381,39 @@ export function EmployerOffersPage() {
                         <Send size={12} /> Release
                       </Button>
                     )}
+                    {!off.id.startsWith("off-") && (
+                      <Button
+                        variant="secondary"
+                        className="h-7 text-xs px-2"
+                        onClick={async () => {
+                          const token = localStorage.getItem("tn-auth-token")
+                          if (!token) return
+                          try {
+                            const res = await fetch(`/api/offers/${encodeURIComponent(off.id)}/document`, {
+                              headers: { Authorization: `Bearer ${token}` },
+                            })
+                            if (!res.ok) {
+                              setToast("Failed to generate offer letter DOCX.")
+                              return
+                            }
+                            const blob = await res.blob()
+                            const url = URL.createObjectURL(blob)
+                            const a = document.createElement("a")
+                            a.href = url
+                            a.download = `Offer_Letter_${off.name.replace(/\s+/g, "_")}.docx`
+                            document.body.appendChild(a)
+                            a.click()
+                            a.remove()
+                            URL.revokeObjectURL(url)
+                            setToast(`Downloaded Offer_Letter_${off.name.replace(/\s+/g, "_")}.docx`)
+                          } catch {
+                            setToast("Network error downloading offer letter.")
+                          }
+                        }}
+                      >
+                        <Download size={12} /> DOCX
+                      </Button>
+                    )}
                     <Button
                       variant="secondary"
                       className="h-7 text-xs px-2.5"
@@ -288,18 +440,18 @@ export function EmployerOffersPage() {
               <Button variant="secondary" onClick={() => setCreateOfferOpen(false)}>
                 Cancel
               </Button>
-              <Button onClick={handleCreateOffer}>
+              <Button type="submit" form="create-offer-form">
                 <FileCheck2 size={14} /> Submit Offer for VP Sign-off
               </Button>
             </>
           }
         >
-          <form onSubmit={handleCreateOffer} className="space-y-4 text-xs text-gray-700">
+          <form id="create-offer-form" onSubmit={handleCreateOffer} className="space-y-4 text-xs text-gray-700">
             <div className="grid grid-cols-2 gap-3">
               <label className="font-bold text-gray-800 block">
                 Candidate Name
                 <Input
-                  placeholder="e.g. Rahul Sharma"
+                  placeholder="Candidate full name"
                   value={candidateName}
                   onChange={(e) => setCandidateName(e.target.value)}
                   className="mt-1"
@@ -359,7 +511,9 @@ export function EmployerOffersPage() {
 
               <div className="flex justify-between items-center text-sm font-bold text-emerald-800 bg-emerald-50 p-2 rounded-lg">
                 <span>Total Annual CTC Package:</span>
-                <span className="text-base font-mono">₹{fixedBase + variableComp + esopVal},00,000</span>
+                <span className="text-base font-mono">
+                  {formatInrFromLakhs((Number(fixedBase) || 0) + (Number(variableComp) || 0) + (Number(esopVal) || 0))}
+                </span>
               </div>
             </div>
 

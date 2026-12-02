@@ -3,6 +3,11 @@ dist/
 build/
 .cache/
 .env*
+!.env.example
+.pgdata/
+server/.pgdata/
+uploads/
+server/uploads/
 .vite/
 vite.config.*.timestamp-*
 *.tsbuildinfo

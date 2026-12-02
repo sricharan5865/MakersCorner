@@ -1,8 +1,10 @@
-import { Fragment, useState, type CSSProperties } from "react"
+import { Fragment, useEffect, useState, type CSSProperties } from "react"
 import { useNavigate } from "react-router"
+import { useAppState, type CandidateApplication } from "../context/AppStateContext"
+import { useAuth } from "../context/AuthContext"
+import { useInterviewCalendar } from "../context/InterviewCalendarContext"
 import {
   ArrowRight,
-  BadgeCheck,
   BellPlus,
   Bookmark,
   Bot,
@@ -26,7 +28,6 @@ import {
   Search,
   Send,
   Sparkles,
-  Star,
   Target,
   UserRound,
   UsersRound,
@@ -40,7 +41,6 @@ import {
   Progress,
   Select,
 } from "../components/ui"
-import { jobs } from "../data/mockData"
 
 function Header({
   eyebrow,
@@ -72,13 +72,99 @@ const homeImages = {
     "https://images.unsplash.com/photo-1572044162444-ad60f128bdea?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=800",
 }
 
+interface ProfileCompletionInput {
+  fullName: string
+  city: string
+  summary: string
+  skills: string[]
+  experience: unknown[]
+  resumeCount: number
+  ext: {
+    gender?: string
+    dob?: string
+    preferredJobType?: string
+    preferredLocation?: string
+    education?: unknown[]
+    languages?: unknown[]
+    internships?: unknown[]
+    projects?: unknown[]
+    competitiveExams?: unknown[]
+  }
+}
+
+function readStoredProfileExt(userId?: string): ProfileCompletionInput["ext"] {
+  try {
+    const raw = localStorage.getItem(`tn-profile-ext-${userId || "anon"}`)
+    if (raw) return JSON.parse(raw) as ProfileCompletionInput["ext"]
+  } catch {
+    // ignore
+  }
+  return {}
+}
+
+function computeCandidateProfileCompletion(input: ProfileCompletionInput) {
+  const ext = input.ext || {}
+  const checks = [
+    { done: Boolean(input.fullName.trim() && input.fullName.trim() !== "Candidate"), weight: 10 },
+    { done: Boolean(input.city.trim()), weight: 5 },
+    { done: Boolean(ext.gender), weight: 5 },
+    { done: Boolean(ext.dob), weight: 5 },
+    { done: Boolean(ext.preferredJobType), weight: 7 },
+    { done: Boolean(ext.preferredLocation), weight: 8 },
+    { done: Array.isArray(ext.education) && ext.education.length > 0, weight: 10 },
+    { done: input.skills.length > 0, weight: 8 },
+    { done: Array.isArray(ext.languages) && ext.languages.length > 0, weight: 5 },
+    { done: Array.isArray(ext.internships) && ext.internships.length > 0, weight: 7 },
+    { done: Array.isArray(ext.projects) && ext.projects.length > 0, weight: 8 },
+    { done: Boolean(input.summary.trim()), weight: 6 },
+    { done: Array.isArray(ext.competitiveExams) && ext.competitiveExams.length > 0, weight: 6 },
+    { done: input.experience.length > 0, weight: 5 },
+    { done: input.resumeCount > 0, weight: 5 },
+  ]
+  const completionPct = Math.min(
+    100,
+    checks.reduce((sum, c) => sum + (c.done ? c.weight : 0), 0),
+  )
+  const missingCount = checks.filter((c) => !c.done).length
+  return { completionPct, missingCount }
+}
+
 export function CandidateDashboard() {
   const navigate = useNavigate()
+  const { user } = useAuth()
+  const {
+    jobsList,
+    applicationsList,
+    resumeVersions,
+    candidateProfile,
+    submitApplication,
+  } = useAppState()
+  const { events: interviewEvents } = useInterviewCalendar()
   const [saved, setSaved] = useState<string[]>([])
   const [prepOpen, setPrepOpen] = useState(false)
   const [articleOpen, setArticleOpen] = useState(false)
   const [toast, setToast] = useState("")
-  const profileScore = 82
+
+  const displayName = candidateProfile.fullName || user?.fullName || "Candidate"
+  const displayInitials =
+    displayName
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => w[0])
+      .slice(0, 2)
+      .join("")
+      .toUpperCase() || "TN"
+  const displayHeadline = candidateProfile.headline || "Complete your profile headline"
+  const displayCity = candidateProfile.city || "Location not set"
+  const { completionPct: profileScore } = computeCandidateProfileCompletion({
+    fullName: displayName,
+    city: candidateProfile.city || "",
+    summary: candidateProfile.summary || "",
+    skills: Array.isArray(candidateProfile.skills) ? candidateProfile.skills : [],
+    experience: Array.isArray(candidateProfile.experience) ? candidateProfile.experience : [],
+    resumeCount: resumeVersions.length,
+    ext: readStoredProfileExt(user?.id),
+  })
 
   // AI Co-pilot & Modal states
   const [copilotResumeOpen, setCopilotResumeOpen] = useState(false)
@@ -107,15 +193,14 @@ export function CandidateDashboard() {
     salary: string
     match: number
   } | null>(null)
-  const [selectedCvVersion, setSelectedCvVersion] = useState("Priya_Sharma_Fintech_Design_Systems_Lead_2026.pdf")
+  const [selectedCvVersion, setSelectedCvVersion] = useState(
+    () => resumeVersions.find((r) => r.isDefault)?.fileName || resumeVersions[0]?.fileName || "Default Resume",
+  )
 
   // Interactive to-dos
-  const [todos, setTodos] = useState([
-    { id: "1", text: "Finalize Nexora Labs portfolio deck", due: "Today 6:00 PM", done: false, tag: "Interview" },
-    { id: "2", text: "Review CRED revised stock grant terms", due: "Tomorrow", done: false, tag: "Offer" },
-    { id: "3", text: "Complete AI Product Design assessment", due: "In 3 days", done: true, tag: "Skills" },
-    { id: "4", text: "Upload updated Figma case study links", due: "This week", done: false, tag: "Profile" },
-  ])
+  const [todos, setTodos] = useState<
+    { id: string; text: string; due: string; done: boolean; tag: string }[]
+  >([])
   const [newTodoText, setNewTodoText] = useState("")
 
   // Pipeline Filter
@@ -136,7 +221,7 @@ export function CandidateDashboard() {
   const [counterTone, setCounterTone] = useState<"confident" | "strategic" | "collaborative">("strategic")
 
   // Resume Scan tool state
-  const scanCompany = "CRED"
+  const scanCompany = jobsList[0]?.company || "Target Role"
 
   const toggleSave = (title: string) => {
     const exists = saved.includes(title)
@@ -169,75 +254,66 @@ export function CandidateDashboard() {
     setToast(`Sent proactive intro & verified portfolio to ${name} at ${company}!`)
   }
 
+  const nowMs = Date.now()
+  const activeInterviews = interviewEvents
+    .filter((e) => {
+      if (e.status === "Cancelled" || e.status === "Completed") return false
+      const [hh, mm] = (e.startTime || "10:00").split(":").map(Number)
+      const evMs = new Date(e.year, e.month, e.day, hh || 10, mm || 0).getTime()
+      return evMs >= nowMs - 30 * 60 * 1000
+    })
+    .sort((a, b) => {
+      const aMs = new Date(a.year, a.month, a.day).getTime()
+      const bMs = new Date(b.year, b.month, b.day).getTime()
+      return aMs - bMs
+    })
+  const nextInterview = activeInterviews[0]
+
   const quickLinks: [string, string, typeof FileText, string][] = [
-    ["My applications", "5", FileText, "/candidate/applications"],
-    ["Interviews", "2", CalendarDays, "/candidate/interviews"],
-    ["Saved jobs", String(7 + saved.length), Bookmark, "/candidate/jobs"],
-    ["Profile views", "12", UsersRound, "/candidate/profile"],
+    ["My applications", String(applicationsList.length), FileText, "/candidate/applications"],
+    ["Interviews", String(activeInterviews.length), CalendarDays, "/candidate/interviews"],
+    ["Saved jobs", String(saved.length), Bookmark, "/candidate/jobs"],
+    ["Resume versions", String(resumeVersions.length), UsersRound, "/candidate/resume"],
   ]
 
-  const applications = [
-    {
-      id: "app-1",
-      company: "Nexora Labs",
-      role: "Senior Product Designer",
-      location: "Bengaluru · Hybrid",
-      stage: "Portfolio Review",
-      stageTime: "Tomorrow · 10:00 AM",
-      statusTone: "purple" as const,
-      salary: "₹32L - ₹36L",
-      statusBadge: "Interview Tomorrow",
-      recruiter: "Deepika Rao (Talent Partner)",
-      appliedDate: "4 days ago",
-      match: 94,
-      interviewType: "Google Meet · 60 min",
-    },
-    {
-      id: "app-2",
-      company: "CRED",
-      role: "Staff Product Designer",
-      location: "Bengaluru · Indiranagar",
-      stage: "Offer Stage",
-      stageTime: "Offer valid till Nov 12",
-      statusTone: "green" as const,
-      salary: "₹38L + ₹12L ESOPs",
-      statusBadge: "Offer Received",
-      recruiter: "Karan Singhania (Head of Talent)",
-      appliedDate: "2 weeks ago",
-      match: 96,
-      interviewType: "In-person debrief cleared",
-    },
-    {
-      id: "app-3",
-      company: "PhonePe",
-      role: "Lead UI/UX Designer",
-      location: "Bengaluru · Bellandur",
-      stage: "System Design Cleared",
-      stageTime: "Round 2 passed (+18% score)",
-      statusTone: "blue" as const,
-      salary: "₹30L - ₹35L",
-      statusBadge: "Final Sync Pending",
-      recruiter: "Aditi Sen (Sr. Recruiter)",
-      appliedDate: "1 week ago",
-      match: 90,
-      interviewType: "Technical Case Review",
-    },
-    {
-      id: "app-4",
-      company: "Swiggy",
-      role: "Principal Product Architect",
-      location: "Bengaluru · Remote Friendly",
-      stage: "Executive Screen",
-      stageTime: "Shortlisted by VP Design",
-      statusTone: "amber" as const,
-      salary: "₹40L - ₹45L",
-      statusBadge: "Under Review",
-      recruiter: "Vikram Nambiar (VP Design)",
-      appliedDate: "3 days ago",
-      match: 88,
-      interviewType: "Design Leadership Sync",
-    },
-  ]
+  const candidateSkillSet = new Set(
+    (candidateProfile.skills || []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  )
+  const computeSkillMatch = (jobSkills: string[] = []): number => {
+    const clean = jobSkills.map((s) => s.trim().toLowerCase()).filter(Boolean)
+    if (clean.length === 0 || candidateSkillSet.size === 0) return 0
+    const hits = clean.filter((s) => candidateSkillSet.has(s)).length
+    return Math.round((hits / clean.length) * 100)
+  }
+
+  const applications = applicationsList.map((a) => {
+    const tone: "purple" | "green" | "blue" | "amber" =
+      a.stage === "Offer"
+        ? "green"
+        : a.stage === "Interview"
+          ? "purple"
+          : a.stage === "Shortlisted"
+            ? "blue"
+            : "amber"
+    const matchingJob = jobsList.find(
+      (j) => j.title.toLowerCase() === a.jobTitle.toLowerCase(),
+    )
+    return {
+      id: a.id,
+      company: a.company,
+      role: a.jobTitle,
+      location: a.location || "Remote",
+      stage: a.stage,
+      stageTime: a.updatedText,
+      statusTone: tone,
+      salary: a.salary || "Competitive",
+      statusBadge: a.stage,
+      recruiter: `${a.company} Hiring Team`,
+      appliedDate: a.appliedDate,
+      match: computeSkillMatch(matchingJob?.skills || []),
+      interviewType: a.resumeUsed,
+    }
+  })
 
   const filteredApps = applications.filter((app) => {
     if (pipelineFilter === "interview") return app.statusTone === "purple" || app.statusTone === "blue"
@@ -246,13 +322,30 @@ export function CandidateDashboard() {
     return true
   })
 
-  const baseJobs = jobs.slice(0, 6).map((job, i) => ({
-    ...job,
-    company: ["Nexora Labs", "PhonePe", "CRED", "Razorpay", "Swiggy", "Zepto"][i],
-    initials: ["NL", "PP", "CR", "RZ", "SW", "ZP"][i],
-    match: 96 - i * 3,
-    category: i === 0 || i === 2 ? "fintech" : i === 1 || i === 4 ? "remote" : "match",
-  }))
+  const baseJobs = jobsList
+    .filter((j) => j.status === "Active")
+    .slice(0, 6)
+    .map((job) => ({
+      id: job.id,
+      title: job.title,
+      company: job.company,
+      initials: job.company
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((w) => w[0])
+        .slice(0, 2)
+        .join("")
+        .toUpperCase() || "TN",
+      location: job.location,
+      salary: job.salary,
+      tags: job.skills || [],
+      posted: job.age,
+      match: computeSkillMatch(job.skills || []),
+      category:
+        job.location.toLowerCase().includes("remote") || job.location.toLowerCase().includes("hybrid")
+          ? "remote"
+          : "match",
+    }))
 
   const filteredJobs = baseJobs.filter((job) => {
     const matchesSearch =
@@ -268,13 +361,13 @@ export function CandidateDashboard() {
   const drillQuestions = [
     {
       q: "How do you defend high-fidelity design decisions against stakeholders when short-term conversion metrics conflict with long-term UX?",
-      context: "Asked in 86% of Senior/Staff Design interviews",
+      context: "Common in senior and staff design interviews",
       answer: "1) Acknowledge the core business metric upfront to build trust. 2) Reframe the friction as long-term retention & churn prevention rather than 'aesthetics'. 3) Propose a guardrail metric A/B test (e.g. Test aggressive popups with 14-day user cohort retention monitored alongside immediate conversion).",
       keywords: ["Guardrail metrics", "Retention cohort analysis", "Empathetic business alignment"],
     },
     {
       q: "Walk us through an end-to-end design token architecture you scaled across Figma and a production React/Tailwind codebase.",
-      context: "Nexora Labs portfolio review key focus area",
+      context: "Common portfolio review focus area",
       answer: "1) Three-tier token schema: Global Primitives (colors/scales) -> Semantic Intent (surface-canvas, text-muted) -> Component Overrides. 2) CI/CD automation pipeline syncing Figma Variables to Style Dictionary JSON. 3) Automated linter disallowing raw hex codes in PRs.",
       keywords: ["Semantic token abstraction", "Style Dictionary", "Zero unaliased hex policies"],
     },
@@ -286,18 +379,41 @@ export function CandidateDashboard() {
     },
   ]
 
-  const skillsMatrix = [
-    { name: "Design Systems & Token Architecture", score: 96, growth: "+18%", tone: "green" as const, status: "Mastery" },
-    { name: "AI Interaction & Agentic UX", score: 88, growth: "+34%", tone: "purple" as const, status: "High ROI" },
-    { name: "Enterprise B2B Workflows & Tables", score: 82, growth: "+12%", tone: "blue" as const, status: "Strong" },
-    { name: "Micro-interactions & Prototyping", score: 94, growth: "+15%", tone: "green" as const, status: "Mastery" },
-  ]
+  const profileSkillSet = new Set(
+    (candidateProfile.skills || [])
+      .map((skill) => skill.trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const marketSkillCounts = (() => {
+    const counts = new Map<string, number>()
+    for (const job of jobsList) {
+      for (const skill of job.skills || []) {
+        const key = skill.trim()
+        if (!key) continue
+        counts.set(key, (counts.get(key) || 0) + 1)
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+  })()
+  const skillsMatrix = marketSkillCounts.map(([skill, count], idx) => ({
+    name: skill,
+    score: Math.round((count / (jobsList.length || 1)) * 100),
+    growth: `${count} ${count === 1 ? "role" : "roles"}`,
+    tone: (idx % 3 === 0 ? "green" : idx % 3 === 1 ? "purple" : "blue") as "green" | "purple" | "blue",
+    status: profileSkillSet.has(skill.toLowerCase()) ? "In profile" : "Gap",
+  }))
+  const topSkillGap = skillsMatrix.find((item) => item.status === "Gap")
 
-  const recruiterPulse = [
-    { name: "Deepak Mehta", role: "VP Design @ Swiggy", action: "viewed your Design System project", time: "2h ago", initials: "DM", company: "Swiggy" },
-    { name: "Ananya Rao", role: "Talent Partner @ Zepto", action: "shortlisted your profile for Founding Designer", time: "4h ago", initials: "AR", company: "Zepto" },
-    { name: "Karan Singhania", role: "Head of Talent @ CRED", action: "downloaded your verified portfolio packet", time: "Yesterday", initials: "KS", company: "CRED" },
-  ]
+  const recruiterPulse = applicationsList.slice(0, 3).map((app) => ({
+    name: `${app.company} Hiring Team`,
+    role: app.jobTitle,
+    action: `Application status: ${app.stage}`,
+    time: app.updatedAgo || app.appliedDate,
+    initials: app.companyInitials || "TN",
+    company: app.company,
+  }))
 
   return (
     <div className="home-simple">
@@ -308,12 +424,12 @@ export function CandidateDashboard() {
             className="home-avatar-ring"
             style={{ "--p": profileScore } as CSSProperties}
           >
-            <span>PS</span>
+            <span>{displayInitials}</span>
           </div>
           <small className="home-ring-label">{profileScore}% complete</small>
-          <h2>Priya Sharma</h2>
-          <p>Senior Product Designer</p>
-          <p className="home-muted">Razorpay · Bengaluru</p>
+          <h2>{displayName}</h2>
+          <p>{displayHeadline}</p>
+          <p className="home-muted">{displayCity}</p>
           <small className="home-faint">Profile active & open to offers</small>
           <Button
             className="home-pill-btn"
@@ -337,19 +453,21 @@ export function CandidateDashboard() {
         {/* Market Worth Mini Card */}
         <Card className="home-side-card">
           <div className="home-section-head">
-            <span className="eyebrow">Compensation index</span>
-            <Badge tone="green">Top 24%</Badge>
+            <span className="eyebrow">Profile &amp; Market</span>
+            <Badge tone="green">{profileScore}% Ready</Badge>
           </div>
-          <h3>₹31.5L Bengaluru Median</h3>
-          <p>Your profile is valued 18% above the senior designer average in Bengaluru tech hubs.</p>
+          <h3>{candidateProfile.expectedCtc || "Set Expected CTC"}</h3>
+          <p>
+            {displayCity} · {displayHeadline}
+          </p>
           <div className="salary-benchmark-bar">
             <div className="benchmark-track">
-              <div className="benchmark-fill" style={{ width: "74%" }} />
+              <div className="benchmark-fill" style={{ width: `${profileScore}%` }} />
             </div>
             <div className="benchmark-labels">
-              <span>₹24L (Current)</span>
-              <strong className="text-blue-600 font-semibold">₹31.5L</strong>
-              <span>₹42L (Top 10%)</span>
+              <span>{candidateProfile.noticePeriod || "Notice TBD"}</span>
+              <strong className="text-blue-600 font-semibold">{jobsList.filter((j) => j.status === "Active").length} Live Jobs</strong>
+              <span>{candidateProfile.skills.length} Skills</span>
             </div>
           </div>
           <button
@@ -357,7 +475,7 @@ export function CandidateDashboard() {
             className="home-link"
             onClick={() => navigate("/candidate/radar")}
           >
-            Explore salary breakdown →
+            Explore opportunity radar →
           </button>
         </Card>
       </aside>
@@ -373,13 +491,15 @@ export function CandidateDashboard() {
           <h2>
             What’s your <span>market worth?</span>
           </h2>
-          <p>See how your design system and AI UX skills rank against top talent in Bengaluru.</p>
+          <p>
+            See how your {candidateProfile.skills.slice(0, 2).join(" & ") || "profile"} skills match active roles in {displayCity}.
+          </p>
           <div className="home-hero-chips">
             {[
-              ["248", "open roles"],
-              ["₹31.5L", "market midpoint"],
-              ["Top 24%", "candidate bracket"],
-              ["+34%", "AI UX demand surge"],
+              [String(jobsList.filter((j) => j.status === "Active").length), "open roles"],
+              [candidateProfile.expectedCtc || "Not set", "target CTC"],
+              [`${profileScore}%`, "profile readiness"],
+              [String(candidateProfile.skills.length), "listed skills"],
             ].map(([value, label]) => (
               <span key={label}>
                 <strong>{value}</strong>
@@ -398,7 +518,7 @@ export function CandidateDashboard() {
               </span>
               <h3 className="text-base font-bold text-gray-900 mt-1">Instant AI Accelerators</h3>
             </div>
-            <span className="text-xs text-gray-500 font-medium">Updated 10m ago</span>
+            <span className="text-xs text-gray-500 font-medium">Based on your profile</span>
           </div>
           <div className="copilot-grid">
             <div
@@ -426,7 +546,7 @@ export function CandidateDashboard() {
                 <IndianRupee size={18} />
               </div>
               <strong>Salary Counter Pitch</strong>
-              <small>Generate data-backed counter-offer scripts for CRED & Nexora.</small>
+              <small>Generate counter-offer scripts tailored to your target CTC.</small>
             </div>
 
             <div
@@ -440,41 +560,51 @@ export function CandidateDashboard() {
                 <Bot size={18} />
               </div>
               <strong>60s Elevator Pitch</strong>
-              <small>AI-tailored intro speech for tomorrow’s portfolio interview.</small>
+              <small>AI-tailored intro speech for {displayHeadline}.</small>
             </div>
           </div>
         </section>
 
-        {/* Tomorrow's Interview Highlight */}
+        {/* Upcoming Interview Highlight */}
         <Card className="home-feature">
-          <span className="home-tag">Tomorrow · 10:00 AM</span>
+          <span className="home-tag">
+            {nextInterview ? `${nextInterview.timeLabel}` : "Interview Readiness"}
+          </span>
           <div className="home-feature-copy">
-            <h3>Your portfolio review is tomorrow</h3>
+            <h3>
+              {nextInterview
+                ? `Upcoming: ${nextInterview.roundType}`
+                : "No upcoming interviews scheduled yet"}
+            </h3>
             <ul>
-              <li>
-                <CalendarDays size={17} /> 10:00 AM · 60 minutes · Google Meet
-              </li>
-              <li>
-                <Building2 size={17} /> Nexora Labs · Senior Product Designer
-              </li>
+              {nextInterview ? (
+                <>
+                  <li>
+                    <CalendarDays size={17} /> {nextInterview.timeLabel} · {nextInterview.durationMins} minutes · {nextInterview.format}
+                  </li>
+                  <li>
+                    <Building2 size={17} /> {nextInterview.company} · {nextInterview.role}
+                  </li>
+                </>
+              ) : (
+                <li>
+                  <CalendarDays size={17} /> Apply to active roles or book open interviewer slots to schedule rounds.
+                </li>
+              )}
             </ul>
             <div className="flex gap-2">
               <Button
                 className="home-pill-btn"
-                onClick={() => setPrepOpen(true)}
+                onClick={() => (nextInterview ? setPrepOpen(true) : navigate("/candidate/jobs"))}
               >
-                View preparation guide
+                {nextInterview ? "View preparation guide" : "Browse open roles"}
               </Button>
               <Button
                 variant="secondary"
                 className="home-pill-btn"
-                onClick={() => {
-                  setCurrentDrillIdx(1)
-                  setShowDrillAnswer(true)
-                  setToast("Loaded Nexora token question into practice drill")
-                }}
+                onClick={() => navigate("/candidate/calendar")}
               >
-                Practise token question
+                Open calendar
               </Button>
             </div>
           </div>
@@ -513,26 +643,38 @@ export function CandidateDashboard() {
               className={`pipeline-tab ${pipelineFilter === "interview" ? "active" : ""}`}
               onClick={() => setPipelineFilter("interview")}
             >
-              Interviews (2)
+              Interviews ({applications.filter((a) => a.statusTone === "purple" || a.statusTone === "blue").length})
             </button>
             <button
               type="button"
               className={`pipeline-tab ${pipelineFilter === "offer" ? "active" : ""}`}
               onClick={() => setPipelineFilter("offer")}
             >
-              Offers (1)
+              Offers ({applications.filter((a) => a.statusTone === "green").length})
             </button>
             <button
               type="button"
               className={`pipeline-tab ${pipelineFilter === "review" ? "active" : ""}`}
               onClick={() => setPipelineFilter("review")}
             >
-              Screening (1)
+              Screening ({applications.filter((a) => a.statusTone === "amber").length})
             </button>
           </div>
 
           <div className="pipeline-list">
-            {filteredApps.map((app) => (
+            {filteredApps.length === 0 ? (
+              <div className="p-6 text-center text-xs text-gray-500">
+                No active applications yet.{" "}
+                <button
+                  type="button"
+                  onClick={() => navigate("/candidate/jobs")}
+                  className="text-blue-600 font-semibold hover:underline cursor-pointer"
+                >
+                  Browse open roles
+                </button>
+              </div>
+            ) : (
+              filteredApps.map((app) => (
               <div key={app.id} className="pipeline-row">
                 <div className="pipeline-avatar">
                   {app.company.slice(0, 2).toUpperCase()}
@@ -560,7 +702,7 @@ export function CandidateDashboard() {
                   >
                     View details
                   </Button>
-                  {app.stage === "Offer Stage" && (
+                  {app.stage === "Offer" && (
                     <Button
                       className="h-8 text-xs px-3"
                       onClick={() => setCopilotNegotiateOpen(true)}
@@ -568,7 +710,7 @@ export function CandidateDashboard() {
                       Counter
                     </Button>
                   )}
-                  {app.stage === "Portfolio Review" && (
+                  {app.stage === "Interview" && (
                     <Button
                       className="h-8 text-xs px-3"
                       onClick={() => setPrepOpen(true)}
@@ -578,7 +720,8 @@ export function CandidateDashboard() {
                   )}
                 </div>
               </div>
-            ))}
+            ))
+            )}
           </div>
         </Card>
 
@@ -586,8 +729,10 @@ export function CandidateDashboard() {
         <Card className="home-section">
           <div className="home-section-head">
             <div>
-              <h3>AI Skill Gap & Market Readiness</h3>
-              <p>Evaluated against 140+ senior design roles in Bengaluru tech startups</p>
+              <h3>Skill Gap & Market Demand</h3>
+              <p>
+                Based on {jobsList.length} live job {jobsList.length === 1 ? "posting" : "postings"}
+              </p>
             </div>
             <Button
               variant="secondary"
@@ -599,6 +744,11 @@ export function CandidateDashboard() {
           </div>
 
           <div className="skill-matrix-grid">
+            {skillsMatrix.length === 0 && (
+              <p className="p-3 text-xs text-gray-500">
+                No skills have been listed on live job postings yet.
+              </p>
+            )}
             {skillsMatrix.map((item) => (
               <div key={item.name} className="skill-item">
                 <div className="skill-head">
@@ -606,7 +756,7 @@ export function CandidateDashboard() {
                   <span className="skill-growth-tag">{item.growth}</span>
                 </div>
                 <div className="flex items-center justify-between text-xs text-gray-500 mb-1.5">
-                  <span className="font-bold text-gray-900">{item.score}% readiness</span>
+                  <span className="font-bold text-gray-900">{item.score}% of roles</span>
                   <Badge tone={item.tone}>{item.status}</Badge>
                 </div>
                 <Progress value={item.score} tone={item.tone === "purple" ? "purple" : item.tone === "green" ? "green" : "blue"} />
@@ -618,7 +768,15 @@ export function CandidateDashboard() {
             <div className="flex items-center gap-2.5">
               <Sparkles size={16} className="text-purple-600" />
               <span className="text-xs text-purple-900 font-medium">
-                Recommendation: Complete the <strong>Token API integration</strong> module to boost Staff Designer match from 88% to 96%.
+                Recommendation:{" "}
+                {topSkillGap ? (
+                  <>
+                    add <strong>{topSkillGap.name}</strong> to your profile — it appears in{" "}
+                    {topSkillGap.growth} of live postings.
+                  </>
+                ) : (
+                  "your profile already lists the most requested skills in live postings."
+                )}
               </span>
             </div>
             <button
@@ -721,7 +879,7 @@ export function CandidateDashboard() {
               className="home-link"
               onClick={() => navigate("/candidate/jobs")}
             >
-              View all ({jobs.length})
+              View all ({jobsList.filter((j) => j.status === "Active").length})
             </button>
           </div>
 
@@ -836,17 +994,22 @@ export function CandidateDashboard() {
 
           {/* Mini-Week Ribbon */}
           <div className="grid grid-cols-7 gap-1 my-2 bg-slate-50 p-1.5 rounded-xl border border-gray-100 text-center">
-            {[
-              { day: "M", num: 9, hasEvent: true, today: true },
-              { day: "T", num: 10, hasEvent: false },
-              { day: "W", num: 11, hasEvent: true },
-              { day: "T", num: 12, hasEvent: true },
-              { day: "F", num: 13, hasEvent: false },
-              { day: "S", num: 14, hasEvent: true },
-              { day: "S", num: 15, hasEvent: false },
-            ].map((item) => (
+            {Array.from({ length: 7 }, (_, i) => {
+              const d = new Date()
+              d.setDate(d.getDate() + i)
+              const hasEvent = activeInterviews.some(
+                (ev) => ev.year === d.getFullYear() && ev.month === d.getMonth() && ev.day === d.getDate(),
+              )
+              return {
+                day: d.toLocaleDateString("en-US", { weekday: "narrow" }),
+                num: d.getDate(),
+                key: d.toISOString().slice(0, 10),
+                hasEvent,
+                today: i === 0,
+              }
+            }).map((item) => (
               <button
-                key={item.num}
+                key={item.key}
                 type="button"
                 onClick={() => navigate("/candidate/calendar")}
                 className={`flex flex-col items-center py-1 rounded-lg transition ${
@@ -867,31 +1030,31 @@ export function CandidateDashboard() {
           </div>
 
           <div className="space-y-2 mt-2">
-            <div className="p-2.5 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs">
-              <div className="flex items-center justify-between text-blue-900 font-bold mb-0.5">
-                <span>Nexora Labs</span>
-                <Badge tone="purple">Tomorrow</Badge>
+            {activeInterviews.length === 0 ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-gray-200 text-xs text-gray-500 text-center">
+                No upcoming interviews scheduled.
               </div>
-              <p className="text-blue-800 font-medium">Portfolio Review · 10:00 AM</p>
-              <div className="flex items-center justify-between mt-1 text-[11px] text-blue-700">
-                <span>Google Meet (60m)</span>
-                <button
-                  type="button"
-                  className="font-bold underline hover:text-blue-900"
-                  onClick={() => navigate("/candidate/calendar")}
-                >
-                  View Details
-                </button>
-              </div>
-            </div>
-
-            <div className="p-2.5 rounded-xl bg-slate-50 border border-gray-200 text-xs">
-              <div className="flex items-center justify-between text-gray-900 font-semibold mb-0.5">
-                <span>PhonePe</span>
-                <span className="text-[10px] text-gray-500 font-bold">Thu, Nov 12</span>
-              </div>
-              <p className="text-gray-700">Technical Architecture · 3:00 PM</p>
-            </div>
+            ) : (
+              activeInterviews.slice(0, 2).map((ev) => (
+                <div key={ev.id} className="p-2.5 rounded-xl bg-blue-50/70 border border-blue-200/80 text-xs">
+                  <div className="flex items-center justify-between text-blue-900 font-bold mb-0.5">
+                    <span>{ev.company}</span>
+                    <Badge tone="purple">{ev.status}</Badge>
+                  </div>
+                  <p className="text-blue-800 font-medium">{ev.roundType} · {ev.timeLabel}</p>
+                  <div className="flex items-center justify-between mt-1 text-[11px] text-blue-700">
+                    <span>{ev.format} ({ev.durationMins}m)</span>
+                    <button
+                      type="button"
+                      className="font-bold underline hover:text-blue-900"
+                      onClick={() => navigate("/candidate/calendar")}
+                    >
+                      View Details
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           <Button
@@ -1030,7 +1193,7 @@ export function CandidateDashboard() {
       <Modal
         open={prepOpen}
         onClose={() => setPrepOpen(false)}
-        title="Preparation guide · Nexora Labs"
+        title={`Preparation guide · ${nextInterview?.company || "Upcoming Interview"}`}
         footer={
           <>
             <Button variant="secondary" onClick={() => setPrepOpen(false)}>
@@ -1050,13 +1213,13 @@ export function CandidateDashboard() {
         <div className="suggestion-list">
           <div>
             <Badge tone="green">First 15 min</Badge>
-            <p>Introduce your role and team setup at Razorpay, explaining cross-functional scale.</p>
+            <p>Introduce the role you are interviewing for and the scale of the team you work with.</p>
           </div>
           <div>
             <Badge tone="blue">Next 30 min</Badge>
             <p>
-              Walk through the merchant onboarding redesign and the 24%
-              activation lift with token architecture.
+              Walk through one project from your resume and the measurable
+              outcome you delivered.
             </p>
           </div>
           <div>
@@ -1117,8 +1280,14 @@ export function CandidateDashboard() {
               <strong className="text-sm text-gray-900">{scanCompany} · Staff Product Designer</strong>
             </div>
             <div className="text-right">
-              <span className="text-xs text-emerald-600 font-bold block">ATS Match Score</span>
-              <span className="text-xl font-extrabold text-emerald-700">92%</span>
+              <span className="text-xs text-emerald-600 font-bold block">Skill Match Score</span>
+              <span className="text-xl font-extrabold text-emerald-700">
+                {computeSkillMatch(
+                  jobsList.find((j) => j.company === scanCompany)?.skills ||
+                    jobsList[0]?.skills ||
+                    [],
+                )}%
+              </span>
             </div>
           </div>
 
@@ -1166,12 +1335,18 @@ export function CandidateDashboard() {
               Cancel
             </Button>
             <Button
-              onClick={() => {
-                navigator.clipboard?.writeText(
-                  `Hi Karan, thank you for the offer of ₹34L. Based on market data for Senior/Staff roles in Bengaluru, I am seeking ₹${counterCTC}L CTC with ₹${counterBase}L fixed component.`
-                )
-                setCopilotNegotiateOpen(false)
-                setToast("Copied customized counter-offer email draft to clipboard!")
+              onClick={async () => {
+                const draftText = `Hi ${scanCompany || "Hiring"} team, thank you for the offer. Based on my experience and market benchmarks, I would like to propose ₹${counterCTC}L total CTC with ₹${counterBase}L fixed component (${counterTone} approach).`
+                try {
+                  if (!navigator.clipboard?.writeText) {
+                    throw new Error("Clipboard API unavailable")
+                  }
+                  await navigator.clipboard.writeText(draftText)
+                  setCopilotNegotiateOpen(false)
+                  setToast("Copied customized counter-offer email draft to clipboard!")
+                } catch {
+                  setToast("Could not access clipboard automatically. Please copy the draft manually.")
+                }
               }}
             >
               <Copy size={14} /> Copy Pitch Email Draft
@@ -1220,7 +1395,7 @@ export function CandidateDashboard() {
           <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl text-xs text-gray-700 space-y-2">
             <strong className="block text-gray-900 font-bold">Generated AI Counter-Pitch Draft:</strong>
             <p>
-              "Dear Hiring Team, thank you sincerely for the offer for the Staff Product Designer role. Given the scope of leading the design token architecture across multiple product squads, market benchmark data for senior design talent in Bengaluru places this role between ₹36L - ₹42L. I would be thrilled to sign immediately at <strong>₹{counterCTC}L CTC</strong> (with <strong>₹{counterBase}L</strong> base salary and balance in performance ESOPs)."
+              "Dear Hiring Team, thank you for the offer. After reviewing the scope of the role, I would be glad to accept at a total CTC of <strong>₹{counterCTC}L</strong> (with <strong>₹{counterBase}L</strong> base salary and the balance in performance ESOPs)."
             </p>
           </div>
         </div>
@@ -1251,10 +1426,12 @@ export function CandidateDashboard() {
         <div className="space-y-3">
           <div className="p-3 bg-purple-50 border border-purple-200 rounded-xl">
             <span className="text-xs font-bold text-purple-900 block mb-1">
-              Tailored for: Nexora Labs Portfolio Review
+              Tailored for: {displayHeadline}
             </span>
             <p className="text-xs text-gray-700 leading-relaxed">
-              "Hi, I’m Priya Sharma. Over the last 5 years at Razorpay, I’ve specialized in building scalable design systems that bridge the gap between design vision and high-velocity engineering. Most recently, I led the merchant onboarding overhaul that improved activation by 24% while reducing design debt across 6 product squads. I’m eager to bring this systems mindset to Nexora Labs to scale your next generation of intelligent product experiences."
+              &ldquo;Hi, I’m {displayName}. My background focuses on {displayHeadline}
+              {candidateProfile.skills.length > 0 ? ` with hands-on expertise in ${candidateProfile.skills.slice(0, 4).join(", ")}` : ""}.
+              I’m excited to bring measurable impact and strong cross-functional execution to your team.&rdquo;
             </p>
           </div>
           <div className="flex items-center justify-between text-xs text-gray-500">
@@ -1309,9 +1486,16 @@ export function CandidateDashboard() {
               </Button>
               <Button
                 onClick={() => {
+                  submitApplication({
+                    jobTitle: applyModalJob.title,
+                    company: applyModalJob.company,
+                    location: applyModalJob.location,
+                    salary: applyModalJob.salary,
+                    resumeUsed: selectedCvVersion,
+                  })
                   const comp = applyModalJob.company
                   setApplyModalJob(null)
-                  setToast(`Application submitted with AI tailored pitch to ${comp}!`)
+                  setToast(`Application submitted to ${comp}!`)
                 }}
               >
                 <Sparkles size={14} /> Submit Application
@@ -1347,15 +1531,15 @@ export function CandidateDashboard() {
                 onChange={(e) => setSelectedCvVersion(e.target.value)}
                 className="w-full text-xs p-2.5 bg-white border border-gray-300 rounded-lg text-gray-800 outline-none focus:ring-2 focus:ring-blue-500 font-medium"
               >
-                <option value="Priya_Sharma_Fintech_Design_Systems_Lead_2026.pdf">
-                  📄 Priya_Sharma_Fintech_Design_Systems_Lead_2026.pdf (Default · 96% ATS Score)
-                </option>
-                <option value="Priya_Sharma_Agentic_AI_UX_Architect.pdf">
-                  📄 Priya_Sharma_Agentic_AI_UX_Architect.pdf (94% ATS Score · AI Focus)
-                </option>
-                <option value="Priya_Sharma_Founding_Designer_B2B_SaaS.pdf">
-                  📄 Priya_Sharma_Founding_Designer_B2B_SaaS.pdf (90% ATS Score · High Equity & 0-to-1)
-                </option>
+                {resumeVersions.length === 0 ? (
+                  <option value="Default Resume">Default Profile Resume</option>
+                ) : (
+                  resumeVersions.map((rv) => (
+                    <option key={rv.id} value={rv.fileName}>
+                      {rv.fileName} ({rv.isDefault ? "Default · " : ""}{rv.atsScore}% ATS Score)
+                    </option>
+                  ))
+                )}
               </select>
               <div className="flex items-center justify-between mt-1 text-[11px] text-gray-500">
                 <span>Selected CV will be verified and parsed automatically</span>
@@ -1368,7 +1552,7 @@ export function CandidateDashboard() {
             <div>
               <span className="text-xs font-bold text-gray-700 block mb-1">AI-Generated Tailored Introduction</span>
               <textarea
-                defaultValue={`Dear ${applyModalJob.company} hiring team, with 5+ years driving high-conversion design systems at Razorpay, my background directly matches your requirements for ${applyModalJob.title}. I look forward to contributing to your product velocity.`}
+                defaultValue={`Dear ${applyModalJob.company} hiring team, I am applying for the ${applyModalJob.title} role. My profile and attached resume outline my relevant experience, and I would welcome the chance to discuss how I can contribute.`}
                 className="w-full text-xs p-2.5 border border-gray-300 rounded-lg h-24 text-gray-800 outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -1439,86 +1623,191 @@ export function CandidateDashboard() {
   )
 }
 
+export function CandidateOffersPage() {
+  const { token } = useAuth()
+  const [offers, setOffers] = useState<
+    Array<{
+      id: string
+      roleTitle: string
+      compensation: string
+      joiningDate: string
+      status: string
+      organization?: { name: string } | null
+    }>
+  >([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
+  const [toast, setToast] = useState("")
+
+  useEffect(() => {
+    if (!token) {
+      setLoading(false)
+      return
+    }
+    let active = true
+    void fetch("/api/offers", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        return (await res.json()) as { offers?: typeof offers }
+      })
+      .then((data) => {
+        if (active && Array.isArray(data.offers)) setOffers(data.offers)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : "Failed to load offers")
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [token])
+
+  const respondToOffer = async (id: string, status: "Accepted" | "Declined") => {
+    if (!token) return
+    const prev = offers
+    setOffers((list) => list.map((o) => (o.id === id ? { ...o, status } : o)))
+    try {
+      const res = await fetch(`/api/offers/${encodeURIComponent(id)}/status`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setOffers(prev)
+        setError(body.error || "Unable to update offer status")
+        return
+      }
+      setToast(`Offer marked as ${status}.`)
+    } catch {
+      setOffers(prev)
+      setError("Network error while responding to offer.")
+    }
+  }
+
+  return (
+    <div className="space-y-6 max-w-5xl mx-auto px-2 sm:px-4 py-2">
+      <div className="border-b border-gray-200/80 pb-4">
+        <span className="eyebrow">Candidate Offers</span>
+        <h1 className="text-2xl font-extrabold tracking-tight mt-1">My Job Offers</h1>
+        <p className="text-sm text-gray-600 mt-1">
+          Review compensation, joining dates, and respond to released offers.
+        </p>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs">
+          {error}
+        </div>
+      )}
+
+      {loading ? (
+        <Card className="p-6 text-sm text-gray-500">Loading offers...</Card>
+      ) : offers.length === 0 ? (
+        <Card className="p-8 text-center text-sm text-gray-500">
+          No offers have been issued to your profile yet.
+        </Card>
+      ) : (
+        <div className="space-y-3">
+          {offers.map((offer) => (
+            <Card key={offer.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-base font-bold text-gray-900">{offer.roleTitle}</h3>
+                  <Badge
+                    tone={
+                      offer.status === "Accepted"
+                        ? "green"
+                        : offer.status === "Declined" || offer.status === "Revoked"
+                          ? "red"
+                          : offer.status === "Offer Released"
+                            ? "blue"
+                            : "amber"
+                    }
+                  >
+                    {offer.status}
+                  </Badge>
+                </div>
+                <p className="text-xs text-gray-600 mt-1">
+                  {offer.organization?.name || "Organization"} · Compensation: <strong>{offer.compensation}</strong> · Joining: <strong>{offer.joiningDate}</strong>
+                </p>
+              </div>
+              {offer.status === "Offer Released" && (
+                <div className="flex items-center gap-2">
+                  <Button variant="secondary" onClick={() => void respondToOffer(offer.id, "Declined")}>
+                    Decline
+                  </Button>
+                  <Button onClick={() => void respondToOffer(offer.id, "Accepted")}>
+                    Accept Offer
+                  </Button>
+                </div>
+              )}
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {toast && (
+        <div className="toast">
+          <CheckCircle2 /> {toast}
+          <Button variant="ghost" onClick={() => setToast("")}>
+            ×
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function MarketplacePage() {
-  const [query, setQuery] = useState("React developer")
+  const [query, setQuery] = useState("")
   const [saved, setSaved] = useState<string[]>([])
   const [apply, setApply] = useState<string | null>(null)
   const [alertCreated, setAlertCreated] = useState(false)
-  const [filters, setFilters] = useState(["Hybrid", "React", "Bengaluru"])
+  const [filters, setFilters] = useState<string[]>([])
   const [location, setLocation] = useState("")
   const [sort, setSort] = useState("match")
   const [compare, setCompare] = useState<string[]>([])
   const [compareOpen, setCompareOpen] = useState(false)
   const [insightJob, setInsightJob] = useState<string | null>(null)
   const [toast, setToast] = useState("")
-  const marketJobs = [
-    {
-      title: "Senior React Developer",
-      company: "Zentrix Labs",
-      initial: "Z",
-      rating: "4.3",
-      location: "Bengaluru",
-      mode: "Hybrid",
-      salary: "18–26 LPA",
-      experience: "4–7 yrs",
-      skills: ["React", "TypeScript", "GraphQL", "Jest"],
-      match: 92,
-      posted: "2 days ago",
-      postedDays: 2,
-      salaryMin: 18,
-      response: "Usually responds in 2 days",
-      applicants: 38,
-      commute: "28 min from your preference",
-      verified: true,
-      missing: "AWS",
-      culture: "4.6",
-      growth: "High",
-    },
-    {
-      title: "Frontend Engineer II",
-      company: "Paytrail",
-      initial: "P",
-      rating: "4.1",
-      location: "Pune",
-      mode: "Remote",
-      salary: "14–20 LPA",
-      experience: "3–5 yrs",
-      skills: ["React", "Redux", "CSS", "Webpack"],
-      match: 86,
-      posted: "1 day ago",
-      postedDays: 1,
-      salaryMin: 14,
-      response: "Usually responds in 4 days",
-      applicants: 64,
-      commute: "Remote-first team",
-      verified: true,
-      missing: "Testing strategy",
-      culture: "4.3",
-      growth: "High",
-    },
-    {
-      title: "React Native Engineer",
-      company: "Cleartrip",
-      initial: "C",
-      rating: "4.4",
-      location: "Bengaluru",
-      mode: "Hybrid",
-      salary: "16–24 LPA",
-      experience: "4–6 yrs",
-      skills: ["React Native", "TypeScript", "iOS", "Android"],
-      match: 84,
-      posted: "3 days ago",
-      postedDays: 3,
-      salaryMin: 16,
-      response: "Usually responds in 3 days",
-      applicants: 47,
-      commute: "34 min from your preference",
-      verified: true,
-      missing: "Native iOS",
-      culture: "4.4",
-      growth: "Medium",
-    },
-  ]
+  const { jobsList, candidateProfile } = useAppState()
+  const candSkillSet = new Set(
+    (candidateProfile.skills || []).map((s) => s.trim().toLowerCase()).filter(Boolean),
+  )
+  const marketJobs = jobsList
+    .filter((j) => j.status === "Active")
+    .map((j) => {
+      const skills = j.skills || []
+      const hits = skills.filter((s) => candSkillSet.has(s.trim().toLowerCase())).length
+      const match = skills.length > 0 && candSkillSet.size > 0 ? Math.round((hits / skills.length) * 100) : 0
+      const missing = skills.find((s) => !candSkillSet.has(s.trim().toLowerCase())) || "None"
+      const salNum = Number.parseInt((j.salary || "").replace(/[^\d]/g, ""), 10)
+      return {
+        id: j.id,
+        title: j.title,
+        company: j.company,
+        initial: j.company.slice(0, 1).toUpperCase() || "T",
+        location: j.location,
+        mode: j.workMode || "",
+        salary: j.salary || "Competitive",
+        experience: j.experience || "Not specified",
+        skills,
+        match,
+        posted: j.age || "",
+        postedDays: j.age === "Today" || j.age === "Just now" ? 0 : Number.parseInt(j.age || "1", 10) || 1,
+        salaryMin: Number.isFinite(salNum) ? salNum : 0,
+        applicants: j.applicants,
+        missing,
+      }
+    })
   const workModeFilters = filters.filter((item) =>
     ["Remote", "Hybrid", "On-site"].includes(item),
   )
@@ -1574,7 +1863,7 @@ export function MarketplacePage() {
         <div>
           <span className="eyebrow">Discover opportunities</span>
           <h1>Find jobs</h1>
-          <p>1,240 jobs for “{query || "all roles"}”</p>
+          <p>{shown.length} {shown.length === 1 ? "job" : "jobs"} for “{query || "all roles"}”</p>
         </div>
         <Select
           aria-label="Sort jobs"
@@ -1674,13 +1963,7 @@ export function MarketplacePage() {
                 <span className="company-logo">{job.initial}</span>
                 <div>
                   <h2>{job.title}</h2>
-                  <p>
-                    {job.company}
-                    {job.verified && (
-                      <BadgeCheck className="verified-company" />
-                    )}
-                    · <Star className="rating-star" /> {job.rating}
-                  </p>
+                  <p>{job.company}</p>
                 </div>
                 <Button
                   variant="ghost"
@@ -1879,9 +2162,8 @@ export function MarketplacePage() {
           {[
             ["Profile match", "match", "%"],
             ["Salary", "salary", ""],
-            ["Culture", "culture", "/5"],
-            ["Growth", "growth", ""],
-            ["Response", "response", ""],
+            ["Experience", "experience", ""],
+            ["Posted", "posted", ""],
           ].map(([label, key, suffix]) => (
             <Fragment key={label}>
               <strong className="compare-label">{label}</strong>
@@ -1920,7 +2202,7 @@ export function MarketplacePage() {
           <div>
             <strong>Your profile is ready</strong>
             <p>
-              We’ll share your Talent Network profile and selected resume with
+              We’ll share your MakersCorner profile and selected resume with
               this employer.
             </p>
           </div>
@@ -1928,9 +2210,7 @@ export function MarketplacePage() {
         <label>
           Attach CV Version
           <Select>
-            <option>Priya_Sharma_Fintech_Design_Systems_Lead_2026.pdf (Default · 96% Match)</option>
-            <option>Priya_Sharma_Agentic_AI_UX_Architect.pdf (94% Match · AI/LLM Focus)</option>
-            <option>Priya_Sharma_Founding_Designer_B2B_SaaS.pdf (90% Match · High Equity & 0-to-1)</option>
+            <option>Default Profile Resume</option>
           </Select>
         </label>
         <label>
@@ -1961,6 +2241,10 @@ export function MarketplacePage() {
 }
 
 export function CandidateApplicationsPage() {
+  const { applicationsList, withdrawApplication } = useAppState()
+  const [statusFilter, setStatusFilter] = useState("All")
+  const [search, setSearch] = useState("")
+  const [detailApp, setDetailApp] = useState<CandidateApplication | null>(null)
   const steps = [
     "Applied",
     "Under review",
@@ -1969,163 +2253,1021 @@ export function CandidateApplicationsPage() {
     "Interview",
     "Offer",
   ]
+  const filteredApps = applicationsList.filter((app) => {
+    const matchStatus = statusFilter === "All" || app.stage === statusFilter
+    const q = search.trim().toLowerCase()
+    const matchQuery =
+      !q ||
+      app.jobTitle.toLowerCase().includes(q) ||
+      app.company.toLowerCase().includes(q)
+    return matchStatus && matchQuery
+  })
+
   return (
     <>
       <Header
         eyebrow="Application tracker"
         title="My applications"
         text="Stay informed at every step of your job search."
+        action={<Badge tone="blue">{applicationsList.length} active</Badge>}
       />
-      <div className="application-list">
-        {jobs.slice(0, 3).map((job, ji) => (
-          <Card key={job.title} className="application-card">
-            <div className="application-head">
-              <span className="company-logo">{["NL", "PF", "CR"][ji]}</span>
-              <div>
-                <h2>{job.title}</h2>
-                <p>
-                  {["Nexora Labs", "PhonePe", "CRED"][ji]} · {job.location}
-                </p>
-              </div>
-              <Badge tone={ji === 0 ? "purple" : ji === 1 ? "blue" : "green"}>
-                {steps[ji + 3]}
-              </Badge>
-            </div>
-            <div className="application-stepper">
-              {steps.map((step, i) => (
-                <div className={i <= ji + 3 ? "done" : ""} key={step}>
-                  <span>{i < ji + 3 ? <Check /> : i + 1}</span>
-                  <small>{step}</small>
-                </div>
-              ))}
-            </div>
-            <div className="application-update">
-              <Clock3 />
-              <span>
-                <strong>
-                  {ji === 0
-                    ? "Interview scheduled for tomorrow at 10:00 AM"
-                    : ji === 1
-                      ? "Application reviewed by the hiring team"
-                      : "Profile shortlisted for the role"}
-                </strong>
-                <small>
-                  Updated {ji + 1} day{ji ? "s" : ""} ago
-                </small>
-              </span>
-              <Button variant="ghost">
-                View details <ArrowRight />
-              </Button>
-            </div>
-          </Card>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex flex-wrap gap-2">
+          {["All", "Applied", "Shortlisted", "Interview", "Offer"].map((st) => (
+            <Button
+              key={st}
+              variant={statusFilter === st ? "primary" : "secondary"}
+              onClick={() => setStatusFilter(st)}
+            >
+              {st}
+            </Button>
+          ))}
+        </div>
+        <div className="w-64">
+          <Input
+            placeholder="Search role or company..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
       </div>
+      <div className="application-list">
+        {filteredApps.map((app) => {
+          const stepIndex = Math.max(0, steps.indexOf(app.stage))
+          return (
+            <Card key={app.id} className="application-card">
+              <div className="application-head">
+                <span className="company-logo">{app.companyInitials}</span>
+                <div>
+                  <h2>{app.jobTitle}</h2>
+                  <p>
+                    {app.company} · {app.location} · {app.salary}
+                  </p>
+                </div>
+                <Badge
+                  tone={
+                    app.stage === "Offer"
+                      ? "green"
+                      : app.stage === "Interview"
+                        ? "purple"
+                        : "blue"
+                  }
+                >
+                  {app.stage}
+                </Badge>
+              </div>
+              <div className="application-stepper">
+                {steps.map((step, i) => (
+                  <div className={i <= stepIndex ? "done" : ""} key={step}>
+                    <span>{i < stepIndex ? <Check /> : i + 1}</span>
+                    <small>{step}</small>
+                  </div>
+                ))}
+              </div>
+              <div className="application-update">
+                <Clock3 />
+                <span>
+                  <strong>{app.updatedText}</strong>
+                  <small>
+                    {app.updatedAgo} · Resume: {app.resumeUsed}
+                  </small>
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button variant="ghost" onClick={() => setDetailApp(app)}>
+                    View details <ArrowRight />
+                  </Button>
+                </div>
+              </div>
+            </Card>
+          )
+        })}
+        {filteredApps.length === 0 && (
+          <Card className="p-6 text-center text-sm text-gray-500">
+            No applications match your current filter.
+          </Card>
+        )}
+      </div>
+
+      <Modal
+        open={Boolean(detailApp)}
+        onClose={() => setDetailApp(null)}
+        title={detailApp ? `${detailApp.jobTitle} · ${detailApp.company}` : ""}
+        footer={
+          detailApp && (
+            <>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  withdrawApplication(detailApp.id)
+                  setDetailApp(null)
+                }}
+              >
+                Withdraw application
+              </Button>
+              <Button onClick={() => setDetailApp(null)}>Close</Button>
+            </>
+          )
+        }
+      >
+        {detailApp && (
+          <div className="space-y-3 text-sm">
+            <p><strong>Current Stage:</strong> {detailApp.stage}</p>
+            <p><strong>Location &amp; Salary:</strong> {detailApp.location} · {detailApp.salary}</p>
+            <p><strong>Applied:</strong> {detailApp.appliedDate}</p>
+            <p><strong>Resume Submitted:</strong> {detailApp.resumeUsed}</p>
+            {detailApp.coverNote && (
+              <div className="p-3 rounded-lg bg-gray-50 border border-gray-200">
+                <strong className="block text-xs mb-1">Cover Note</strong>
+                <p className="text-xs text-gray-700">{detailApp.coverNote}</p>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
     </>
   )
 }
 
 export function CandidateProfileSelfPage() {
-  const [saved, setSaved] = useState(false)
+  const navigate = useNavigate()
+  const { user } = useAuth()
+  const { candidateProfile, updateCandidateProfile, resumeVersions, applicationsList } = useAppState()
+
+  const [profileTab, setProfileTab] = useState<"view" | "insights">("view")
+  const [draft, setDraft] = useState(() => ({
+    ...candidateProfile,
+    fullName: candidateProfile?.fullName || user?.fullName || "Candidate",
+    email: candidateProfile?.email || user?.email || "",
+    city: candidateProfile?.city || "",
+    summary: candidateProfile?.summary || "",
+    headline: candidateProfile?.headline || "",
+    phone: candidateProfile?.phone || "",
+    noticePeriod: candidateProfile?.noticePeriod || "",
+    expectedCtc: candidateProfile?.expectedCtc || "",
+    skills: Array.isArray(candidateProfile?.skills) ? candidateProfile.skills : [],
+    experience: Array.isArray(candidateProfile?.experience) ? candidateProfile.experience : [],
+    certifications: Array.isArray(candidateProfile?.certifications) ? candidateProfile.certifications : [],
+  }))
+
+  const extKey = `tn-profile-ext-${user?.id || "anon"}`
+  const defaultExt = {
+    availability: candidateProfile.noticePeriod || "1 Month",
+    preferredLocation: "",
+    preferredJobType: "",
+    phoneVerified: true,
+    gender: "",
+    dob: "",
+    education: [] as { level: string; degree: string; institute: string; year: string }[],
+    internships: [] as { role: string; company: string; period: string; summary: string }[],
+    projects: [] as { title: string; role: string; summary: string }[],
+    accomplishments: [] as { type: string; title: string; url?: string }[],
+    competitiveExams: [] as { name: string; score: string; year: string }[],
+    academicAchievements: [] as string[],
+    languages: [] as { name: string; proficiency: string }[],
+  }
+  const [ext, setExt] = useState<typeof defaultExt>(() => {
+    try {
+      const raw = localStorage.getItem(extKey)
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<typeof defaultExt>
+        return {
+          ...defaultExt,
+          ...parsed,
+          education: Array.isArray(parsed.education) ? parsed.education : [],
+          internships: Array.isArray(parsed.internships) ? parsed.internships : [],
+          projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+          accomplishments: Array.isArray(parsed.accomplishments) ? parsed.accomplishments : [],
+          competitiveExams: Array.isArray(parsed.competitiveExams) ? parsed.competitiveExams : [],
+          academicAchievements: Array.isArray(parsed.academicAchievements) ? parsed.academicAchievements : [],
+          languages: Array.isArray(parsed.languages) ? parsed.languages : [],
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return defaultExt
+  })
+
+  const saveExt = (next: typeof ext) => {
+    setExt(next)
+    try {
+      localStorage.setItem(extKey, JSON.stringify(next))
+    } catch {
+      // ignore
+    }
+  }
+
+  const [activeModal, setActiveModal] = useState<
+    | null
+    | "basic"
+    | "preferences"
+    | "education"
+    | "skills"
+    | "languages"
+    | "internships"
+    | "projects"
+    | "summary"
+    | "accomplishment"
+    | "exams"
+    | "employment"
+    | "achievements"
+  >(null)
+  const [modalTitle, setModalTitle] = useState("")
+  const [tempVal1, setTempVal1] = useState("")
+  const [tempVal2, setTempVal2] = useState("")
+  const [tempVal3, setTempVal3] = useState("")
+  const [tempVal4, setTempVal4] = useState("")
+  const [toast, setToast] = useState("")
+
+  const { completionPct, missingCount } = computeCandidateProfileCompletion({
+    fullName: draft.fullName,
+    city: draft.city,
+    summary: draft.summary,
+    skills: draft.skills,
+    experience: draft.experience,
+    resumeCount: resumeVersions.length,
+    ext,
+  })
+
+  const displayName = draft.fullName || user?.fullName || "Candidate"
+  const displayInitials =
+    displayName
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => w[0])
+      .slice(0, 2)
+      .join("")
+      .toUpperCase() || "TN"
+
+  const scrollToSection = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })
+  }
+
+  const quickLinks = [
+    { id: "sec-preferences", label: "Preference", hasAdd: !ext.preferredJobType || !ext.preferredLocation, onAdd: () => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") } },
+    { id: "sec-education", label: "Education", hasAdd: ext.education.length === 0, onAdd: () => { setTempVal1("Graduation / Diploma"); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("education") } },
+    { id: "sec-skills", label: "Key skills", hasAdd: draft.skills.length === 0, onAdd: () => { setTempVal1(""); setActiveModal("skills") } },
+    { id: "sec-languages", label: "Languages", hasAdd: ext.languages.length === 0, onAdd: () => { setTempVal1(""); setTempVal2("Proficient"); setActiveModal("languages") } },
+    { id: "sec-internships", label: "Internships", hasAdd: ext.internships.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("internships") } },
+    { id: "sec-projects", label: "Projects", hasAdd: ext.projects.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("projects") } },
+    { id: "sec-summary", label: "Profile summary", hasAdd: !draft.summary.trim(), onAdd: () => { setTempVal1(draft.summary); setActiveModal("summary") } },
+    { id: "sec-accomplishments", label: "Accomplishments", hasAdd: false, onAdd: () => scrollToSection("sec-accomplishments") },
+    { id: "sec-exams", label: "Competitive exams", hasAdd: ext.competitiveExams.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") } },
+    { id: "sec-employment", label: "Employment", hasAdd: draft.experience.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("employment") } },
+    { id: "sec-achievements", label: "Academic achievements", hasAdd: false, onAdd: () => { setTempVal1(""); setActiveModal("achievements") } },
+    { id: "sec-resume", label: "Resume", hasAdd: false, onAdd: () => navigate("/candidate/resume") },
+  ]
+
   return (
-    <>
-      <Header
-        eyebrow="Your professional profile"
-        title="My profile"
-        text="Keep your experience current to improve job recommendations."
-        action={<Button onClick={() => setSaved(true)}>Save changes</Button>}
-      />
-      <div className="self-profile-grid">
-        <aside>
-          <Card className="profile-nav">
-            <Button variant="ghost" className="active">
-              <UserRound /> Personal information
-            </Button>
-            <Button variant="ghost">
-              <FileText /> Professional summary
-            </Button>
-            <Button variant="ghost">
-              <BriefcaseBusiness /> Experience
-            </Button>
-            <Button variant="ghost">
-              <Target /> Skills
-            </Button>
-            <Button variant="ghost">
-              <Star /> Certifications
-            </Button>
-          </Card>
-          <Card>
-            <strong>Profile strength</strong>
-            <div className="big-progress">
-              <span>82%</span>
-              <Progress value={82} />
+    <div className="min-h-screen bg-[#F8F9FA] -mx-4 px-4 py-6">
+      <div className="max-w-[1120px] mx-auto space-y-6">
+        {/* 1. TOP HERO PROFILE CARD (Naukri Exact Layout) */}
+        <div className="bg-white rounded-[20px] border border-slate-100 shadow-[0_2px_12px_rgba(15,23,42,0.04)] p-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+            {/* Avatar with #F05537 Ring & Pill */}
+            <div className="lg:col-span-2 flex flex-col items-center justify-center">
+              <div className="relative">
+                <div
+                  className="home-avatar-ring w-[116px] h-[116px]"
+                  style={{ "--p": completionPct } as CSSProperties}
+                >
+                  <span className="text-2xl font-bold">{displayInitials}</span>
+                </div>
+                <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 bg-white border border-slate-100 shadow-xs rounded-full px-2.5 py-0.5 text-[11px] font-bold text-[#F05537]">
+                  {completionPct}%
+                </span>
+              </div>
             </div>
-            <p>Add one project and a certification to reach “Standout”.</p>
-          </Card>
-        </aside>
-        <Card className="profile-form">
-          <div className="card-head">
-            <div>
-              <h2>Personal information</h2>
-              <p>Visible to employers based on your privacy settings.</p>
+
+            {/* Center Info */}
+            <div className="lg:col-span-6 space-y-2.5">
+              <div className="flex items-center gap-2">
+                <h1 className="text-xl sm:text-[22px] font-bold text-[#121224] tracking-tight">
+                  {displayName}
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTempVal1(draft.fullName)
+                    setTempVal2(draft.city)
+                    setTempVal3(draft.phone)
+                    setTempVal4(draft.headline)
+                    setActiveModal("basic")
+                  }}
+                  className="text-xs font-semibold text-[#275DF5] hover:underline cursor-pointer"
+                  title="Edit profile"
+                >
+                  Edit
+                </button>
+              </div>
+              <div className="text-xs text-[#474D6A] space-y-0.5">
+                <div className="font-semibold text-[#121224]">
+                  {draft.headline || "Add your headline / degree"}
+                </div>
+                {ext.education[0] && (
+                  <div className="text-[#717B9E]">{ext.education[0].institute}</div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2 gap-x-6 pt-3 mt-2 border-t border-slate-100 text-xs text-[#474D6A]">
+                <div className="flex items-center gap-2">
+                  <MapPin size={14} className="text-[#717B9E] shrink-0" />
+                  <span>{draft.city || "Hyderabad"}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span>{draft.phone || "Add phone"}</span>
+                  {ext.phoneVerified && (
+                    <CheckCircle2 size={14} className="text-[#47B749] shrink-0" />
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <UserRound size={14} className="text-[#717B9E] shrink-0" />
+                  {ext.gender ? (
+                    <span>{ext.gender}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTempVal1(draft.fullName)
+                        setTempVal2(draft.city)
+                        setTempVal3(draft.phone)
+                        setTempVal4(draft.headline)
+                        setActiveModal("basic")
+                      }}
+                      className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
+                    >
+                      Add Gender
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 truncate">
+                  <span className="truncate">{draft.email}</span>
+                  <CheckCircle2 size={14} className="text-[#47B749] shrink-0" />
+                </div>
+                <div className="flex items-center gap-2">
+                  <CalendarDays size={14} className="text-[#717B9E] shrink-0" />
+                  {ext.dob ? (
+                    <span>{ext.dob}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTempVal1(draft.fullName)
+                        setTempVal2(draft.city)
+                        setTempVal3(draft.phone)
+                        setTempVal4(draft.headline)
+                        setActiveModal("basic")
+                      }}
+                      className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
+                    >
+                      Add birthday
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-            <Badge tone="green">Profile visible</Badge>
-          </div>
-          <div className="form-grid">
-            <label>
-              First name
-              <Input defaultValue="Priya" />
-            </label>
-            <label>
-              Last name
-              <Input defaultValue="Sharma" />
-            </label>
-            <label>
-              Email address
-              <Input defaultValue="priya.sharma@email.com" />
-            </label>
-            <label>
-              Phone
-              <Input defaultValue="+91 98765 43210" />
-            </label>
-            <label>
-              Current location
-              <Input defaultValue="Bengaluru, Karnataka" />
-            </label>
-            <label>
-              Preferred locations
-              <Input defaultValue="Bengaluru, Remote" />
-            </label>
-            <label className="span-2">
-              Professional headline
-              <Input defaultValue="Senior Product Designer · B2B SaaS · Design Systems" />
-            </label>
-            <label className="span-2">
-              Professional summary
-              <textarea
-                className="textarea"
-                defaultValue="Product designer with 7 years of experience crafting thoughtful B2B SaaS products. I enjoy simplifying complex workflows, building scalable design systems, and partnering closely with product and engineering teams."
-              />
-            </label>
-          </div>
-          <div className="form-actions">
-            <Button variant="secondary">Discard changes</Button>
-            <Button onClick={() => setSaved(true)}>Save changes</Button>
-          </div>
-        </Card>
-      </div>
-      <Modal
-        open={saved}
-        onClose={() => setSaved(false)}
-        title="Profile updated"
-      >
-        <div className="application-preview">
-          <CheckCircle2 />
-          <div>
-            <strong>Your changes are live</strong>
-            <p>Recruiters with permission can now see your updated profile.</p>
+
+            {/* Right #FFF5EB Missing Details Box */}
+            <div className="lg:col-span-4 bg-[#FFF5EB] rounded-2xl p-4 space-y-3">
+              <div className="space-y-2.5 text-xs">
+                {[
+                  { label: "Add education details", boost: "↑ 8%", action: () => setActiveModal("education") },
+                  { label: "Add preferences", boost: "↑ 7%", action: () => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") } },
+                  { label: "Add competitive exam", boost: "↑ 6%", action: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") } },
+                ].map((row) => (
+                  <div key={row.label} className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={row.action}
+                      className="text-[#121224] font-medium hover:text-[#275DF5] text-left cursor-pointer"
+                    >
+                      {row.label}
+                    </button>
+                    <span className="bg-white text-[#47B749] font-bold text-[11px] px-2 py-0.5 rounded-full shrink-0">
+                      {row.boost}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => scrollToSection("sec-preferences")}
+                className="w-full py-2.5 rounded-full bg-[#F05537] hover:bg-[#dc482c] text-white text-xs font-bold shadow-xs transition cursor-pointer"
+              >
+                Add {Math.max(1, missingCount)} missing details
+              </button>
+            </div>
           </div>
         </div>
-      </Modal>
-    </>
+
+        {/* 2. VIEW & EDIT / ACTIVITY INSIGHTS TABS */}
+        <div className="flex items-center gap-6 border-b border-slate-200">
+          <button
+            type="button"
+            onClick={() => setProfileTab("view")}
+            className={`pb-2.5 text-sm font-bold border-b-2 transition cursor-pointer ${
+              profileTab === "view"
+                ? "border-[#121224] text-[#121224]"
+                : "border-transparent text-[#717B9E] hover:text-[#121224]"
+            }`}
+          >
+            View &amp; Edit
+          </button>
+          <button
+            type="button"
+            onClick={() => setProfileTab("insights")}
+            className={`pb-2.5 text-sm font-semibold border-b-2 transition cursor-pointer ${
+              profileTab === "insights"
+                ? "border-[#121224] text-[#121224]"
+                : "border-transparent text-[#717B9E] hover:text-[#121224]"
+            }`}
+          >
+            Activity insights
+          </button>
+        </div>
+
+        {profileTab === "insights" ? (
+          <div className="bg-white rounded-[16px] border border-slate-100 shadow-2xs p-6 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="text-[#717B9E] font-medium">Profile Completion</div>
+              <div className="text-2xl font-extrabold text-[#121224] mt-1">{completionPct}%</div>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="text-[#717B9E] font-medium">Active Applications</div>
+              <div className="text-2xl font-extrabold text-[#275DF5] mt-1">{applicationsList.length}</div>
+            </div>
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
+              <div className="text-[#717B9E] font-medium">Resume Versions</div>
+              <div className="text-2xl font-extrabold text-[#47B749] mt-1">{resumeVersions.length}</div>
+            </div>
+          </div>
+        ) : (
+          /* 3. TWO-COLUMN VIEW & EDIT BODY */
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Left Quick Links Card (238px feel) */}
+            <aside className="lg:col-span-3 lg:sticky lg:top-20">
+              <div className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-5 space-y-3">
+                <h2 className="text-[15px] font-bold text-[#121224]">Quick links</h2>
+                <ul className="space-y-3 text-xs">
+                  {quickLinks.map((item) => (
+                    <li key={item.id} className="flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => scrollToSection(item.id)}
+                        className="text-[#474D6A] hover:text-[#121224] font-medium text-left cursor-pointer"
+                      >
+                        {item.label}
+                      </button>
+                      {item.hasAdd && (
+                        <button
+                          type="button"
+                          onClick={item.onAdd}
+                          className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
+                        >
+                          Add
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </aside>
+
+            {/* Right Section Cards */}
+            <div className="lg:col-span-9 space-y-4">
+              {/* Your career preferences */}
+              <div id="sec-preferences" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Your career preferences</h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTempVal1(ext.preferredJobType)
+                      setTempVal2(ext.availability)
+                      setTempVal3(ext.preferredLocation)
+                      setActiveModal("preferences")
+                    }}
+                    className="text-xs font-semibold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Edit
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                  <div>
+                    <div className="text-[#717B9E]">Preferred job type</div>
+                    {ext.preferredJobType ? (
+                      <div className="font-semibold text-[#121224] mt-0.5">{ext.preferredJobType}</div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") }}
+                        className="text-[#275DF5] font-semibold hover:underline mt-0.5 cursor-pointer"
+                      >
+                        Add desired job type
+                      </button>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[#717B9E]">Availability to work</div>
+                    <div className="font-semibold text-[#121224] mt-0.5">{ext.availability || "1 Month"}</div>
+                  </div>
+                  <div>
+                    <div className="text-[#717B9E]">Preferred location</div>
+                    {ext.preferredLocation ? (
+                      <div className="font-semibold text-[#121224] mt-0.5">{ext.preferredLocation}</div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") }}
+                        className="text-[#275DF5] font-semibold hover:underline mt-0.5 cursor-pointer"
+                      >
+                        Add preferred work location
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Education */}
+              <div id="sec-education" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Education</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1("Graduation / Diploma"); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("education") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.education.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Add your degree, college, and passing year.</p>
+                ) : (
+                  <div className="space-y-2.5 text-xs">
+                    {ext.education.map((ed, idx) => (
+                      <div key={idx}>
+                        <div className="font-bold text-[#121224]">{ed.degree} from {ed.institute}</div>
+                        <div className="text-[#717B9E] mt-0.5">{ed.level} · {ed.year}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Key skills */}
+              <div id="sec-skills" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Key skills</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setActiveModal("skills") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {draft.skills.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about your technical skills, softwares or tools you know</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {draft.skills.map((sk) => (
+                      <span
+                        key={sk}
+                        className="px-3 py-1 rounded-full bg-slate-100 text-[#121224] text-xs font-medium inline-flex items-center gap-1.5"
+                      >
+                        {sk}
+                        <button
+                          type="button"
+                          className="text-[#717B9E] hover:text-rose-600 font-bold cursor-pointer"
+                          onClick={() => {
+                            const updated = draft.skills.filter((s) => s !== sk)
+                            setDraft({ ...draft, skills: updated })
+                            updateCandidateProfile({ skills: updated })
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Languages */}
+              <div id="sec-languages" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Languages</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setTempVal2("Proficient"); setActiveModal("languages") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.languages.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about the languages that you can speak, read or write</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {ext.languages.map((l, idx) => (
+                      <span key={idx} className="px-3 py-1 rounded-full bg-slate-100 text-[#121224] text-xs font-medium">
+                        {l.name} ({l.proficiency})
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Internships */}
+              <div id="sec-internships" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Internships</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("internships") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.internships.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about the company you interned at, what projects you undertook and what special skills you learned</p>
+                ) : (
+                  <div className="space-y-2 text-xs">
+                    {ext.internships.map((it, idx) => (
+                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
+                        <div className="font-bold text-[#121224]">{it.role} · {it.company}</div>
+                        <div className="text-[#717B9E]">{it.period}</div>
+                        {it.summary && <p className="text-[#474D6A] mt-1">{it.summary}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Projects */}
+              <div id="sec-projects" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Projects</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("projects") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.projects.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about your projects that made you proud and contributed to your learnings</p>
+                ) : (
+                  <div className="space-y-2 text-xs">
+                    {ext.projects.map((p, idx) => (
+                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
+                        <div className="font-bold text-[#121224]">{p.title} · {p.role}</div>
+                        {p.summary && <p className="text-[#474D6A] mt-1">{p.summary}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Profile Summary */}
+              <div id="sec-summary" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Profile Summary</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(draft.summary); setActiveModal("summary") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    {draft.summary ? "Edit" : "Add"}
+                  </button>
+                </div>
+                <p className="text-xs text-[#717B9E] leading-relaxed">
+                  {draft.summary || "Your Profile Summary should mention the highlights of your career and education, what your professional interests are, and what kind of a career you are looking for. Write a meaningful summary of more than 50 characters."}
+                </p>
+              </div>
+
+              {/* Accomplishments */}
+              <div id="sec-accomplishments" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
+                <h3 className="text-[15px] font-bold text-[#121224]">Accomplishments</h3>
+                {ext.accomplishments.length > 0 && (
+                  <div className="space-y-1.5 text-xs">
+                    {ext.accomplishments.map((acc, idx) => (
+                      <div key={idx} className="p-2.5 rounded-xl bg-slate-50 flex justify-between">
+                        <span><strong>{acc.type}:</strong> {acc.title}</span>
+                        {acc.url && <span className="text-[#275DF5] truncate max-w-[200px]">{acc.url}</span>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="divide-y divide-slate-100 text-xs">
+                  {[
+                    { type: "Certifications", desc: "Add details of certifications you have achieved/completed" },
+                    { type: "Awards", desc: "Talk about any awards or recognitions you have received" },
+                    { type: "Club & committees", desc: "Highlight your leadership roles in college clubs or committees" },
+                  ].map((row) => (
+                    <div key={row.type} className="py-3 flex items-center justify-between gap-4">
+                      <div>
+                        <div className="font-bold text-[#121224]">{row.type}</div>
+                        <div className="text-[#717B9E] mt-0.5">{row.desc}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => { setModalTitle(row.type); setTempVal1(""); setTempVal2(""); setActiveModal("accomplishment") }}
+                        className="text-[#275DF5] font-bold hover:underline shrink-0 cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Competitive exams */}
+              <div id="sec-exams" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Competitive exams</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.competitiveExams.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Add GATE, CAT, GRE, or other competitive exam scores</p>
+                ) : (
+                  <div className="space-y-1.5 text-xs">
+                    {ext.competitiveExams.map((ex, idx) => (
+                      <div key={idx} className="font-semibold text-[#121224]">
+                        {ex.name} · Score: {ex.score} ({ex.year})
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Employment */}
+              <div id="sec-employment" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Employment</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("employment") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {draft.experience.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about the company you worked at, your designation and describe what all you did there</p>
+                ) : (
+                  <div className="space-y-2 text-xs">
+                    {draft.experience.map((exp, idx) => (
+                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
+                        <div className="font-bold text-[#121224]">{exp.role} · {exp.company}</div>
+                        <div className="text-[#717B9E]">{exp.period}</div>
+                        {exp.impact && <p className="text-[#474D6A] mt-1">{exp.impact}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Academic achievements */}
+              <div id="sec-achievements" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-[15px] font-bold text-[#121224]">Academic achievements</h3>
+                  <button
+                    type="button"
+                    onClick={() => { setTempVal1(""); setActiveModal("achievements") }}
+                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                {ext.academicAchievements.length === 0 ? (
+                  <p className="text-xs text-[#717B9E]">Talk about any academic achievement whether in college or school that deserves a mention</p>
+                ) : (
+                  <ul className="list-disc list-inside text-xs text-[#121224] space-y-1">
+                    {ext.academicAchievements.map((a, idx) => (
+                      <li key={idx}>{a}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* Resume (Bottom card matching screenshot) */}
+              <div id="sec-resume" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-4">
+                <div>
+                  <h3 className="text-[15px] font-bold text-[#121224]">Resume</h3>
+                  <p className="text-xs text-[#717B9E] mt-1">
+                    Your resume is the first impression you make on potential employers. Craft it carefully to secure your desired job or internship.
+                  </p>
+                </div>
+
+                {resumeVersions.map((rv) => (
+                  <div key={rv.id} className="flex items-center justify-between gap-4 py-2">
+                    <div className="text-xs">
+                      <div className="font-bold text-[#121224]">{rv.fileName}</div>
+                      <div className="text-[#717B9E] mt-0.5">Uploaded on {rv.lastUpdated}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => navigate("/candidate/resume")}
+                        className="w-8 h-8 rounded-full bg-[#EFF3FF] text-[#275DF5] flex items-center justify-center hover:bg-blue-100 transition cursor-pointer"
+                        title="View / Download in CV Vault"
+                      >
+                        <FileText size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="border-2 border-dashed border-slate-200 rounded-2xl p-6 text-center space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => navigate("/candidate/resume")}
+                    className="px-6 py-2 rounded-full border border-[#275DF5] text-[#275DF5] hover:bg-[#EFF3FF] text-xs font-bold transition cursor-pointer"
+                  >
+                    {resumeVersions.length > 0 ? "Update resume" : "Upload resume"}
+                  </button>
+                  <div className="text-[11px] text-[#717B9E]">
+                    Supported formats: doc, docx, pdf, up to 5MB
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* SECTION EDIT MODALS */}
+      {activeModal && (
+        <Modal
+          open={Boolean(activeModal)}
+          onClose={() => setActiveModal(null)}
+          title={
+            activeModal === "basic"
+              ? "Edit Basic Details"
+              : activeModal === "preferences"
+                ? "Edit Career Preferences"
+                : activeModal === "education"
+                  ? "Add Education"
+                  : activeModal === "skills"
+                    ? "Add Key Skills"
+                    : activeModal === "languages"
+                      ? "Add Language"
+                      : activeModal === "internships"
+                        ? "Add Internship"
+                        : activeModal === "projects"
+                          ? "Add Project"
+                          : activeModal === "summary"
+                            ? "Profile Summary"
+                            : activeModal === "accomplishment"
+                              ? `Add ${modalTitle}`
+                              : activeModal === "exams"
+                                ? "Add Competitive Exam"
+                                : activeModal === "employment"
+                                  ? "Add Employment"
+                                  : "Add Academic Achievement"
+          }
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setActiveModal(null)}>
+                Cancel
+              </Button>
+              <Button
+                onClick={() => {
+                  if (activeModal === "basic") {
+                    const updated = { ...draft, fullName: tempVal1, city: tempVal2, phone: tempVal3, headline: tempVal4 }
+                    setDraft(updated)
+                    updateCandidateProfile(updated)
+                  } else if (activeModal === "preferences") {
+                    saveExt({ ...ext, preferredJobType: tempVal1.trim(), availability: tempVal2.trim(), preferredLocation: tempVal3.trim() })
+                  } else if (activeModal === "education" && tempVal2.trim()) {
+                    saveExt({ ...ext, education: [{ level: tempVal1, degree: tempVal2.trim(), institute: tempVal3.trim(), year: tempVal4.trim() }, ...ext.education] })
+                  } else if (activeModal === "skills") {
+                    const added = tempVal1.split(",").map((s) => s.trim()).filter(Boolean)
+                    const merged = Array.from(new Set([...draft.skills, ...added]))
+                    setDraft({ ...draft, skills: merged })
+                    updateCandidateProfile({ skills: merged })
+                  } else if (activeModal === "languages" && tempVal1.trim()) {
+                    saveExt({ ...ext, languages: [...ext.languages, { name: tempVal1.trim(), proficiency: tempVal2 || "Proficient" }] })
+                  } else if (activeModal === "internships" && tempVal1.trim()) {
+                    saveExt({ ...ext, internships: [{ role: tempVal1.trim(), company: tempVal2.trim() || "Company", period: tempVal3.trim(), summary: tempVal4.trim() }, ...ext.internships] })
+                  } else if (activeModal === "projects" && tempVal1.trim()) {
+                    saveExt({ ...ext, projects: [{ title: tempVal1.trim(), role: tempVal2.trim() || "Contributor", summary: tempVal3.trim() }, ...ext.projects] })
+                  } else if (activeModal === "summary") {
+                    const updated = { ...draft, summary: tempVal1.trim() }
+                    setDraft(updated)
+                    updateCandidateProfile({ summary: updated.summary })
+                  } else if (activeModal === "accomplishment" && tempVal1.trim()) {
+                    saveExt({ ...ext, accomplishments: [...ext.accomplishments, { type: modalTitle, title: tempVal1.trim(), url: tempVal2.trim() || undefined }] })
+                  } else if (activeModal === "exams" && tempVal1.trim()) {
+                    saveExt({ ...ext, competitiveExams: [...ext.competitiveExams, { name: tempVal1.trim(), score: tempVal2.trim(), year: tempVal3.trim() }] })
+                  } else if (activeModal === "employment" && tempVal1.trim()) {
+                    const nextExp = [{ role: tempVal1.trim(), company: tempVal2.trim() || "Company", period: tempVal3.trim() || "Present", impact: tempVal4.trim() }, ...draft.experience]
+                    setDraft({ ...draft, experience: nextExp })
+                    updateCandidateProfile({ experience: nextExp })
+                  } else if (activeModal === "achievements" && tempVal1.trim()) {
+                    saveExt({ ...ext, academicAchievements: [...ext.academicAchievements, tempVal1.trim()] })
+                  }
+                  setActiveModal(null)
+                  setToast("Profile updated!")
+                }}
+              >
+                Save
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3 text-xs">
+            {activeModal === "basic" && (
+              <>
+                <label className="block font-bold">Full Name<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">City<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Mobile Number<Input value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Headline / Degree<Input value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block font-bold">Gender<Input placeholder="e.g. Male / Female" value={ext.gender} onChange={(e) => saveExt({ ...ext, gender: e.target.value })} className="mt-1" /></label>
+                  <label className="block font-bold">Birthday<Input type="date" value={ext.dob} onChange={(e) => saveExt({ ...ext, dob: e.target.value })} className="mt-1" /></label>
+                </div>
+              </>
+            )}
+            {activeModal === "preferences" && (
+              <>
+                <label className="block font-bold">Preferred Job Type<Input placeholder="e.g. Full-time / Internship" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Availability to Work<Input placeholder="e.g. 1 Month / Immediate" value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Preferred Location<Input placeholder="e.g. Bengaluru, Hyderabad" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {activeModal === "education" && (
+              <>
+                <label className="block font-bold">Level<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Degree / Course<Input placeholder="e.g. B.Tech / B.E." value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Institute / University<Input placeholder="e.g. KL UNIVERSITY" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Passing Year<Input placeholder="e.g. 2026" value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {activeModal === "skills" && (
+              <label className="block font-bold">Skills (comma-separated)<Input placeholder="e.g. Python, Java, React" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+            )}
+            {activeModal === "languages" && (
+              <>
+                <label className="block font-bold">Language<Input placeholder="e.g. English, Telugu, Hindi" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Proficiency<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {(activeModal === "internships" || activeModal === "employment") && (
+              <>
+                <label className="block font-bold">Role / Designation<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Company<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Period<Input placeholder="e.g. May 2025 – Jul 2025" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Summary / Key Impact<Input value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {activeModal === "projects" && (
+              <>
+                <label className="block font-bold">Project Title<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Role<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Description<textarea className="textarea mt-1" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} /></label>
+              </>
+            )}
+            {activeModal === "summary" && (
+              <label className="block font-bold">Profile Summary<textarea className="textarea mt-1" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} /></label>
+            )}
+            {activeModal === "accomplishment" && (
+              <>
+                <label className="block font-bold">Title / Name<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">URL (optional)<Input placeholder="https://..." value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {activeModal === "exams" && (
+              <>
+                <label className="block font-bold">Exam Name<Input placeholder="e.g. GATE / CAT / GRE" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Score / Percentile<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
+                <label className="block font-bold">Year<Input value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
+              </>
+            )}
+            {activeModal === "achievements" && (
+              <label className="block font-bold">Academic Achievement<Input placeholder="e.g. Dean's List 2025" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
+            )}
+          </div>
+        </Modal>
+      )}
+
+      {toast && (
+        <div className="toast">
+          <CheckCircle2 /> {toast}
+          <Button variant="ghost" onClick={() => setToast("")}>
+            ×
+          </Button>
+        </div>
+      )}
+    </div>
   )
 }

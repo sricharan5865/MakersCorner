@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { useAuth } from "../context/AuthContext"
 import {
   Bot,
   Calendar,
@@ -39,10 +40,6 @@ export interface AgentDefinition {
   triggerEvent: string
   status: "Active" | "Paused" | "Standby"
   autonomyLevel: "Autonomous with guardrails" | "Human approval required" | "Advisory only"
-  executionsToday: number
-  successRate: number
-  avgLatency: string
-  tokensUsedToday: number
   primaryTools: string[]
   icon: typeof Bot
   color: string
@@ -57,10 +54,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Hiring requisition initiated",
     status: "Active",
     autonomyLevel: "Human approval required",
-    executionsToday: 42,
-    successRate: 98.4,
-    avgLatency: "1.2s",
-    tokensUsedToday: 48200,
     primaryTools: ["SalaryBenchmarkDB", "SkillTaxonomyAPI", "JobDescriptionOptimizer", "InternalEquityCheck"],
     icon: Sparkles,
     color: "#6366f1",
@@ -70,13 +63,9 @@ export const autonomousAgents: AgentDefinition[] = [
     name: "Candidate Sourcing Agent",
     category: "Sourcing & Parsing",
     description: "Autonomously searches authorized internal talent pools and external verified networks, surfaces equivalent designations, and builds ranked shortlists with zero demographic bias.",
-    triggerEvent: "Job published to Talent Network",
+    triggerEvent: "Job published to MakersCorner",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 218,
-    successRate: 99.1,
-    avgLatency: "2.4s",
-    tokensUsedToday: 184500,
     primaryTools: ["SemanticVectorSearch", "TaxonomySynonyms", "TalentPoolCrawler", "DPDPConsentValidator"],
     icon: Search,
     color: "#3b82f6",
@@ -89,10 +78,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Resume uploaded or synced",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 1420,
-    successRate: 99.8,
-    avgLatency: "0.8s",
-    tokensUsedToday: 342100,
     primaryTools: ["PdfDocxParser", "SkillEntityExtractor", "DuplicateFingerprint", "CareerTimelineBuilder"],
     icon: FileCheck2,
     color: "#059669",
@@ -105,10 +90,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Candidate pool update",
     status: "Active",
     autonomyLevel: "Human approval required",
-    executionsToday: 684,
-    successRate: 99.6,
-    avgLatency: "1.1s",
-    tokensUsedToday: 124800,
     primaryTools: ["VectorSimilarityEngine", "NoticePeriodCompatibility", "CompensationFitScorer", "ExplainableReportGen"],
     icon: Target,
     color: "#7c3aed",
@@ -121,10 +102,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Recruiter approves shortlist",
     status: "Active",
     autonomyLevel: "Human approval required",
-    executionsToday: 186,
-    successRate: 97.9,
-    avgLatency: "1.4s",
-    tokensUsedToday: 89400,
     primaryTools: ["WhatsAppBusinessAPI", "EmailSequencer", "PersonalizedPitchGen", "OptOutRegistry"],
     icon: Send,
     color: "#d97706",
@@ -137,10 +114,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Candidate accepts outreach invite",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 94,
-    successRate: 98.7,
-    avgLatency: "1.6s",
-    tokensUsedToday: 95400,
     primaryTools: ["InteractiveScreeningDialog", "KnockoutQuestionCheck", "CandidateDossierBuilder", "RecruiterEscalator"],
     icon: MessageSquare,
     color: "#2563eb",
@@ -153,10 +126,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Candidate shortlisted for round",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 68,
-    successRate: 99.3,
-    avgLatency: "1.5s",
-    tokensUsedToday: 74200,
     primaryTools: ["GoogleCalendarAPI", "OutlookCalendarAPI", "QuestionKitGenerator", "ScorecardSynthesizer"],
     icon: Calendar,
     color: "#0891b2",
@@ -169,10 +138,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Pipeline stage change or candidate message",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 412,
-    successRate: 99.9,
-    avgLatency: "0.9s",
-    tokensUsedToday: 62000,
     primaryTools: ["ConsentedNotifier", "PrepGuideDistributor", "FAQKnowledgeBase", "PrivacyPreferenceStore"],
     icon: Users,
     color: "#16a34a",
@@ -185,10 +150,6 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Continuous scheduled daemon (every 15 min)",
     status: "Active",
     autonomyLevel: "Autonomous with guardrails",
-    executionsToday: 96,
-    successRate: 100,
-    avgLatency: "2.1s",
-    tokensUsedToday: 112000,
     primaryTools: ["PipelineWatchdog", "SLABottleneckDetector", "TaskQueueDispatcher", "DailyBriefingCompiler"],
     icon: Workflow,
     color: "#ea580c",
@@ -201,102 +162,84 @@ export const autonomousAgents: AgentDefinition[] = [
     triggerEvent: "Daily midnight & on-demand query",
     status: "Active",
     autonomyLevel: "Advisory only",
-    executionsToday: 18,
-    successRate: 100,
-    avgLatency: "3.2s",
-    tokensUsedToday: 54000,
     primaryTools: ["CohortFunnelAnalyzer", "TimeToFillPredictor", "ChannelROICalculator", "ExecutiveReportGenerator"],
     icon: TrendingUp,
     color: "#4f46e5",
   },
 ]
 
+type AgentRunTelemetry = {
+  summary: {
+    totalRuns: number
+    errorCount: number
+    successRate: number | null
+    avgDurationMs: number | null
+    estimatedTokens: number
+  }
+  byAgent: {
+    agent: string
+    runs: number
+    errors: number
+    avgDurationMs: number
+    estimatedTokens: number
+  }[]
+  runs: {
+    id: string
+    agent: string
+    feature: string
+    status: string
+    durationMs: number
+    estimatedTokens: number
+    actor: string
+    createdAt: string
+  }[]
+}
+
 export function AgentControlCenterPage() {
+  const { token } = useAuth()
   const [agents, setAgents] = useState(autonomousAgents)
+  const [telemetry, setTelemetry] = useState<AgentRunTelemetry | null>(null)
   const [activeTab, setActiveTab] = useState<"registry" | "approvals" | "traces" | "guardrails" | "telemetry">("registry")
   const [selectedAgent, setSelectedAgent] = useState<AgentDefinition | null>(null)
   const [toast, setToast] = useState("")
 
-  // Human approval queue items
-  const [approvals, setApprovals] = useState([
-    {
-      id: "appr-1",
-      agentName: "Candidate Sourcing Agent",
-      role: "Staff Backend Engineer (Indiranagar / Bengaluru)",
-      action: "Send outreach invitations to 24 pre-screened Tier-1 candidates",
-      confidence: 96,
-      details: "Top matches include 18 immediate or 15-day joiners from CRED, Razorpay, and Swiggy with Go & distributed systems experience.",
-      createdAt: "12m ago",
-      status: "Pending",
-      impact: "High",
-    },
-    {
-      id: "appr-2",
-      agentName: "Job Creation Agent",
-      role: "Lead AI Product Designer (Hybrid)",
-      action: "Publish optimized Job Description to India Talent Network & Career Portal",
-      confidence: 94,
-      details: "Benchmarked compensation at ₹32L–₹40L LPA. 4 bias phrases removed; required skills normalized to 6 core competencies.",
-      createdAt: "28m ago",
-      status: "Pending",
-      impact: "Medium",
-    },
-    {
-      id: "appr-3",
-      agentName: "Screening Agent",
-      role: "Enterprise Account Executive (Mumbai)",
-      action: "Advance candidate Vikram Deshmukh directly to Hiring Manager Panel",
-      confidence: 91,
-      details: "Passed all 4 knockout criteria: 6 yrs SaaS B2B sales experience, closed ₹4 Cr quota in FY25, notice period 30 days.",
-      createdAt: "1h ago",
-      status: "Pending",
-      impact: "High",
-    },
-  ])
+  useEffect(() => {
+    if (!token || token.startsWith("demo-local-")) return
+    let active = true
+    void (async () => {
+      try {
+        const res = await fetch("/api/admin/agent-runs?days=1", {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return
+        const data = (await res.json()) as AgentRunTelemetry
+        if (active) setTelemetry(data)
+      } catch {
+        /* telemetry endpoint unavailable: keep placeholders */
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [token])
 
-  // Live execution logs
-  const [executionLogs] = useState([
+  const hasTelemetry = Boolean(telemetry && telemetry.summary.totalRuns > 0)
+  const statsFor = (agentName: string) => telemetry?.byAgent.find((entry) => entry.agent === agentName)
+
+  // Human approval queue items
+  const [approvals, setApprovals] = useState<
     {
-      id: "log-1",
-      agent: "Matching Agent",
-      event: "Job #4028 (Staff Backend Engineer)",
-      step: "Vector similarity search executed across 1,248 candidates. Notice period & salary filter applied. 18 candidates ranked >=90%.",
-      latency: "1.12s",
-      tokens: "3,840",
-      status: "Success",
-      time: "10:18:22",
-    },
-    {
-      id: "log-2",
-      agent: "Resume Intelligence Agent",
-      event: "CV Ingestion: Ananya_Verma_Resume.pdf",
-      step: "Parsed 3 pages. Extracted 14 skills, 3 employment roles, B.Tech IIT Bombay (2020). Duplicate detection check: 0 duplicate hashes.",
-      latency: "0.84s",
-      tokens: "1,920",
-      status: "Success",
-      time: "10:17:54",
-    },
-    {
-      id: "log-3",
-      agent: "Recruitment Coordinator Agent",
-      event: "Pipeline SLA Audit",
-      step: "Scanned 14 pipeline stages. Detected 2 candidates pending feedback in 'Interview Completed' >72 hrs. Dispatched nudge to Interviewer Rohan.",
-      latency: "1.98s",
-      tokens: "4,110",
-      status: "Success",
-      time: "10:15:00",
-    },
-    {
-      id: "log-4",
-      agent: "Candidate Engagement Agent",
-      event: "Interview Reminder: Priya Sharma",
-      step: "Delivered WhatsApp & Google Calendar reminder for Nexora Labs Portfolio Review tomorrow 10:00 AM. Delivered & Read receipt confirmed.",
-      latency: "0.62s",
-      tokens: "850",
-      status: "Success",
-      time: "10:12:18",
-    },
-  ])
+      id: string
+      agentName: string
+      role: string
+      action: string
+      confidence: number
+      details: string
+      createdAt: string
+      status: string
+      impact: string
+    }[]
+  >([])
 
   const toggleAgentStatus = (id: string) => {
     setAgents(agents.map(a => {
@@ -341,7 +284,7 @@ export function AgentControlCenterPage() {
             <ShieldCheck size={15} />
             Approvals Queue ({approvals.length})
           </Button>
-          <Button onClick={() => setToast("All 10 agents synced with latest company knowledge base")}>
+          <Button onClick={() => setToast(`All ${agents.length} agents synced with latest company knowledge base`)}>
             <RefreshCw size={15} /> Sync Knowledge Base
           </Button>
         </div>
@@ -355,18 +298,28 @@ export function AgentControlCenterPage() {
             <strong className="text-2xl font-extrabold text-gray-900">
               {agents.filter(a => a.status === "Active").length} / {agents.length}
             </strong>
-            <span className="text-xs text-emerald-600 font-bold">100% Operational</span>
+            <span className="text-xs text-emerald-600 font-bold">Active</span>
           </div>
-          <small className="text-xs text-gray-500 mt-1 block">Zero unauthorized database writes</small>
+          <small className="text-xs text-gray-500 mt-1 block">
+            High-impact actions require human approval
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-blue-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Executions Today</span>
           <div className="flex items-baseline justify-between mt-1">
-            <strong className="text-2xl font-extrabold text-gray-900">3,150</strong>
-            <span className="text-xs text-blue-600 font-bold">+28% vs yday</span>
+            <strong className="text-2xl font-extrabold text-gray-900">
+              {hasTelemetry ? telemetry!.summary.totalRuns : "—"}
+            </strong>
+            <span className="text-xs text-blue-600 font-bold">
+              {hasTelemetry ? `${telemetry!.summary.successRate ?? 0}% success` : "No telemetry"}
+            </span>
           </div>
-          <small className="text-xs text-gray-500 mt-1 block">Avg latency: 1.42s per task</small>
+          <small className="text-xs text-gray-500 mt-1 block">
+            {hasTelemetry
+              ? `Avg ${((telemetry!.summary.avgDurationMs ?? 0) / 1000).toFixed(1)}s latency · last 24h`
+              : "Run an AI action to start recording executions"}
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
@@ -381,10 +334,16 @@ export function AgentControlCenterPage() {
         <Card className="p-4 border-l-4 border-l-emerald-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Cost & Token Velocity</span>
           <div className="flex items-baseline justify-between mt-1">
-            <strong className="text-2xl font-extrabold text-gray-900">₹842.10</strong>
-            <span className="text-xs text-emerald-700 font-bold">1.18M tokens</span>
+            <strong className="text-2xl font-extrabold text-gray-900">
+              {hasTelemetry ? telemetry!.summary.estimatedTokens.toLocaleString() : "—"}
+            </strong>
+            <span className="text-xs text-emerald-700 font-bold">
+              {hasTelemetry ? "tokens (est.)" : "No telemetry"}
+            </span>
           </div>
-          <small className="text-xs text-gray-500 mt-1 block">Est. 42 recruiter hours saved today</small>
+          <small className="text-xs text-gray-500 mt-1 block">
+            {hasTelemetry ? "Derived from prompt and response length" : "Token usage is not recorded"}
+          </small>
         </Card>
       </div>
 
@@ -392,7 +351,7 @@ export function AgentControlCenterPage() {
       <div className="border-b border-gray-200">
         <nav className="flex gap-6 overflow-x-auto text-sm font-semibold">
           {[
-            { id: "registry", label: "Agent Registry (10 Agents)", icon: Cpu },
+            { id: "registry", label: `Agent Registry (${agents.length})`, icon: Cpu },
             { id: "approvals", label: `Human Approval Queue (${approvals.length})`, icon: ShieldCheck },
             { id: "traces", label: "Live Execution & Tool Traces", icon: Terminal },
             { id: "guardrails", label: "Safety & DPDP Guardrails", icon: Lock },
@@ -429,7 +388,7 @@ export function AgentControlCenterPage() {
             </div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-gray-500">Filter category:</span>
-              <Badge tone="blue">All (10)</Badge>
+              <Badge tone="blue">All ({agents.length})</Badge>
             </div>
           </div>
 
@@ -571,8 +530,9 @@ export function AgentControlCenterPage() {
               <span>live_agent_orchestration_stream.log</span>
             </div>
             <div className="flex items-center gap-3 text-xs">
-              <span className="flex items-center gap-1.5 text-emerald-400 font-mono">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" /> Stream Connected
+              <span className="flex items-center gap-1.5 text-gray-400 font-mono">
+                <span className="w-2 h-2 rounded-full bg-gray-500" />
+                {hasTelemetry ? `${telemetry!.runs.length} recent runs` : "No events recorded"}
               </span>
               <Button
                 variant="ghost"
@@ -584,20 +544,25 @@ export function AgentControlCenterPage() {
             </div>
           </div>
           <div className="divide-y divide-gray-100 font-mono text-xs">
-            {executionLogs.map((log) => (
-              <div key={log.id} className="p-4 hover:bg-gray-50/80 transition flex items-start justify-between gap-4">
+            {!hasTelemetry && (
+              <p className="p-6 text-center font-sans text-xs text-gray-500">
+                No agent executions have been recorded in the last 24 hours.
+              </p>
+            )}
+            {telemetry?.runs.map((run) => (
+              <div key={run.id} className="p-4 hover:bg-gray-50/80 transition flex items-start justify-between gap-4">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2.5">
-                    <span className="text-gray-400">[{log.time}]</span>
-                    <strong className="text-purple-700">{log.agent}</strong>
-                    <span className="text-gray-600">→ {log.event}</span>
-                    <Badge tone="green">{log.status}</Badge>
+                    <span className="text-gray-400">[{new Date(run.createdAt).toLocaleTimeString()}]</span>
+                    <strong className="text-purple-700">{run.agent}</strong>
+                    <span className="text-gray-600">→ {run.feature || "agent run"}</span>
+                    <Badge tone={run.status === "error" ? "red" : "green"}>{run.status}</Badge>
                   </div>
-                  <p className="text-gray-700 font-sans text-xs leading-relaxed">{log.step}</p>
+                  <p className="text-gray-700 font-sans text-xs leading-relaxed">Invoked by {run.actor}</p>
                 </div>
                 <div className="text-right flex-shrink-0 text-gray-500">
-                  <div>⏱️ {log.latency}</div>
-                  <div>⚡ {log.tokens} tokens</div>
+                  <div>⏱️ {(run.durationMs / 1000).toFixed(1)}s</div>
+                  <div>⚡ {run.estimatedTokens.toLocaleString()} tokens (est.)</div>
                 </div>
               </div>
             ))}
@@ -615,10 +580,10 @@ export function AgentControlCenterPage() {
               </div>
               <h3 className="text-lg font-bold">Digital Personal Data Protection (DPDP) Act Compliance</h3>
               <p className="text-xs text-blue-200 mt-1 max-w-2xl">
-                Talent Network autonomously enforces candidate consent boundaries, purposeful data usage, and complete right-to-be-forgotten erasure across all 10 AI agents.
+                MakersCorner enforces candidate consent boundaries, purposeful data usage, and right-to-be-forgotten erasure across all AI agents.
               </p>
             </div>
-            <Badge tone="green">Audit Grade A+</Badge>
+            <Badge tone="green">Policy enforced</Badge>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -666,19 +631,23 @@ export function AgentControlCenterPage() {
             <h3 className="text-base font-bold text-gray-900 mb-2">Model Token Usage & Operational Cost</h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-3">
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-                <span className="text-xs text-gray-500 font-semibold block">Total Tokens Consumed (Today)</span>
-                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">1,187,400</strong>
-                <span className="text-xs text-emerald-600 mt-1 block">Within allocated tenant quota</span>
+                <span className="text-xs text-gray-500 font-semibold block">Total Tokens Consumed (24h)</span>
+                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+                  {hasTelemetry ? telemetry!.summary.estimatedTokens.toLocaleString() : "—"}
+                </strong>
+                <span className="text-xs text-gray-500 mt-1 block">
+                  {hasTelemetry ? `Across ${telemetry!.summary.totalRuns} runs` : "Token usage is not recorded"}
+                </span>
               </div>
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
                 <span className="text-xs text-gray-500 font-semibold block">Incurred Model Cost (INR)</span>
-                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">₹842.10</strong>
-                <span className="text-xs text-gray-500 mt-1 block">₹0.26 avg cost per processed applicant</span>
+                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">—</strong>
+                <span className="text-xs text-gray-500 mt-1 block">Cost telemetry is not recorded</span>
               </div>
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
                 <span className="text-xs text-gray-500 font-semibold block">Recruiter Hours Saved</span>
-                <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">42.5 hrs</strong>
-                <span className="text-xs text-purple-600 mt-1 block">ROI factor: 14.8x cost saving</span>
+                <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">—</strong>
+                <span className="text-xs text-gray-500 mt-1 block">Not measured</span>
               </div>
             </div>
           </Card>
@@ -702,10 +671,27 @@ export function AgentControlCenterPage() {
             <div className="grid grid-cols-2 gap-2 p-3 bg-gray-50 rounded-lg">
               <div>Trigger: <strong>{selectedAgent.triggerEvent}</strong></div>
               <div>Autonomy: <strong>{selectedAgent.autonomyLevel}</strong></div>
-              <div>Executions Today: <strong>{selectedAgent.executionsToday}</strong></div>
-              <div>Success Rate: <strong>{selectedAgent.successRate}%</strong></div>
-              <div>Avg Latency: <strong>{selectedAgent.avgLatency}</strong></div>
-              <div>Tokens: <strong>{selectedAgent.tokensUsedToday.toLocaleString()}</strong></div>
+              <div>Status: <strong>{selectedAgent.status}</strong></div>
+              <div>
+                Executions (24h):{" "}
+                <strong>{statsFor(selectedAgent.name)?.runs ?? "No telemetry"}</strong>
+              </div>
+              <div>
+                Avg latency:{" "}
+                <strong>
+                  {statsFor(selectedAgent.name)
+                    ? `${((statsFor(selectedAgent.name)!.avgDurationMs) / 1000).toFixed(1)}s`
+                    : "—"}
+                </strong>
+              </div>
+              <div>
+                Tokens (est.):{" "}
+                <strong>
+                  {statsFor(selectedAgent.name)
+                    ? statsFor(selectedAgent.name)!.estimatedTokens.toLocaleString()
+                    : "—"}
+                </strong>
+              </div>
             </div>
             <div>
               <strong className="block mb-1">Permitted Tool Interfaces:</strong>

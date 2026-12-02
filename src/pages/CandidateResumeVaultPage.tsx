@@ -1,5 +1,7 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router"
+import { useAppState, type ResumeVersion } from "../context/AppStateContext"
+import { useAuth } from "../context/AuthContext"
 import {
   CheckCircle2,
   Copy,
@@ -24,147 +26,302 @@ import {
   Select,
 } from "../components/ui"
 
-export interface ResumeVersion {
-  id: string
-  title: string
-  fileName: string
-  targetRole: string
-  targetDomain: string
-  atsScore: number
-  isDefault: boolean
-  lastUpdated: string
-  fileSize: string
-  downloadsCount: number
-  primarySkills: string[]
-  summary: string
-  tailoredCompany?: string
-}
-
-export const initialResumeVersions: ResumeVersion[] = [
-  {
-    id: "cv-ver-1",
-    title: "Fintech & Design Systems Lead (Primary)",
-    fileName: "Priya_Sharma_Product_Design_Lead_2026.pdf",
-    targetRole: "Senior / Staff Product Designer",
-    targetDomain: "Fintech, Payment Infrastructure & SaaS",
-    atsScore: 96,
-    isDefault: true,
-    lastUpdated: "Yesterday",
-    fileSize: "1.4 MB",
-    downloadsCount: 14,
-    primarySkills: ["Figma Variables", "Design Tokens", "Fintech Compliance", "Cross-Squad Handoff", "User Research"],
-    summary: "Senior Product Designer with 7+ years of experience leading cross-functional token architecture and merchant checkout flows at Razorpay and Swiggy. Drove 24% onboarding activation lift.",
-  },
-  {
-    id: "cv-ver-2",
-    title: "AI Interaction & Agentic UX Architect",
-    fileName: "Priya_Sharma_Agentic_AI_UX_Architect.pdf",
-    targetRole: "Staff AI Product Designer",
-    targetDomain: "Generative AI, AI Agents & Next-Gen Developer Platforms",
-    atsScore: 92,
-    isDefault: false,
-    lastUpdated: "3 days ago",
-    fileSize: "1.6 MB",
-    downloadsCount: 8,
-    primarySkills: ["Agentic UX", "Multi-modal Interfaces", "AI Explainability", "Human-in-the-loop", "Prompt Prototyping"],
-    summary: "Specialized in designing transparent AI agent interactions, multi-step conversational reasoning transparency cards, and ergonomic human-in-the-loop fallback controls.",
-  },
-  {
-    id: "cv-ver-3",
-    title: "Founding Designer & High-Equity B2B",
-    fileName: "Priya_Sharma_Enterprise_SaaS_Founding_Designer.pdf",
-    targetRole: "Founding Product Designer / Head of Design",
-    targetDomain: "Early-Stage B2B Startups & Zero-to-One Growth",
-    atsScore: 89,
-    isDefault: false,
-    lastUpdated: "1 week ago",
-    fileSize: "1.2 MB",
-    downloadsCount: 5,
-    primarySkills: ["Zero-to-One Design", "Brand Systems", "Growth Hacking", "Design Systems Governance", "HTML/CSS/Tailwind"],
-    summary: "Proven track record taking complex transactional enterprise products from zero to product-market fit. Hands-on with frontend styling and rapid iterative prototype testing.",
-  },
-]
+export type { ResumeVersion }
 
 export function CandidateResumeVaultPage() {
   const navigate = useNavigate()
-  const [versions, setVersions] = useState<ResumeVersion[]>(initialResumeVersions)
+  const {
+    resumeVersions: versions,
+    setResumeVersions: setVersions,
+    candidateProfile,
+    jobsList,
+  } = useAppState()
+  const { token } = useAuth()
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [selectedFileName, setSelectedFileName] = useState("")
+  const [selectedFileSize, setSelectedFileSize] = useState("")
   const [selectedPreviewCv, setSelectedPreviewCv] = useState<ResumeVersion | null>(null)
   const [tailorModalCv, setTailorModalCv] = useState<ResumeVersion | null>(null)
   const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [newCvTitle, setNewCvTitle] = useState("")
   const [newCvTarget, setNewCvTarget] = useState("")
-  const [tailorTargetRole, setTailorTargetRole] = useState("Staff Product Designer at CRED")
+  const [tailorTargetRole, setTailorTargetRole] = useState("")
   const [toast, setToast] = useState("")
+  const tailorJobs = jobsList.filter((job) => job.status === "Active")
 
-  const setDefaultVersion = (id: string) => {
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(""), 4500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const hasApiToken = Boolean(token && !token.startsWith("demo-local-"))
+
+  const setDefaultVersion = async (id: string) => {
+    const previousVersions = versions
     setVersions(versions.map((v) => ({ ...v, isDefault: v.id === id })))
     const target = versions.find((v) => v.id === id)
+
+    if (hasApiToken && !id.startsWith("cv-ver-")) {
+      try {
+        const res = await fetch(`/api/resumes/${encodeURIComponent(id)}/default`, {
+          method: "PATCH",
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) {
+          setVersions(previousVersions)
+          setToast("Failed to update default resume on server.")
+          return
+        }
+      } catch {
+        setVersions(previousVersions)
+        setToast("Network error while updating default resume.")
+        return
+      }
+    }
     setToast(`Set "${target?.title}" as your primary default CV for 1-click applications!`)
   }
 
   const duplicateVersion = (cv: ResumeVersion) => {
+    const persistedCount = versions.filter((v) => !v.id.startsWith("cv-ver-")).length
+    if (persistedCount >= 5) {
+      setToast("Vault limit reached (5 of 5 versions). Delete an older version before duplicating.")
+      return
+    }
     const newVersion: ResumeVersion = {
       ...cv,
       id: `cv-ver-${Date.now()}`,
       title: `${cv.title} (Copy)`,
-      fileName: cv.fileName.replace(".pdf", "_copy.pdf"),
+      fileName: cv.fileName.replace(/(\.[^.]+)?$/, "_copy$1"),
       isDefault: false,
-      lastUpdated: "Just now",
+      lastUpdated: "Local Draft",
       downloadsCount: 0,
     }
     setVersions([...versions, newVersion])
-    setToast(`Duplicated CV version into "${newVersion.title}"`)
+    setToast(`Created local draft "${newVersion.title}" (upload a file to persist to server)`)
   }
 
-  const deleteVersion = (id: string) => {
+  const downloadResumeFile = async (cv: ResumeVersion) => {
+    if (hasApiToken && !cv.id.startsWith("cv-ver-")) {
+      try {
+        const res = await fetch(`/api/resumes/${encodeURIComponent(cv.id)}/download`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (res.ok) {
+          const blob = await res.blob()
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement("a")
+          a.href = url
+          a.download = cv.fileName || `${cv.title}.pdf`
+          document.body.appendChild(a)
+          a.click()
+          a.remove()
+          URL.revokeObjectURL(url)
+          setToast(`Downloaded ${cv.fileName} to your device.`)
+          return
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    const content = `${cv.title}\nTarget Role: ${cv.targetRole}\nSkills: ${cv.primarySkills.join(", ")}\n\nSummary:\n${cv.summary}\n`
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = cv.fileName.replace(/\.[^.]+$/i, ".txt") || `${cv.title}.txt`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    setToast(`Downloaded ${cv.title}.txt summary to your device.`)
+  }
+
+  const deleteVersion = async (id: string) => {
     if (versions.length <= 1) {
-      setToast("Cannot delete the only resume in your vault. Keep at least 1 verified version.")
+      setToast("Cannot delete the only resume in your vault. Keep at least 1 version.")
       return
     }
+    const previousVersions = versions
     const target = versions.find((v) => v.id === id)
     setVersions(versions.filter((v) => v.id !== id))
+
+    if (hasApiToken && !id.startsWith("cv-ver-")) {
+      try {
+        const res = await fetch(`/api/resumes/${encodeURIComponent(id)}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) {
+          setVersions(previousVersions)
+          const err = (await res.json().catch(() => ({}))) as { error?: string }
+          setToast(err.error || "Failed to delete resume on server.")
+          return
+        }
+      } catch {
+        setVersions(previousVersions)
+        setToast("Network error while deleting resume.")
+        return
+      }
+    }
     setToast(`Deleted CV version "${target?.title}"`)
   }
 
-  const handleUploadNew = (e: React.FormEvent) => {
+  const handleUploadNew = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!newCvTitle.trim()) return
-    const newVer: ResumeVersion = {
-      id: `cv-ver-${Date.now()}`,
-      title: newCvTitle.trim(),
-      fileName: `Priya_Sharma_${newCvTitle.replace(/\s+/g, "_")}.pdf`,
-      targetRole: newCvTarget || "Product Designer",
-      targetDomain: "General Technology & Design",
-      atsScore: 90,
-      isDefault: false,
-      lastUpdated: "Just now",
-      fileSize: "1.3 MB",
-      downloadsCount: 0,
-      primarySkills: ["Figma", "Design Systems", "Prototyping", "User Research"],
-      summary: "Newly generated CV draft optimized for specific company target requirements.",
+    if (!selectedFile) {
+      setToast("Please select a .pdf, .doc, or .docx file to upload.")
+      return
     }
-    setVersions([...versions, newVer])
+    if (selectedFile.size > 5 * 1024 * 1024) {
+      setToast("File exceeds 5 MB limit. Please choose a smaller file.")
+      return
+    }
+    const persistedCount = versions.filter((v) => !v.id.startsWith("cv-ver-")).length
+    if (persistedCount >= 5) {
+      setToast("Vault limit reached (5 of 5 versions). Delete a version before uploading a new one.")
+      setUploadModalOpen(false)
+      return
+    }
+
+    const trimmedTitle = newCvTitle.trim()
+    const trimmedTarget = newCvTarget.trim() || "General"
+    const tempId = `cv-ver-${Date.now()}`
+    const fileToUpload = selectedFile
+
+    const newVer: ResumeVersion = {
+      id: tempId,
+      title: trimmedTitle,
+      fileName: selectedFileName || `${trimmedTitle.replace(/\s+/g, "_")}.pdf`,
+      targetRole: trimmedTarget,
+      targetDomain: "General",
+      atsScore: 0,
+      isDefault: versions.length === 0,
+      lastUpdated: "Just now",
+      fileSize: selectedFileSize || "0 KB",
+      downloadsCount: 0,
+      primarySkills: [],
+      summary: "Uploaded CV version.",
+    }
+
+    const previousVersions = versions
+    const nextVersions = [...versions, newVer]
+
+    if (hasApiToken) {
+      try {
+        const formData = new FormData()
+        formData.append("title", trimmedTitle)
+        formData.append("targetRole", trimmedTarget)
+        if (fileToUpload) {
+          formData.append("file", fileToUpload)
+        }
+
+        const res = await fetch("/api/resumes/upload", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        })
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+          setToast(errBody.error || `Upload failed (HTTP ${res.status})`)
+          return
+        }
+        const data = (await res.json()) as {
+          resume?: {
+            id: string
+            fileName?: string
+            fileSize?: string
+            isDefault?: boolean
+            atsScore?: number
+            primarySkills?: string[]
+            targetRole?: string
+          }
+          parsed?: {
+            skills?: string[]
+            summary?: string
+            atsScore?: number
+          }
+        }
+        const syncedVer: ResumeVersion = data.resume?.id
+          ? {
+              ...newVer,
+              id: data.resume.id,
+              fileName: data.resume.fileName || newVer.fileName,
+              fileSize: data.resume.fileSize || newVer.fileSize,
+              targetRole: data.resume.targetRole || newVer.targetRole,
+              isDefault: Boolean(data.resume.isDefault),
+              atsScore: data.resume.atsScore ?? data.parsed?.atsScore ?? 0,
+              primarySkills: data.resume.primarySkills || data.parsed?.skills || [],
+              summary: data.parsed?.summary || newVer.summary,
+            }
+          : newVer
+        setVersions([...previousVersions, syncedVer])
+      } catch {
+        setToast("Network error while uploading resume.")
+        return
+      }
+    } else {
+      setVersions(nextVersions)
+    }
+
     setNewCvTitle("")
     setNewCvTarget("")
+    setSelectedFile(null)
+    setSelectedFileName("")
+    setSelectedFileSize("")
     setUploadModalOpen(false)
     setToast(`Successfully added "${newVer.title}" to your CV Vault!`)
   }
 
-  const handleTailorSubmit = () => {
+  const handleTailorSubmit = async () => {
     if (!tailorModalCv) return
+    const target = tailorModalCv
+    if (!hasApiToken) {
+      setToast("Sign in again to use AI tailoring.")
+      return
+    }
+    let aiSuggestion = ""
+    try {
+      const res = await fetch("/api/ai/career-assistant", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          prompt: `Suggest concise resume tailoring points for "${target.title}" targeting ${tailorTargetRole}.`,
+          role: tailorTargetRole,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        text?: string
+        error?: string
+        detail?: string
+      }
+      if (!res.ok || !data.text) {
+        setToast([data.error || "AI tailoring failed.", data.detail].filter(Boolean).join(" "))
+        return
+      }
+      aiSuggestion = data.text
+    } catch {
+      setToast("Network error while requesting AI tailoring.")
+      return
+    }
     const updated = versions.map((v) =>
-      v.id === tailorModalCv.id
+      v.id === target.id
         ? {
             ...v,
-            atsScore: 98,
             tailoredCompany: tailorTargetRole,
-            lastUpdated: "Just now (AI Tailored)",
+            summary: aiSuggestion || v.summary,
+            lastUpdated: "Just now (Tailored)",
           }
         : v,
     )
     setVersions(updated)
     setTailorModalCv(null)
-    setToast(`AI dynamically tailored CV keywords for ${tailorTargetRole}! ATS Score lifted to 98%.`)
+    setToast(`Updated tailoring target to ${tailorTargetRole}.`)
   }
 
   return (
@@ -203,7 +360,9 @@ export function CandidateResumeVaultPage() {
           <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
             {versions.length} of 5
           </strong>
-          <small className="text-xs text-blue-600 font-bold mt-1 block">3 Active Tailored Profiles</small>
+          <small className="text-xs text-blue-600 font-bold mt-1 block">
+            {versions.filter((v) => Boolean(v.tailoredCompany)).length} Tailored Profiles
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
@@ -211,7 +370,7 @@ export function CandidateResumeVaultPage() {
             Default Application CV
           </span>
           <strong className="text-sm font-bold text-gray-900 mt-1.5 block truncate">
-            {versions.find((v) => v.isDefault)?.title}
+            {versions.find((v) => v.isDefault)?.title || "None selected"}
           </strong>
           <small className="text-xs text-emerald-700 font-bold mt-1 block">Applied to 1-Click jobs</small>
         </Card>
@@ -221,9 +380,11 @@ export function CandidateResumeVaultPage() {
             Highest ATS Match Score
           </span>
           <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">
-            {Math.max(...versions.map((v) => v.atsScore))}%
+            {versions.length > 0 ? Math.max(...versions.map((v) => v.atsScore)) : 0}%
           </strong>
-          <small className="text-xs text-purple-600 font-medium mt-1 block">Top 2% candidate tier</small>
+          <small className="text-xs text-purple-600 font-medium mt-1 block">
+            {versions.length > 0 ? "Across uploaded versions" : "Upload a CV to score"}
+          </small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
@@ -233,7 +394,7 @@ export function CandidateResumeVaultPage() {
           <strong className="text-2xl font-extrabold text-amber-700 mt-1 block">
             {versions.reduce((acc, v) => acc + v.downloadsCount, 0)} Downloads
           </strong>
-          <small className="text-xs text-gray-500 mt-1 block">Swiggy, Zepto & CRED verified</small>
+          <small className="text-xs text-gray-500 mt-1 block">Tracked across applications</small>
         </Card>
       </div>
 
@@ -338,23 +499,21 @@ export function CandidateResumeVaultPage() {
                   >
                     <Copy size={13} /> Duplicate
                   </Button>
-                  {!cv.isDefault && (
-                    <Button
-                      variant="ghost"
-                      className="h-8 text-xs px-2 text-red-600 hover:text-red-800"
-                      onClick={() => deleteVersion(cv.id)}
-                      aria-label="Delete resume version"
-                    >
-                      <Trash2 size={13} />
-                    </Button>
-                  )}
+                  <Button
+                    variant="ghost"
+                    className="h-8 text-xs px-2 text-red-600 hover:text-red-800"
+                    onClick={() => void deleteVersion(cv.id)}
+                    aria-label="Delete resume version"
+                  >
+                    <Trash2 size={13} />
+                  </Button>
                 </div>
 
                 <div className="flex items-center gap-2">
                   <Button
                     variant="secondary"
                     className="h-8 text-xs px-3"
-                    onClick={() => setToast(`Downloaded ${cv.fileName} to your device.`)}
+                    onClick={() => void downloadResumeFile(cv)}
                   >
                     <Download size={13} /> Download PDF
                   </Button>
@@ -384,7 +543,7 @@ export function CandidateResumeVaultPage() {
                 <Button variant="secondary" onClick={() => setSelectedPreviewCv(null)}>
                   Close
                 </Button>
-                <Button onClick={() => setToast(`Downloaded ${selectedPreviewCv.fileName}`)}>
+                <Button onClick={() => void downloadResumeFile(selectedPreviewCv)}>
                   <Download size={14} /> Download PDF
                 </Button>
               </div>
@@ -393,9 +552,9 @@ export function CandidateResumeVaultPage() {
         >
           <div className="space-y-4 text-xs text-gray-700 bg-white p-5 border border-gray-200 rounded-xl shadow-xs">
             <div className="border-b border-gray-200 pb-3">
-              <h2 className="text-lg font-extrabold text-gray-900">Priya Sharma</h2>
+              <h2 className="text-lg font-extrabold text-gray-900">{selectedPreviewCv.title}</h2>
               <p className="text-gray-600 font-semibold">{selectedPreviewCv.targetRole}</p>
-              <p className="text-gray-400 mt-0.5">Bengaluru, India · priya.sharma@gmail.com · +91 98765 43210</p>
+              <p className="text-gray-400 mt-0.5">{selectedPreviewCv.fileName} · {selectedPreviewCv.fileSize}</p>
             </div>
 
             <div>
@@ -420,18 +579,25 @@ export function CandidateResumeVaultPage() {
               <strong className="text-gray-900 block font-bold uppercase tracking-wider text-[11px]">
                 Experience Highlights
               </strong>
-              <div className="p-3 bg-gray-50 rounded-lg border border-gray-100">
-                <div className="flex justify-between font-bold text-gray-800">
-                  <span>Razorpay · Senior Product Designer</span>
-                  <span>2022 – Present</span>
+              {candidateProfile.experience.length === 0 && (
+                <p className="text-gray-500">
+                  Add your work experience in your profile to see it here.
+                </p>
+              )}
+              {candidateProfile.experience.map((exp) => (
+                <div
+                  key={`${exp.company}-${exp.role}`}
+                  className="p-3 bg-gray-50 rounded-lg border border-gray-100"
+                >
+                  <div className="flex justify-between font-bold text-gray-800">
+                    <span>
+                      {exp.company} · {exp.role}
+                    </span>
+                    <span>{exp.period}</span>
+                  </div>
+                  <p className="text-gray-600 mt-1">{exp.impact}</p>
                 </div>
-                <p className="text-gray-600 mt-1">
-                  • Led merchant onboarding revamp resulting in 24% activation lift across 120,000+ business accounts.
-                </p>
-                <p className="text-gray-600 mt-0.5">
-                  • Architected multi-brand design token library synced directly with React and Tailwind CSS codebase.
-                </p>
-              </div>
+              ))}
             </div>
           </div>
         </Modal>
@@ -456,7 +622,7 @@ export function CandidateResumeVaultPage() {
         >
           <div className="space-y-4 text-xs text-gray-700">
             <p>
-              The AI Resume Tailoring Agent will analyze the target job requisition requirements and automatically optimize your bullet points and technical keywords to score 95%+ in recruiter ATS parsers.
+              The Resume Tailoring helper reviews the target job requirements and suggests keyword and bullet-point changes that improve alignment with recruiter ATS parsers.
             </p>
 
             <label className="font-bold text-gray-800 block">
@@ -466,23 +632,30 @@ export function CandidateResumeVaultPage() {
                 onChange={(e) => setTailorTargetRole(e.target.value)}
                 className="mt-1"
               >
-                <option>Staff Product Designer at CRED (Indiranagar)</option>
-                <option>Senior Product Designer at Nexora Labs (Bengaluru)</option>
-                <option>Principal Design Architect at Swiggy (Koramangala)</option>
-                <option>Founding Designer at Zepto (Mumbai)</option>
+                {tailorJobs.length === 0 ? (
+                  <option value="">No live roles available</option>
+                ) : (
+                  tailorJobs.map((job) => (
+                    <option
+                      key={job.id}
+                      value={`${job.title} at ${job.company}`}
+                    >
+                      {job.title} at {job.company} ({job.location})
+                    </option>
+                  ))
+                )}
               </Select>
             </label>
 
             <div className="p-3 bg-purple-50/70 border border-purple-200 rounded-xl space-y-2">
               <div className="flex items-center gap-1.5 font-bold text-purple-900">
                 <Sparkles size={13} className="text-purple-600" />
-                <span>Simulated Match Lift:</span>
+                <span>AI Tailoring Target</span>
               </div>
               <div className="flex items-center justify-between">
-                <span>Current ATS Match: <strong>{tailorModalCv.atsScore}%</strong></span>
-                <span className="text-emerald-700 font-bold">Predicted Lift: <strong>98% (+6%)</strong></span>
+                <span>Current ATS Score: <strong>{tailorModalCv.atsScore}%</strong></span>
+                <span className="text-purple-700 font-bold">Target: <strong>{tailorTargetRole}</strong></span>
               </div>
-              <Progress value={98} tone="purple" />
             </div>
           </div>
         </Modal>
@@ -499,13 +672,13 @@ export function CandidateResumeVaultPage() {
               <Button variant="secondary" onClick={() => setUploadModalOpen(false)}>
                 Cancel
               </Button>
-              <Button onClick={handleUploadNew}>
+              <Button type="submit" form="upload-cv-form">
                 <FilePlus size={14} /> Create CV Version
               </Button>
             </>
           }
         >
-          <form onSubmit={handleUploadNew} className="space-y-4 text-xs text-gray-700">
+          <form id="upload-cv-form" onSubmit={handleUploadNew} className="space-y-4 text-xs text-gray-700">
             <label className="font-bold text-gray-800 block">
               Version Label / Purpose
               <Input
@@ -527,10 +700,38 @@ export function CandidateResumeVaultPage() {
               />
             </label>
 
-            <div className="p-4 border-2 border-dashed border-gray-300 rounded-xl text-center bg-gray-50/60 hover:bg-gray-50 cursor-pointer">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.doc,.docx"
+              className="hidden"
+              onChange={(ev) => {
+                const file = ev.target.files?.[0]
+                if (!file) return
+                if (file.size > 5 * 1024 * 1024) {
+                  setToast("File exceeds 5 MB limit. Please choose a smaller file.")
+                  ev.target.value = ""
+                  return
+                }
+                setSelectedFile(file)
+                setSelectedFileName(file.name)
+                setSelectedFileSize(`${Math.max(0.1, file.size / (1024 * 1024)).toFixed(1)} MB`)
+                if (!newCvTitle.trim()) {
+                  setNewCvTitle(file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "))
+                }
+              }}
+            />
+            <div
+              onClick={() => fileInputRef.current?.click()}
+              className="p-4 border-2 border-dashed border-gray-300 rounded-xl text-center bg-gray-50/60 hover:bg-gray-50 cursor-pointer"
+            >
               <FileUp size={28} className="text-blue-600 mx-auto mb-2" />
-              <strong className="block text-gray-800">Upload PDF or DOCX Document</strong>
-              <small className="text-gray-500">Max file size 5MB · Structured ATS compliant</small>
+              <strong className="block text-gray-800">
+                {selectedFileName ? `Selected: ${selectedFileName}` : "Upload PDF or DOCX Document"}
+              </strong>
+              <small className="text-gray-500">
+                {selectedFileSize ? `Size: ${selectedFileSize} · Ready to import` : "Max file size 5MB · Structured ATS compliant"}
+              </small>
             </div>
           </form>
         </Modal>

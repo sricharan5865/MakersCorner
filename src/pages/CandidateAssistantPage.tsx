@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
 import {
   Bot,
@@ -15,75 +15,120 @@ import {
   Card,
   Input,
 } from "../components/ui"
+import { useAuth } from "../context/AuthContext"
+import { useAppState } from "../context/AppStateContext"
 
 interface ChatMessage {
   id: string
   sender: "candidate" | "ai"
   text: string
   time: string
-  suggestedAction?: string
 }
 
 export function CandidateAssistantPage() {
   const navigate = useNavigate()
-  const [messages, setMessages] = useState<ChatMessage[]>([
+  const { user, token } = useAuth()
+  const { candidateProfile, jobsList } = useAppState()
+  const liveSalaries = jobsList
+    .filter((job) => job.status === "Active" && job.salary)
+    .slice(0, 3)
+    .map((job) => ({ id: job.id, company: job.company, salary: job.salary }))
+  const firstName = (user?.fullName || "there").trim().split(/\s+/)[0]
+  const roleContext = candidateProfile.headline || "Candidate"
+  const welcomeMessages = (): ChatMessage[] => [
     {
       id: "m-1",
       sender: "ai",
-      text: "Hello Priya! I am your AI Career Copilot. I've analyzed your verified profile at Razorpay against 140+ Senior & Staff Design roles in Bengaluru. How can I assist your career progression today?",
-      time: "10:00 AM",
-      suggestedAction: "Run salary benchmark report",
+      text: `Hello ${firstName}! I am your AI Career Copilot. Ask me to benchmark your salary, prepare for a specific company, or rehearse interview answers. How can I assist your career progression today?`,
+      time: "Just now",
     },
-    {
-      id: "m-2",
-      sender: "candidate",
-      text: "What compensation should I counter CRED with for the Staff Product Designer offer?",
-      time: "10:02 AM",
-    },
-    {
-      id: "m-3",
-      sender: "ai",
-      text: "Based on validated market data for Senior/Staff Design talent with 7+ years in Bengaluru, the median is ₹34.5 LPA and the 90th percentile is ₹44.0 LPA. Since you bring specialized multi-brand token system experience, I recommend countering with ₹38L CTC (₹30L fixed base + ₹8L performance ESOPs). Would you like me to draft the negotiation email?",
-      time: "10:02 AM",
-      suggestedAction: "Draft Counter-Offer Pitch",
-    },
-  ])
+  ]
+  const [messages, setMessages] = useState<ChatMessage[]>(welcomeMessages)
   const [inputText, setInputText] = useState("")
   const [isTyping, setIsTyping] = useState(false)
   const [toast, setToast] = useState("")
+  const [aiStatus, setAiStatus] = useState<{ configured: boolean; provider: string } | null>(null)
+
+  useEffect(() => {
+    if (!token) return
+    void fetch("/api/ai/status", { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { configured?: boolean; provider?: string } | null) => {
+        if (!data) return
+        setAiStatus({ configured: Boolean(data.configured), provider: data.provider || "none" })
+      })
+      .catch(() => undefined)
+  }, [token])
+
+  const canConfigureAi = user?.role !== "CANDIDATE"
 
   const quickPrompts = [
-    "How to answer: Tell me about a time metrics clashed with design?",
-    "Simulate 5 tough behavioral interview questions for Nexora Labs",
-    "Analyze skill gaps between my CV and Staff Designer benchmarks",
-    "Generate a 60-second elevator pitch for tomorrow's portfolio review",
+    `How should I position my ${candidateProfile.skills[0] || "core"} experience in interviews?`,
+    `Simulate 5 tough behavioral interview questions for ${roleContext}`,
+    `Analyze skill gaps for ${roleContext} in ${candidateProfile.city || "India"}`,
+    `Generate a 60-second elevator pitch for ${roleContext}`,
   ]
 
-  const handleSend = (textToSend?: string) => {
-    const text = textToSend || inputText
-    if (!text.trim()) return
+  const handleSend = async (textToSend?: string) => {
+    const text = (textToSend || inputText).trim()
+    if (!text) return
 
     const newMsg: ChatMessage = {
       id: `msg-${Date.now()}`,
       sender: "candidate",
-      text: text.trim(),
+      text,
       time: "Just now",
     }
     setMessages((prev) => [...prev, newMsg])
     setInputText("")
     setIsTyping(true)
 
-    setTimeout(() => {
+    try {
+      const res = await fetch("/api/ai/career-assistant", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ prompt: text, role: roleContext }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        text?: string
+        error?: string
+        detail?: string
+        provider?: string
+      }
+      if (!res.ok || !data.text) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `ai-${Date.now()}`,
+            sender: "ai",
+            text: [data.error || "AI Career Assistant is currently unavailable.", data.detail]
+              .filter(Boolean)
+              .join("\n\n"),
+            time: "Just now",
+          },
+        ])
+        return
+      }
+      setMessages((prev) => [
+        ...prev,
+        { id: `ai-${Date.now()}`, sender: "ai", text: data.text!, time: "Just now" },
+      ])
+    } catch {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `ai-${Date.now()}`,
+          sender: "ai",
+          text: "Unable to reach the AI assistant endpoint right now.",
+          time: "Just now",
+        },
+      ])
+    } finally {
       setIsTyping(false)
-      const aiReply: ChatMessage = {
-        id: `ai-${Date.now()}`,
-        sender: "ai",
-        text: `Here is the AI strategy for: "${text.slice(0, 40)}...": Structure your response using the STAR framework. Start by stating the business objective, outline 2 trade-offs you evaluated, and conclude with the concrete metric lift (e.g. 24% activation lift). Keep answers under 90 seconds.`,
-        time: "Just now",
-        suggestedAction: "Copy talking points",
-      };
-      setMessages((prev) => [...prev, aiReply])
-    }, 800)
+    }
   }
 
   return (
@@ -94,13 +139,13 @@ export function CandidateAssistantPage() {
           <div className="flex items-center gap-2">
             <span className="eyebrow text-purple-700">AI Career Intelligence</span>
             <Badge tone="purple">Autonomous Career Copilot</Badge>
-            <Badge tone="green">Trained on Top Indian Tech Roles</Badge>
+            <Badge tone="green">Context-aware coaching</Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
             Career Assistant & AI Mock Studio
           </h1>
           <p className="text-sm text-gray-600 mt-1 max-w-2xl">
-            Get instant interview coaching, simulate difficult hiring panel questions, benchmark your salary against Bengaluru tech hubs, and practice elevator pitches.
+            Get instant interview coaching, simulate difficult hiring panel questions, and practice your elevator pitch.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -116,7 +161,26 @@ export function CandidateAssistantPage() {
       {/* Main Chat & Sidebar Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Chat Area (8 Cols) */}
-        <div className="lg:col-span-8">
+        <div className="lg:col-span-8 space-y-3">
+          {aiStatus && !aiStatus.configured && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2">
+              <div>
+                <strong className="font-bold">No AI provider is connected.</strong> The
+                assistant has no model to answer with, so it will report the connection problem
+                instead of inventing a reply. Connect Gemini, OpenAI, Claude or a local Ollama
+                model under Settings → AI Provider &amp; API Keys.
+              </div>
+              {canConfigureAi && (
+                <Button
+                  variant="secondary"
+                  className="h-8 text-xs"
+                  onClick={() => navigate("/employer/settings")}
+                >
+                  Open AI settings
+                </Button>
+              )}
+            </div>
+          )}
           <Card className="flex flex-col h-[600px] p-0 overflow-hidden shadow-sm">
             {/* Chat Header */}
             <div className="p-4 bg-gradient-to-r from-purple-50 via-indigo-50 to-white border-b border-gray-200 flex items-center justify-between">
@@ -126,9 +190,16 @@ export function CandidateAssistantPage() {
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-gray-900">Career Assistant Engine</h3>
-                  <span className="text-[11px] text-emerald-600 font-semibold flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" /> Ready & Context-Aware
-                  </span>
+                  {aiStatus && !aiStatus.configured ? (
+                    <span className="text-[11px] text-amber-700 font-semibold flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-amber-500" /> No AI provider connected
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-emerald-600 font-semibold flex items-center gap-1">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />{" "}
+                      {aiStatus ? `Ready · ${aiStatus.provider}` : "Checking AI connection..."}
+                    </span>
+                  )}
                 </div>
               </div>
               <Button
@@ -157,20 +228,23 @@ export function CandidateAssistantPage() {
                         : "bg-white text-gray-800 border border-gray-200/90 rounded-bl-xs shadow-xs"
                     }`}
                   >
-                    <p>{m.text}</p>
+                    <p className="whitespace-pre-wrap">{m.text}</p>
                     <div
                       className={`flex items-center justify-between mt-2 pt-2 border-t ${
                         m.sender === "candidate" ? "border-blue-500 text-blue-200" : "border-gray-100 text-gray-400"
                       } text-[10px]`}
                     >
                       <span>{m.time}</span>
-                      {m.suggestedAction && (
+                      {m.sender === "ai" && (
                         <button
                           type="button"
                           className="font-bold text-purple-700 hover:underline cursor-pointer"
-                          onClick={() => setToast(`Executed: ${m.suggestedAction}`)}
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(m.text)
+                            setToast("Reply copied to clipboard")
+                          }}
                         >
-                          ⚡ {m.suggestedAction}
+                          Copy reply
                         </button>
                       )}
                     </div>
@@ -226,22 +300,23 @@ export function CandidateAssistantPage() {
         <div className="lg:col-span-4 space-y-4">
           <Card className="p-4 space-y-3">
             <span className="eyebrow text-purple-700">Interview Simulation Drill</span>
-            <h4 className="font-bold text-sm text-gray-900">Nexora Labs Portfolio Defense</h4>
+            <h4 className="font-bold text-sm text-gray-900">Portfolio defense practice</h4>
             <p className="text-xs text-gray-600 leading-relaxed">
-              Tomorrow's panel focuses heavily on cross-functional token architecture and measurable conversion outcomes.
+              Rehearse presenting one project end to end, the way a hiring panel would
+              probe it.
             </p>
             <div className="p-3 bg-purple-50 rounded-xl border border-purple-200 text-xs space-y-2">
               <strong className="text-purple-900 block font-bold">Recommended Talking Points:</strong>
               <div className="space-y-1 text-gray-700">
-                <div>• Start with the 24% merchant activation metric</div>
-                <div>• Explain semantic token abstraction tiers</div>
-                <div>• Highlight CI automated PR linting rules</div>
+                <div>• Open with the outcome you delivered and how you measured it</div>
+                <div>• Explain the trade-offs behind your key decisions</div>
+                <div>• Close with what you would do differently next time</div>
               </div>
             </div>
             <Button
               className="w-full text-xs h-9 bg-purple-600 hover:bg-purple-700 text-white"
               onClick={() => {
-                handleSend("Simulate the first 5 minutes of my portfolio presentation for Nexora Labs")
+                handleSend("Simulate the first 5 minutes of my portfolio presentation")
               }}
             >
               <Sparkles size={14} /> Start AI Mock Presentation
@@ -249,21 +324,25 @@ export function CandidateAssistantPage() {
           </Card>
 
           <Card className="p-4 space-y-3">
-            <span className="eyebrow text-emerald-700">Salary Benchmark Quick-Check</span>
-            <h4 className="font-bold text-sm text-gray-900">Staff Product Designer</h4>
+            <span className="eyebrow text-emerald-700">Compensation snapshot</span>
+            <h4 className="font-bold text-sm text-gray-900">{roleContext}</h4>
             <div className="space-y-1.5 text-xs text-gray-700">
               <div className="flex justify-between">
-                <span>Bengaluru Median:</span>
-                <strong className="text-gray-900">₹34.5 LPA</strong>
+                <span>Your expected CTC:</span>
+                <strong className="text-gray-900">
+                  {candidateProfile.expectedCtc || "Not set"}
+                </strong>
               </div>
-              <div className="flex justify-between">
-                <span>Top 10% Percentile:</span>
-                <strong className="text-emerald-700">₹44.0 LPA</strong>
-              </div>
-              <div className="flex justify-between">
-                <span>Your Target Bracket:</span>
-                <strong className="text-blue-700">₹36L – ₹40L</strong>
-              </div>
+              {liveSalaries.length === 0 ? (
+                <div className="text-gray-500">No salary ranges published on live roles yet.</div>
+              ) : (
+                liveSalaries.map((item) => (
+                  <div className="flex justify-between gap-2" key={item.id}>
+                    <span className="truncate">{item.company}:</span>
+                    <strong className="text-blue-700 whitespace-nowrap">{item.salary}</strong>
+                  </div>
+                ))
+              )}
             </div>
             <Button
               variant="secondary"

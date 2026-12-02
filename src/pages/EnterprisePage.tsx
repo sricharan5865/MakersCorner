@@ -31,48 +31,7 @@ export interface BusinessUnit {
   recruiterSquad: string
 }
 
-const mockEnterpriseHierarchy: BusinessUnit[] = [
-  {
-    id: "bu-1",
-    name: "Tata Digital (SuperApp & Neu)",
-    code: "TD-IN",
-    head: "Pratik Pal (CEO)",
-    headcount: 4200,
-    activeJobs: 48,
-    location: "Bengaluru · Bellandur",
-    recruiterSquad: "Squad Alpha (12 Recruiters)",
-  },
-  {
-    id: "bu-2",
-    name: "Tata Consultancy Services (BFSI Tech)",
-    code: "TCS-BFSI",
-    head: "K. Krithivasan (CEO)",
-    headcount: 615000,
-    activeJobs: 320,
-    location: "Mumbai · Powai HQ",
-    recruiterSquad: "Global BFSI Talent Team (85 Recruiters)",
-  },
-  {
-    id: "bu-3",
-    name: "Tata Motors Passenger Electric Vehicles",
-    code: "TM-EV",
-    head: "Shailesh Chandra (MD)",
-    headcount: 14500,
-    activeJobs: 62,
-    location: "Pune · Tech Corridor",
-    recruiterSquad: "Automotive & Firmware Squad (8 Recruiters)",
-  },
-  {
-    id: "bu-4",
-    name: "Titan Company Digital Platforms",
-    code: "TITAN-DIGI",
-    head: "C.K. Venkataraman (MD)",
-    headcount: 8900,
-    activeJobs: 24,
-    location: "Bengaluru · Electronic City",
-    recruiterSquad: "Consumer Tech Squad (6 Recruiters)",
-  },
-]
+const initialEnterpriseUnits: BusinessUnit[] = []
 
 export const enterpriseRoles = [
   { id: "super_admin", label: "Super Administrator", desc: "Full multi-tenant platform & cross-company sovereignty" },
@@ -90,12 +49,12 @@ export const enterpriseRoles = [
 export function EnterprisePage() {
   const navigate = useNavigate()
   const [activeTab, setActiveTab] = useState<"units" | "rbac" | "pools" | "sso" | "governance">("units")
-  const [units, setUnits] = useState(mockEnterpriseHierarchy)
+  const [units, setUnits] = useState(initialEnterpriseUnits)
   const [toast, setToast] = useState("")
 
   // SSO state
   const [ssoProvider, setSsoProvider] = useState("Okta")
-  const [ssoDomain, setSsoDomain] = useState("tata.enterprise.talentnetwork.ai")
+  const [ssoDomain, setSsoDomain] = useState("")
   const [samlEnforced, setSamlEnforced] = useState(true)
 
   // New BU modal
@@ -112,11 +71,11 @@ export function EnterprisePage() {
         id: `bu-${Date.now()}`,
         name: newBuName,
         code: `${newBuName.slice(0, 3).toUpperCase()}-ENT`,
-        head: "Leadership Nominee",
-        headcount: 850,
-        activeJobs: 14,
+        head: "",
+        headcount: 0,
+        activeJobs: 0,
         location: newBuLocation,
-        recruiterSquad: "Dedicated Squad (4 Recruiters)",
+        recruiterSquad: "",
       },
     ])
     setNewBuName("")
@@ -131,8 +90,10 @@ export function EnterprisePage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">Multi-Entity Enterprise Hub</span>
-            <Badge tone="purple">Tata Group Global Tenant</Badge>
-            <Badge tone="green">4 Business Units Synced</Badge>
+            <Badge tone="purple">Enterprise Tenant</Badge>
+            <Badge tone="green">
+              {units.length} {units.length === 1 ? "business unit" : "business units"}
+            </Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
             Enterprise Recruitment Operating System
@@ -155,26 +116,34 @@ export function EnterprisePage() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         <Card className="p-4 border-l-4 border-l-blue-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Total Enterprise Headcount</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">638,400+</strong>
-          <span className="text-xs text-blue-600 font-bold mt-1 block">Across 4 major Indian entities</span>
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+            {units.reduce((sum, unit) => sum + unit.headcount, 0).toLocaleString()}
+          </strong>
+          <span className="text-xs text-blue-600 font-bold mt-1 block">
+            Across {units.length} {units.length === 1 ? "business unit" : "business units"}
+          </span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Active Open Requisitions</span>
-          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">454 Jobs</strong>
-          <span className="text-xs text-gray-500 mt-1 block">Centralized recruitment governance</span>
+          <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">
+            {units.reduce((sum, unit) => sum + unit.activeJobs, 0)}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 block">Reported by business units</span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
-          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Shared Cross-Unit Talent Pool</span>
-          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">84,200</strong>
-          <span className="text-xs text-emerald-600 font-bold mt-1 block">18% internal mobility rate</span>
+          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Shared Cross-Unit Talent Pools</span>
+          <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">0</strong>
+          <span className="text-xs text-emerald-600 font-bold mt-1 block">No pools configured</span>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Enterprise IAM Security</span>
-          <strong className="text-2xl font-extrabold text-amber-700 mt-1 block">SAML 2.0 Active</strong>
-          <span className="text-xs text-gray-500 mt-1 block">Okta & Azure AD Multi-Factor</span>
+          <strong className="text-2xl font-extrabold text-amber-700 mt-1 block">
+            {samlEnforced ? "SAML enforced" : "Optional"}
+          </strong>
+          <span className="text-xs text-gray-500 mt-1 block">{ssoProvider}</span>
         </Card>
       </div>
 
@@ -183,7 +152,7 @@ export function EnterprisePage() {
         <nav className="flex gap-6 overflow-x-auto text-sm font-semibold">
           {[
             { id: "units", label: "Business Units & Subsidiaries", icon: Building2 },
-            { id: "rbac", label: "Role-Based Access (10 Roles)", icon: Shield },
+            { id: "rbac", label: `Role-Based Access (${enterpriseRoles.length} Roles)`, icon: Shield },
             { id: "pools", label: "Shared Cross-Entity Talent Pools", icon: Users },
             { id: "sso", label: "SSO & SAML Identity Federation", icon: Lock },
             { id: "governance", label: "Group SLA & Compliance Ledger", icon: Workflow },
@@ -223,6 +192,11 @@ export function EnterprisePage() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {units.length === 0 && (
+              <p className="text-xs text-gray-500">
+                No business units configured yet. Add your first subsidiary to start.
+              </p>
+            )}
             {units.map((u) => (
               <Card key={u.id} className="p-5 hover:border-blue-400 transition flex flex-col justify-between">
                 <div>
@@ -313,39 +287,14 @@ export function EnterprisePage() {
       {/* TAB 3: SHARED TALENT POOLS */}
       {activeTab === "pools" && (
         <div className="space-y-4">
-          <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl flex items-start justify-between gap-4">
-            <div>
-              <h4 className="text-sm font-bold text-emerald-950">Cross-Entity Talent Mobility Pool</h4>
-              <p className="text-xs text-emerald-800 mt-0.5">
-                Silver-medalist candidates who passed final technical rounds at Tata Digital or TCS are automatically discoverable by Tata Motors EV squads with candidate consent.
-              </p>
-            </div>
-            <Badge tone="green">84,200 Profiles</Badge>
+          <div className="p-4 bg-gray-50 border border-gray-200 rounded-xl">
+            <h4 className="text-sm font-bold text-gray-900">Cross-Entity Talent Mobility Pool</h4>
+            <p className="text-xs text-gray-600 mt-0.5">
+              Shared pools make candidates discoverable across your business units,
+              within the consent boundaries each candidate has set.
+            </p>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-            {[
-              { name: "Principal Systems Architects (Go/Rust/C++)", count: 1840, speed: "Avg fill time 18d", tone: "blue" as const },
-              { name: "Fintech & Embedded Finance Leaders", count: 2420, speed: "Avg fill time 22d", tone: "purple" as const },
-              { name: "Automotive Battery & Embedded Software", count: 960, speed: "Avg fill time 26d", tone: "green" as const },
-            ].map(p => (
-              <Card key={p.name} className="p-4">
-                <Badge tone={p.tone}>{p.count} Pre-Screened</Badge>
-                <h4 className="text-sm font-bold text-gray-900 mt-2">{p.name}</h4>
-                <span className="text-xs text-gray-500 mt-1 block">{p.speed}</span>
-                <Button
-                  variant="secondary"
-                  className="w-full text-xs h-8 mt-3"
-                  onClick={() => {
-                    navigate("/employer/search")
-                    setToast(`Opened shared pool for ${p.name}`)
-                  }}
-                >
-                  Source From Pool
-                </Button>
-              </Card>
-            ))}
-          </div>
+          <p className="text-xs text-gray-500">No shared pools have been configured yet.</p>
         </div>
       )}
 
@@ -376,7 +325,7 @@ export function EnterprisePage() {
               SAML ACS (Assertion Consumer Service) URL
               <Input
                 readOnly
-                value="https://api.talentnetwork.ai/v1/auth/saml/acs/tata-group"
+                value="/api/auth/saml/acs"
                 className="mt-1 font-mono bg-gray-50 text-gray-600"
               />
             </label>
@@ -417,23 +366,10 @@ export function EnterprisePage() {
       {activeTab === "governance" && (
         <Card className="p-5 space-y-4">
           <h3 className="text-base font-bold text-gray-900">Group SLA Compliance & Audit Ledger</h3>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-              <span className="text-xs text-gray-500 block">Time to Shortlist SLA (Target: 48h)</span>
-              <strong className="text-xl font-bold text-emerald-700 mt-1 block">31.2 hrs avg</strong>
-              <Badge tone="green">96.4% Compliance</Badge>
-            </div>
-            <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-              <span className="text-xs text-gray-500 block">Interview Feedback SLA (Target: 24h)</span>
-              <strong className="text-xl font-bold text-blue-700 mt-1 block">18.4 hrs avg</strong>
-              <Badge tone="blue">98.1% Compliance</Badge>
-            </div>
-            <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-              <span className="text-xs text-gray-500 block">DPDP Consent Expiry Audit</span>
-              <strong className="text-xl font-bold text-purple-700 mt-1 block">Zero Violations</strong>
-              <Badge tone="purple">Audited Daily</Badge>
-            </div>
-          </div>
+          <p className="text-xs text-gray-500">
+            SLA metrics appear here once applications and interviews are recorded in
+            your workspace.
+          </p>
         </Card>
       )}
 
@@ -460,7 +396,7 @@ export function EnterprisePage() {
               <Input
                 value={newBuName}
                 onChange={(e) => setNewBuName(e.target.value)}
-                placeholder="e.g. Tata Electronics Semiconductor"
+                placeholder="e.g. Acme Manufacturing Pvt Ltd"
                 className="mt-1"
                 required
               />
