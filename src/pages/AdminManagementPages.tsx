@@ -742,6 +742,12 @@ interface AnalyticsResponse {
     sourcedEmails: number
     interviewsScheduled: number
   }
+  predictions?: {
+    avgOfferAcceptanceProb: number | null
+    avgPredictedTthDays: number | null
+    highDropoutRiskCount: number
+    predictionBasis: string
+  }
 }
 
 export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
@@ -949,6 +955,61 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
           </div>
         </Card>
       </div>
+
+      {/* Predictive Hiring Signals */}
+      <Card className="p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+          <div>
+            <strong className="text-sm font-bold text-gray-900 block">
+              Predictive Hiring Signals
+            </strong>
+            <span className="text-xs text-gray-500">
+              AI-projected offer acceptance, time-to-hire, and dropout risk across active pipeline
+            </span>
+          </div>
+          <Badge
+            tone={
+              analytics?.predictions?.predictionBasis?.toLowerCase().includes("heuristic")
+                ? "amber"
+                : "purple"
+            }
+          >
+            {analytics?.predictions?.predictionBasis || "Heuristic Baseline"}
+          </Badge>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div className="p-3.5 bg-emerald-50/50 rounded-xl border border-emerald-200">
+            <span className="font-bold text-gray-900 block">Avg Offer Acceptance Prob.</span>
+            <div className="mt-1 text-gray-600">Likelihood of offer acceptance</div>
+            <strong className="text-emerald-700 text-lg block mt-2 tabular-nums">
+              {analytics?.predictions?.avgOfferAcceptanceProb !== null &&
+              analytics?.predictions?.avgOfferAcceptanceProb !== undefined
+                ? `${Math.round(analytics.predictions.avgOfferAcceptanceProb)}%`
+                : "—"}
+            </strong>
+          </div>
+
+          <div className="p-3.5 bg-blue-50/50 rounded-xl border border-blue-200">
+            <span className="font-bold text-gray-900 block">Avg Predicted Time-to-Hire</span>
+            <div className="mt-1 text-gray-600">Estimated days to close open roles</div>
+            <strong className="text-blue-700 text-lg block mt-2 tabular-nums">
+              {analytics?.predictions?.avgPredictedTthDays !== null &&
+              analytics?.predictions?.avgPredictedTthDays !== undefined
+                ? `${Math.round(analytics.predictions.avgPredictedTthDays)} days`
+                : "—"}
+            </strong>
+          </div>
+
+          <div className="p-3.5 bg-amber-50/50 rounded-xl border border-amber-200">
+            <span className="font-bold text-gray-900 block">High Dropout Risk Alerts</span>
+            <div className="mt-1 text-gray-600">Applicants flagged with elevated risk</div>
+            <strong className="text-amber-700 text-lg block mt-2 tabular-nums">
+              {analytics?.predictions?.highDropoutRiskCount ?? 0} Candidates
+            </strong>
+          </div>
+        </div>
+      </Card>
 
       {/* Platform Activity Matrix */}
       <Card className="p-5 space-y-3">

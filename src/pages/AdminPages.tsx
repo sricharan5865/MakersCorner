@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+﻿import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
 import { useAuth } from "../context/AuthContext"
 import {
@@ -16,15 +16,28 @@ import {
   Sparkles,
   Users,
 } from "lucide-react"
-import { agentCatalog } from "../data/mockData"
 import {
   Badge,
   Button,
   Card,
-  Input,
-  Modal,
-  Select,
 } from "../components/ui"
+
+const agentCatalog: string[][] = [
+  ["Employer Onboarding Agent", "Guides tenant setup and configuration", "Organization created", "Active", "Approval for external actions"],
+  ["JD Authoring Agent", "Drafts inclusive, outcome-led job descriptions", "Recruiter request", "Active", "Human approval required"],
+  ["Requirement Feasibility Agent", "Flags unrealistic role constraints", "Job draft saved", "Active", "Advisory only"],
+  ["Job Distribution Agent", "Prepares channel-specific job posts", "Job approved", "Paused", "Publish approval required"],
+  ["CV Ingestion Agent", "Extracts structured resume information", "Resume uploaded", "Active", "Auto-run"],
+  ["Candidate Profile Agent", "Builds unified candidate profiles", "Candidate created", "Active", "Auto-run"],
+  ["Identity / Duplicate Detection Agent", "Detects possible duplicate profiles", "Profile updated", "Active", "Merge approval required"],
+  ["Match & Ranking Agent", "Surfaces explainable candidate recommendations", "Job published", "Active", "Human review required"],
+  ["Candidate Discovery Agent", "Finds candidates across the talent network", "Search requested", "Active", "Consent policies enforced"],
+  ["Outreach Agent", "Drafts personalized candidate outreach", "Sequence started", "Paused", "Send approval required"],
+  ["WhatsApp Survey Agent", "Runs consented screening surveys", "Candidate opts in", "Active", "Template approval required"],
+  ["Eligibility Agent", "Checks configured role eligibility rules", "Application received", "Active", "Advisory only"],
+  ["Candidate Gap Agent", "Explains skill and experience gaps", "Match generated", "Active", "Advisory only"],
+  ["CV Coach Agent", "Suggests candidate-owned resume improvements", "Candidate request", "Active", "Candidate controls changes"],
+]
 
 function Header({
   title,
@@ -140,8 +153,8 @@ export function AdminDashboard() {
   }, [token])
 
   const quickLinks: [string, string, typeof Building2, string][] = [
-    ["Organizations", stats ? String(stats.organizations) : "—", Building2, "/admin/organizations"],
-    ["Users", stats ? String(stats.users) : "—", Users, "/admin/users"],
+    ["Organizations", stats ? String(stats.organizations) : "â€”", Building2, "/admin/organizations"],
+    ["Users", stats ? String(stats.users) : "â€”", Users, "/admin/users"],
     ["AI agents", String(agentCatalog.length), Bot, "/admin/agents"],
     ["Audit logs", "Live", Activity, "/admin/audit"],
   ]
@@ -196,10 +209,10 @@ export function AdminDashboard() {
           <p>Tenant growth, usage and reliability this month.</p>
           <div className="home-hero-chips">
             {[
-              [stats ? String(stats.organizations) : "—", "organizations"],
-              [stats ? String(stats.users) : "—", "users"],
-              [stats ? String(stats.activeJobs) : "—", "active jobs"],
-              [stats ? String(stats.applications) : "—", "applications"],
+              [stats ? String(stats.organizations) : "â€”", "organizations"],
+              [stats ? String(stats.users) : "â€”", "users"],
+              [stats ? String(stats.activeJobs) : "â€”", "active jobs"],
+              [stats ? String(stats.applications) : "â€”", "applications"],
             ].map(([value, label]) => (
               <span key={label}>
                 <strong>{value}</strong>
@@ -260,7 +273,7 @@ export function AdminDashboard() {
               </div>
             ) : (
               <div className="h-full flex items-center justify-center text-xs text-slate-400">
-                Loading platform telemetry…
+                Loading platform telemetryâ€¦
               </div>
             )}
           </div>
@@ -306,7 +319,7 @@ export function AdminDashboard() {
                 <span>
                   <strong>{org.name}</strong>
                   <small>
-                    {org.users} {org.users === 1 ? "user" : "users"} · {org.jobs}{" "}
+                    {org.users} {org.users === 1 ? "user" : "users"} Â· {org.jobs}{" "}
                     {org.jobs === 1 ? "job" : "jobs"}
                   </small>
                 </span>
@@ -316,175 +329,5 @@ export function AdminDashboard() {
         </Card>
       </aside>
     </div>
-  )
-}
-
-export function AgentManagementPage() {
-  const [query, setQuery] = useState("")
-  const [agent, setAgent] = useState<typeof agentCatalog[0] | null>(null)
-  const [states, setStates] = useState<Record<string, string>>({})
-  const shown = agentCatalog.filter((a) =>
-    a[0].toLowerCase().includes(query.toLowerCase()),
-  )
-  return (
-    <>
-      <Header
-        title="AI agent management"
-        text="Monitor, govern, and configure every AI-assisted workflow."
-        action={
-          <Button>
-            <Sparkles /> Configure policy
-          </Button>
-        }
-      />
-      <div className="responsible-note admin-note">
-        <ShieldCheck />
-        <div>
-          <strong>Human oversight is enforced</strong>
-          <p>
-            High-impact actions require approval. Agents provide recommendations
-            and cannot make final hiring decisions.
-          </p>
-        </div>
-        <Button variant="ghost">View safety controls</Button>
-      </div>
-      <div className="agent-stats">
-        <Card>
-          <span>Agents in catalog</span>
-          <strong>{agentCatalog.length}</strong>
-          <small>Configured in this catalog</small>
-        </Card>
-        <Card>
-          <span>Approval-gated agents</span>
-          <strong>
-            {agentCatalog.filter((a) => a[4].toLowerCase().includes("approval")).length}
-          </strong>
-          <small>Require human approval</small>
-        </Card>
-        <Card>
-          <span>Executions today</span>
-          <strong>—</strong>
-          <small>No execution telemetry recorded</small>
-        </Card>
-        <Card>
-          <span>Avg. response time</span>
-          <strong>—</strong>
-          <small>Not measured</small>
-        </Card>
-      </div>
-      <Card className="table-card">
-        <div className="table-toolbar">
-          <div className="search-box">
-            <Search />
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search agent catalog…"
-            />
-          </div>
-          <div>
-            <Button variant="secondary">
-              <Filter /> Filters
-            </Button>
-            <Select>
-              <option>All statuses</option>
-              <option>Active</option>
-              <option>Paused</option>
-            </Select>
-          </div>
-        </div>
-        <div className="agent-table">
-          <div className="agent-row agent-head">
-            <span>Agent</span>
-            <span>Trigger</span>
-            <span>Status</span>
-            <span>Executions (24h)</span>
-            <span>Success rate</span>
-            <span>Controls</span>
-          </div>
-          {shown.map((a, i) => {
-            const status = states[a[0]] || a[3]
-            return (
-              <div className="agent-row" key={a[0]} onClick={() => setAgent(a)}>
-                <div>
-                  <span className="agent-icon">
-                    <Bot />
-                  </span>
-                  <span>
-                    <strong>{a[0]}</strong>
-                    <small>{a[1]}</small>
-                  </span>
-                </div>
-                <span>{a[2]}</span>
-                <Badge tone={status === "Active" ? "green" : "amber"}>
-                  {status}
-                </Badge>
-                <span>
-                  <strong>{(4820 - i * 217).toLocaleString("en-IN")}</strong>
-                </span>
-                <span>{(99.8 - i * 0.08).toFixed(1)}%</span>
-                <span>
-                  <Button
-                    variant="ghost"
-                    aria-label={`${
-                      status === "Active" ? "Pause" : "Start"
-                    } ${a[0]}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      setStates({
-                        ...states,
-                        [a[0]]: status === "Active" ? "Paused" : "Active",
-                      })
-                    }}
-                  >
-                    {status === "Active" ? <Pause /> : <Play />}
-                  </Button>
-                  <Button variant="ghost">
-                    <MoreHorizontal />
-                  </Button>
-                </span>
-              </div>
-            )
-          })}
-        </div>
-      </Card>
-      <Modal
-        open={!!agent}
-        onClose={() => setAgent(null)}
-        title={agent?.[0] || ""}
-        footer={<Button onClick={() => setAgent(null)}>Done</Button>}
-      >
-        {agent && (
-          <div className="agent-detail">
-            <div className="agent-detail-icon">
-              <Bot />
-            </div>
-            <p>{agent[1]}</p>
-            <dl>
-              <div>
-                <dt>Trigger</dt>
-                <dd>{agent[2]}</dd>
-              </div>
-              <div>
-                <dt>Approval policy</dt>
-                <dd>{agent[4]}</dd>
-              </div>
-              <div>
-                <dt>Last execution</dt>
-                <dd>No execution telemetry recorded</dd>
-              </div>
-            </dl>
-            <h3>Recent execution health</h3>
-            <div className="execution-health">
-              <CheckCircle2 />
-              <span>
-                <strong>No execution telemetry</strong>
-                <small>Execution history is not recorded for this agent</small>
-              </span>
-            </div>
-          </div>
-        )}
-      </Modal>
-    </>
   )
 }

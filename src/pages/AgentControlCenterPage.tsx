@@ -45,7 +45,7 @@ export interface AgentDefinition {
   color: string
 }
 
-export const autonomousAgents: AgentDefinition[] = [
+const autonomousAgents: AgentDefinition[] = [
   {
     id: "job-creator",
     name: "Job Creation Agent",

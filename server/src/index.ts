@@ -1,3 +1,4 @@
+import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 
@@ -21,6 +22,13 @@ import adminRouter from "./routes/admin";
 import settingsRouter from "./routes/settings";
 import teamRouter from "./routes/team";
 import notificationsRouter from "./routes/notifications";
+import intelligenceRouter from "./routes/intelligence";
+import placementsRouter from "./routes/placements";
+import emailOpsRouter from "./routes/emailOps";
+import ingestionRouter from "./routes/ingestion";
+import publicPortalRouter from "./routes/publicPortal";
+import referralsRouter from "./routes/referrals";
+import outreachRouter from "./routes/outreach";
 import prisma from "./lib/prisma";
 
 const app = express();
@@ -50,6 +58,16 @@ if (isProduction && allowedOrigins.length === 0) {
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", "data:", "blob:", "https:"],
+        connectSrc: ["'self'", "https:"],
+        fontSrc: ["'self'", "data:", "https:"],
+      },
+    },
   }),
 );
 app.use(
@@ -80,14 +98,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// Serve uploaded resume files (#46)
-app.use(
-  "/uploads",
-  express.static(path.resolve(__dirname, "../uploads"), {
-    fallthrough: true,
-    index: false,
-  }),
-);
+// Resume files are intentionally NOT served statically. Uploaded files are
+// private candidate data: they are only reachable through the authenticated,
+// authorization-checked GET /api/resumes/:id/download endpoint (#1).
 
 app.use("/api/auth", authRouter);
 app.use("/api/jobs", jobsRouter);
@@ -102,10 +115,48 @@ app.use("/api/admin", adminRouter);
 app.use("/api/settings", settingsRouter);
 app.use("/api/team", teamRouter);
 app.use("/api/notifications", notificationsRouter);
+app.use("/api/intelligence", intelligenceRouter);
+app.use("/api/placements", placementsRouter);
+app.use("/api/email", emailOpsRouter);
+app.use("/api/ingestion", ingestionRouter);
+app.use("/api/public", publicPortalRouter);
+app.use("/api/referrals", referralsRouter);
+app.use("/api/outreach", outreachRouter);
 
-app.get("/api/health", (_req, res) => {
+app.get("/api/health", async (req, res) => {
+  if (req.query.db === "1") {
+    try {
+      await prisma.$queryRaw`SELECT 1`;
+      res.status(200).json({ ok: true, db: "connected" });
+      return;
+    } catch {
+      res.status(503).json({ ok: false, db: "unavailable" });
+      return;
+    }
+  }
   res.status(200).json({ ok: true });
 });
+
+if (process.env.SERVE_STATIC === "true") {
+  const staticDir = process.env.STATIC_DIR
+    ? path.resolve(process.env.STATIC_DIR)
+    : path.resolve(__dirname, "../../dist");
+
+  if (fs.existsSync(staticDir)) {
+    app.use(express.static(staticDir));
+    app.get("*", (req: Request, res: Response, next: NextFunction) => {
+      if (req.path.startsWith("/api/") || req.path === "/api") {
+        next();
+        return;
+      }
+      res.sendFile(path.join(staticDir, "index.html"));
+    });
+  } else {
+    console.warn(
+      `[talent-network-server] SERVE_STATIC=true but static directory not found: ${staticDir}`,
+    );
+  }
+}
 
 app.use((_req, res) => {
   res.status(404).json({ error: "Endpoint not found" });

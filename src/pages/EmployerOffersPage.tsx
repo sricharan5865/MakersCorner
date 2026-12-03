@@ -1,9 +1,14 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
+  ArrowLeft,
+  ArrowRight,
+  Calculator,
   CheckCircle2,
   Download,
   FileCheck2,
+  FileText,
   Plus,
+  RotateCcw,
   Send,
 } from "lucide-react"
 import {
@@ -31,11 +36,107 @@ export interface OfferCandidate {
   recruiter: string
 }
 
-export const initialOffers: OfferCandidate[] = []
+const initialOffers: OfferCandidate[] = []
 
 function formatInrFromLakhs(lakhs: number): string {
   const safe = Number.isFinite(lakhs) && lakhs >= 0 ? lakhs : 0
   return `₹${Math.round(safe * 100000).toLocaleString("en-IN")}`
+}
+
+function formatInr(amount: number): string {
+  const safe = Number.isFinite(amount) && amount >= 0 ? Math.round(amount) : 0
+  return `₹${safe.toLocaleString("en-IN")}`
+}
+
+interface AnnexureBreakup {
+  annualCtcInr: number
+  basicAnnual: number
+  hraAnnual: number
+  specialAllowanceAnnual: number
+  employerPfAnnual: number
+  bonusAnnual: number
+  totalCtcAnnual: number
+}
+
+function calculateAnnexureBreakup(annualCtcLpa: number, bonusPercent: number): AnnexureBreakup {
+  const safeLpa = Number.isFinite(annualCtcLpa) && annualCtcLpa > 0 ? annualCtcLpa : 0
+  const safeBonusPct = Number.isFinite(bonusPercent) ? Math.max(0, Math.min(40, bonusPercent)) : 10
+  const annualCtcInr = Math.round(safeLpa * 100000)
+  const basicAnnual = Math.round(annualCtcInr * 0.4)
+  const hraAnnual = Math.round(annualCtcInr * 0.2)
+  const employerPfAnnual = Math.round(basicAnnual * 0.12)
+  const bonusAnnual = Math.round(annualCtcInr * (safeBonusPct / 100))
+  const specialAllowanceAnnual = Math.max(
+    0,
+    annualCtcInr - (basicAnnual + hraAnnual + employerPfAnnual + bonusAnnual),
+  )
+  const totalCtcAnnual =
+    basicAnnual + hraAnnual + specialAllowanceAnnual + employerPfAnnual + bonusAnnual
+
+  return {
+    annualCtcInr,
+    basicAnnual,
+    hraAnnual,
+    specialAllowanceAnnual,
+    employerPfAnnual,
+    bonusAnnual,
+    totalCtcAnnual,
+  }
+}
+
+function buildOfferLetterDraft(params: {
+  candidateName: string
+  role: string
+  department: string
+  joiningDate: string
+  annualCtcLpa: number
+  esopLpa: number
+  breakup: AnnexureBreakup
+}): string {
+  const name = params.candidateName.trim() || "[Candidate Name]"
+  const joinFormatted = formatJoiningDate(params.joiningDate)
+  const { breakup } = params
+  const fixedAnnual =
+    breakup.basicAnnual +
+    breakup.hraAnnual +
+    breakup.specialAllowanceAnnual +
+    breakup.employerPfAnnual
+
+  return [
+    `Date: ${new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}`,
+    `To,`,
+    `${name}`,
+    ``,
+    `Subject: Offer of Employment – ${params.role}`,
+    ``,
+    `Dear ${name},`,
+    ``,
+    `We are pleased to offer you the position of ${params.role} in the ${params.department} team. Your target date of joining is ${joinFormatted}.`,
+    ``,
+    `Your total Cost to Company (CTC) will be ${formatInr(breakup.totalCtcAnnual)} per annum (${params.annualCtcLpa.toFixed(1)} LPA)${params.esopLpa > 0 ? `, plus an ESOP grant valued at ${formatInrFromLakhs(params.esopLpa)}` : ""}.`,
+    ``,
+    `ANNEXURE-I: COMPENSATION BREAKUP`,
+    `------------------------------------------------------------`,
+    `Component                      Monthly (INR)    Annual (INR)`,
+    `------------------------------------------------------------`,
+    `Basic Salary (40%)             ${formatInr(breakup.basicAnnual / 12).padEnd(16)} ${formatInr(breakup.basicAnnual)}`,
+    `House Rent Allowance (20%)     ${formatInr(breakup.hraAnnual / 12).padEnd(16)} ${formatInr(breakup.hraAnnual)}`,
+    `Special Allowance              ${formatInr(breakup.specialAllowanceAnnual / 12).padEnd(16)} ${formatInr(breakup.specialAllowanceAnnual)}`,
+    `Employer PF Contribution       ${formatInr(breakup.employerPfAnnual / 12).padEnd(16)} ${formatInr(breakup.employerPfAnnual)}`,
+    `Fixed Gross + Retirals         ${formatInr(fixedAnnual / 12).padEnd(16)} ${formatInr(fixedAnnual)}`,
+    `Performance / Annual Bonus     ${formatInr(breakup.bonusAnnual / 12).padEnd(16)} ${formatInr(breakup.bonusAnnual)}`,
+    `------------------------------------------------------------`,
+    `Total Annual CTC               ${formatInr(breakup.totalCtcAnnual / 12).padEnd(16)} ${formatInr(breakup.totalCtcAnnual)}`,
+    `------------------------------------------------------------`,
+    ``,
+    `Terms & Conditions:`,
+    `1. Probation Period: 6 months from your date of joining.`,
+    `2. Statutory Deductions: TDS, Employee PF, and Professional Tax apply as per Indian statutory norms.`,
+    `3. Offer Validity: Please confirm your acceptance within 5 business days of receiving this letter.`,
+    ``,
+    `Warm regards,`,
+    `Talent Acquisition & People Operations`,
+  ].join("\n")
 }
 
 function formatJoiningDate(dateStr?: string | null): string {
@@ -64,13 +165,45 @@ export function EmployerOffersPage() {
   const [selectedOffer, setSelectedOffer] = useState<OfferCandidate | null>(null)
   const [toast, setToast] = useState("")
 
-  // New offer form
+  // New offer form (2-step CTC-to-Annexure-I calculator + editable preview)
+  const [offerStep, setOfferStep] = useState<1 | 2>(1)
   const [candidateName, setCandidateName] = useState("")
   const [candidateRole, setCandidateRole] = useState("Staff Backend Engineer")
-  const [fixedBase, setFixedBase] = useState(30)
-  const [variableComp, setVariableComp] = useState(4)
+  const [candidateDepartment, setCandidateDepartment] = useState("Engineering Squad")
+  const [annualCtcLpa, setAnnualCtcLpa] = useState(34)
+  const [bonusPercent, setBonusPercent] = useState(10)
   const [esopVal, setEsopVal] = useState(10)
   const [targetJoinDate, setTargetJoinDate] = useState("2026-12-01")
+  const [offerLetterPreview, setOfferLetterPreview] = useState("")
+
+  const annexureBreakup = useMemo(
+    () => calculateAnnexureBreakup(annualCtcLpa, bonusPercent),
+    [annualCtcLpa, bonusPercent],
+  )
+
+  const openCreateOfferModal = () => {
+    setOfferStep(1)
+    setCreateOfferOpen(true)
+  }
+
+  const goToOfferPreview = () => {
+    if (!candidateName.trim()) {
+      setToast("Please enter the candidate's full name before previewing.")
+      return
+    }
+    setOfferLetterPreview(
+      buildOfferLetterDraft({
+        candidateName,
+        role: candidateRole,
+        department: candidateDepartment,
+        joiningDate: targetJoinDate,
+        annualCtcLpa,
+        esopLpa: esopVal,
+        breakup: annexureBreakup,
+      }),
+    )
+    setOfferStep(2)
+  }
 
   useEffect(() => {
     const token = localStorage.getItem("tn-auth-token")
@@ -119,20 +252,23 @@ export function EmployerOffersPage() {
   const handleCreateOffer = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!candidateName.trim()) return
-    const baseNum = Number(fixedBase) || 0
-    const varNum = Number(variableComp) || 0
+    const fixedAnnual =
+      annexureBreakup.basicAnnual +
+      annexureBreakup.hraAnnual +
+      annexureBreakup.specialAllowanceAnnual +
+      annexureBreakup.employerPfAnnual
     const esopNum = Number(esopVal) || 0
-    const totalNum = baseNum + varNum + esopNum
+    const totalPackageInr = annexureBreakup.totalCtcAnnual + Math.round(esopNum * 100000)
     const tempId = `off-${Date.now()}`
     const newOffer: OfferCandidate = {
       id: tempId,
       name: candidateName.trim(),
       role: candidateRole,
-      department: "Engineering Squad",
-      baseSalary: formatInrFromLakhs(baseNum),
-      variableSalary: formatInrFromLakhs(varNum),
+      department: candidateDepartment,
+      baseSalary: formatInr(fixedAnnual),
+      variableSalary: formatInr(annexureBreakup.bonusAnnual),
       esopsGrant: formatInrFromLakhs(esopNum),
-      totalCTC: formatInrFromLakhs(totalNum),
+      totalCTC: formatInr(totalPackageInr),
       joiningDate: formatJoiningDate(targetJoinDate),
       status: "Pending Approval",
       checklistProgress: 15,
@@ -140,6 +276,7 @@ export function EmployerOffersPage() {
     }
     setOffersList((prev) => [newOffer, ...prev])
     setCandidateName("")
+    setOfferStep(1)
     setCreateOfferOpen(false)
 
     const token = localStorage.getItem("tn-auth-token")
@@ -249,7 +386,7 @@ export function EmployerOffersPage() {
           <Button variant="secondary" onClick={() => setToast("Exported monthly offers and joining report (CSV)")}>
             <Download size={15} /> Export Report
           </Button>
-          <Button onClick={() => setCreateOfferOpen(true)}>
+          <Button onClick={openCreateOfferModal}>
             <Plus size={15} /> Create Offer Letter
           </Button>
         </div>
@@ -316,7 +453,7 @@ export function EmployerOffersPage() {
       <Card className="p-5">
         <div className="flex items-center justify-between border-b border-gray-100 pb-3 mb-4">
           <h3 className="text-base font-bold text-gray-900">Active Offer Queue & Onboarding</h3>
-          <Button variant="secondary" className="text-xs h-8" onClick={() => setCreateOfferOpen(true)}>
+          <Button variant="secondary" className="text-xs h-8" onClick={openCreateOfferModal}>
             <Plus size={13} /> New Offer
           </Button>
         </div>
@@ -429,103 +566,306 @@ export function EmployerOffersPage() {
         </div>
       </Card>
 
-      {/* CREATE OFFER MODAL */}
+      {/* CREATE OFFER MODAL (2-Step CTC-to-Annexure-I Calculator + Editable Offer Preview) */}
       {createOfferOpen && (
         <Modal
           open={createOfferOpen}
-          onClose={() => setCreateOfferOpen(false)}
-          title="Draft Compensation & Offer Letter"
+          onClose={() => {
+            setCreateOfferOpen(false)
+            setOfferStep(1)
+          }}
+          title={
+            offerStep === 1
+              ? "Step 1 of 2 · CTC-to-Annexure-I Salary Breakup"
+              : "Step 2 of 2 · Editable Offer Letter Preview"
+          }
           footer={
-            <>
-              <Button variant="secondary" onClick={() => setCreateOfferOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" form="create-offer-form">
-                <FileCheck2 size={14} /> Submit Offer for VP Sign-off
-              </Button>
-            </>
+            offerStep === 1 ? (
+              <>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setCreateOfferOpen(false)
+                    setOfferStep(1)
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button onClick={goToOfferPreview}>
+                  Next: Preview Offer Letter <ArrowRight size={14} />
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button variant="secondary" onClick={() => setOfferStep(1)}>
+                  <ArrowLeft size={14} /> Back to Calculator
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setCreateOfferOpen(false)
+                    setOfferStep(1)
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" form="create-offer-form">
+                  <FileCheck2 size={14} /> Submit Offer for VP Sign-off
+                </Button>
+              </>
+            )
           }
         >
+          {/* 2-Step Progress Pill */}
+          <div className="flex items-center gap-2 mb-4 text-[11px] font-semibold">
+            <button
+              type="button"
+              onClick={() => setOfferStep(1)}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition ${
+                offerStep === 1
+                  ? "bg-blue-50 border-blue-300 text-blue-700"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-700"
+              }`}
+            >
+              <Calculator size={12} /> 1. CTC & Annexure-I
+            </button>
+            <span className="text-gray-300">→</span>
+            <button
+              type="button"
+              onClick={goToOfferPreview}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border transition ${
+                offerStep === 2
+                  ? "bg-blue-50 border-blue-300 text-blue-700"
+                  : "bg-gray-50 border-gray-200 text-gray-500"
+              }`}
+            >
+              <FileText size={12} /> 2. Offer Letter Preview
+            </button>
+          </div>
+
           <form id="create-offer-form" onSubmit={handleCreateOffer} className="space-y-4 text-xs text-gray-700">
-            <div className="grid grid-cols-2 gap-3">
-              <label className="font-bold text-gray-800 block">
-                Candidate Name
-                <Input
-                  placeholder="Candidate full name"
-                  value={candidateName}
-                  onChange={(e) => setCandidateName(e.target.value)}
-                  className="mt-1"
-                  required
+            {offerStep === 1 ? (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <label className="font-bold text-gray-800 block">
+                    Candidate Name
+                    <Input
+                      placeholder="Candidate full name"
+                      value={candidateName}
+                      onChange={(e) => setCandidateName(e.target.value)}
+                      className="mt-1"
+                      required
+                    />
+                  </label>
+
+                  <label className="font-bold text-gray-800 block">
+                    Target Role Requisition
+                    <Select
+                      value={candidateRole}
+                      onChange={(e) => setCandidateRole(e.target.value)}
+                      className="mt-1"
+                    >
+                      <option>Senior Product Designer</option>
+                      <option>Staff Backend Engineer</option>
+                      <option>Enterprise Account Executive</option>
+                      <option>Principal AI/ML Engineer</option>
+                    </Select>
+                  </label>
+
+                  <label className="font-bold text-gray-800 block">
+                    Department / Squad
+                    <Input
+                      placeholder="Engineering Squad"
+                      value={candidateDepartment}
+                      onChange={(e) => setCandidateDepartment(e.target.value)}
+                      className="mt-1"
+                    />
+                  </label>
+                </div>
+
+                <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-gray-900 text-xs">
+                      CTC-to-Annexure-I Salary Breakup Calculator
+                    </span>
+                    <Badge tone="blue">India Statutory Compliant</Badge>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block font-semibold text-gray-700">
+                      Annual CTC (₹ LPA)
+                      <Input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={annualCtcLpa}
+                        onChange={(e) => setAnnualCtcLpa(Number(e.target.value))}
+                        className="mt-1"
+                      />
+                    </label>
+                    <label className="block font-semibold text-gray-700">
+                      Bonus (% of CTC)
+                      <Input
+                        type="number"
+                        min="0"
+                        max="40"
+                        value={bonusPercent}
+                        onChange={(e) => setBonusPercent(Number(e.target.value))}
+                        className="mt-1"
+                      />
+                    </label>
+                    <label className="block font-semibold text-gray-700">
+                      ESOPs Grant (₹ Lakhs)
+                      <Input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={esopVal}
+                        onChange={(e) => setEsopVal(Number(e.target.value))}
+                        className="mt-1"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Annexure-I Auto-Calculated Table */}
+                  <div className="overflow-hidden rounded-lg border border-gray-200 bg-white">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-gray-100 text-gray-700 font-bold uppercase text-[10px]">
+                        <tr>
+                          <th className="py-1.5 px-2.5">Annexure-I Component</th>
+                          <th className="py-1.5 px-2.5 text-right">Monthly (₹)</th>
+                          <th className="py-1.5 px-2.5 text-right">Annual (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100 font-mono">
+                        <tr>
+                          <td className="py-1.5 px-2.5 font-sans font-medium text-gray-800">
+                            Basic Salary (40% of CTC)
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {formatInr(annexureBreakup.basicAnnual / 12)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">
+                            {formatInr(annexureBreakup.basicAnnual)}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 px-2.5 font-sans font-medium text-gray-800">
+                            House Rent Allowance (HRA · 20%)
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {formatInr(annexureBreakup.hraAnnual / 12)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">
+                            {formatInr(annexureBreakup.hraAnnual)}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 px-2.5 font-sans font-medium text-gray-800">
+                            Special Allowance
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {formatInr(annexureBreakup.specialAllowanceAnnual / 12)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">
+                            {formatInr(annexureBreakup.specialAllowanceAnnual)}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 px-2.5 font-sans font-medium text-gray-800">
+                            Employer PF Contribution (12% of Basic)
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {formatInr(annexureBreakup.employerPfAnnual / 12)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">
+                            {formatInr(annexureBreakup.employerPfAnnual)}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="py-1.5 px-2.5 font-sans font-medium text-gray-800">
+                            Performance / Annual Bonus ({bonusPercent}%)
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right">
+                            {formatInr(annexureBreakup.bonusAnnual / 12)}
+                          </td>
+                          <td className="py-1.5 px-2.5 text-right font-semibold">
+                            {formatInr(annexureBreakup.bonusAnnual)}
+                          </td>
+                        </tr>
+                        <tr className="bg-emerald-50 font-bold text-emerald-900">
+                          <td className="py-2 px-2.5 font-sans">Total Annual CTC</td>
+                          <td className="py-2 px-2.5 text-right">
+                            {formatInr(annexureBreakup.totalCtcAnnual / 12)}
+                          </td>
+                          <td className="py-2 px-2.5 text-right">
+                            {formatInr(annexureBreakup.totalCtcAnnual)}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <label className="font-bold text-gray-800 block">
+                  Agreed Target Joining Date
+                  <Input
+                    type="date"
+                    value={targetJoinDate}
+                    onChange={(e) => setTargetJoinDate(e.target.value)}
+                    className="mt-1"
+                  />
+                </label>
+              </>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <strong className="text-gray-900 block text-xs">
+                      Editable Offer Letter & Annexure-I Preview
+                    </strong>
+                    <span className="text-[11px] text-gray-500">
+                      Review or customize clauses, probation terms, and compensation wording before submitting.
+                    </span>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    className="h-7 text-[11px] px-2.5"
+                    onClick={() =>
+                      setOfferLetterPreview(
+                        buildOfferLetterDraft({
+                          candidateName,
+                          role: candidateRole,
+                          department: candidateDepartment,
+                          joiningDate: targetJoinDate,
+                          annualCtcLpa,
+                          esopLpa: esopVal,
+                          breakup: annexureBreakup,
+                        }),
+                      )
+                    }
+                  >
+                    <RotateCcw size={12} /> Regenerate Draft
+                  </Button>
+                </div>
+
+                <textarea
+                  value={offerLetterPreview}
+                  onChange={(e) => setOfferLetterPreview(e.target.value)}
+                  rows={16}
+                  className="w-full rounded-xl border border-gray-300 bg-gray-50/60 p-3 font-mono text-[11px] leading-relaxed text-gray-800 focus:border-blue-500 focus:bg-white focus:outline-none"
                 />
-              </label>
 
-              <label className="font-bold text-gray-800 block">
-                Target Role Requisition
-                <Select
-                  value={candidateRole}
-                  onChange={(e) => setCandidateRole(e.target.value)}
-                  className="mt-1"
-                >
-                  <option>Senior Product Designer</option>
-                  <option>Staff Backend Engineer</option>
-                  <option>Enterprise Account Executive</option>
-                  <option>Principal AI/ML Engineer</option>
-                </Select>
-              </label>
-            </div>
-
-            <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl space-y-3">
-              <span className="font-bold text-gray-900 block text-xs">
-                Annual Compensation Structure (₹ Lakhs)
-              </span>
-
-              <div className="grid grid-cols-3 gap-2">
-                <label className="block">
-                  Fixed Base (₹ LPA)
-                  <Input
-                    type="number"
-                    value={fixedBase}
-                    onChange={(e) => setFixedBase(Number(e.target.value))}
-                    className="mt-1"
-                  />
-                </label>
-                <label className="block">
-                  Variable Bonus (₹ LPA)
-                  <Input
-                    type="number"
-                    value={variableComp}
-                    onChange={(e) => setVariableComp(Number(e.target.value))}
-                    className="mt-1"
-                  />
-                </label>
-                <label className="block">
-                  ESOPs Grant (₹ Lakhs)
-                  <Input
-                    type="number"
-                    value={esopVal}
-                    onChange={(e) => setEsopVal(Number(e.target.value))}
-                    className="mt-1"
-                  />
-                </label>
+                <div className="flex items-center justify-between rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-[11px] text-emerald-800">
+                  <span>
+                    Candidate: <strong>{candidateName}</strong> · Role: <strong>{candidateRole}</strong>
+                  </span>
+                  <span className="font-mono font-bold">
+                    Total Package: {formatInr(annexureBreakup.totalCtcAnnual + Math.round((Number(esopVal) || 0) * 100000))}
+                  </span>
+                </div>
               </div>
-
-              <div className="flex justify-between items-center text-sm font-bold text-emerald-800 bg-emerald-50 p-2 rounded-lg">
-                <span>Total Annual CTC Package:</span>
-                <span className="text-base font-mono">
-                  {formatInrFromLakhs((Number(fixedBase) || 0) + (Number(variableComp) || 0) + (Number(esopVal) || 0))}
-                </span>
-              </div>
-            </div>
-
-            <label className="font-bold text-gray-800 block">
-              Agreed Target Joining Date
-              <Input
-                type="date"
-                value={targetJoinDate}
-                onChange={(e) => setTargetJoinDate(e.target.value)}
-                className="mt-1"
-              />
-            </label>
+            )}
           </form>
         </Modal>
       )}

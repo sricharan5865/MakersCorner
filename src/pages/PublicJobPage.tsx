@@ -61,6 +61,15 @@ export function PublicJobPage() {
   const [error, setError] = useState("")
   const [copied, setCopied] = useState(false)
 
+  // Restore the previous title on unmount so the job title does not leak into
+  // the next route (#107).
+  useEffect(() => {
+    const previousTitle = document.title
+    return () => {
+      document.title = previousTitle
+    }
+  }, [])
+
   useEffect(() => {
     if (!id) return
     let active = true

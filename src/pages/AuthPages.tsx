@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Link, Navigate, useNavigate } from "react-router"
 import {
   Briefcase,
@@ -22,11 +22,6 @@ const CITY_OPTIONS = [
   "Ahmedabad",
   "Remote / Anywhere in India",
 ]
-
-/** Legacy LoginPage — redirects to the PublicHomePage slide-over login drawer */
-export function LoginPage() {
-  return <Navigate to="/?login=1" replace />
-}
 
 /** Naukri-style Registration Page for Candidates & Employers */
 export function RegisterPage({
@@ -54,6 +49,65 @@ export function RegisterPage({
   const [error, setError] = useState("")
   const [pendingNotice, setPendingNotice] = useState("")
   const [submitting, setSubmitting] = useState(false)
+
+  const REGISTER_DRAFT_KEY = "mc_register_draft"
+  const draftRestoredRef = useRef(false)
+
+  useEffect(() => {
+    if (draftRestoredRef.current) return
+    draftRestoredRef.current = true
+    try {
+      const raw = localStorage.getItem(REGISTER_DRAFT_KEY)
+      if (!raw) return
+      const draft = JSON.parse(raw) as Record<string, unknown>
+      if (!draft || typeof draft !== "object") return
+      if (typeof draft.fullName === "string") setFullName(draft.fullName)
+      if (typeof draft.email === "string") setEmail(draft.email)
+      if (typeof draft.phone === "string") setPhone(draft.phone)
+      if (draft.workStatus === "experienced" || draft.workStatus === "fresher") {
+        setWorkStatus(draft.workStatus)
+      }
+      if (typeof draft.noticePeriod === "string") setNoticePeriod(draft.noticePeriod)
+      if (typeof draft.city === "string") setCity(draft.city)
+      if (typeof draft.headline === "string") setHeadline(draft.headline)
+      if (typeof draft.skillsText === "string") setSkillsText(draft.skillsText)
+    } catch {
+      // Ignore malformed or unavailable localStorage
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!draftRestoredRef.current || pendingNotice) return
+    const hasEdits = Boolean(
+      fullName ||
+        email ||
+        phone ||
+        headline ||
+        skillsText ||
+        workStatus !== "experienced" ||
+        noticePeriod !== "Immediate" ||
+        city !== "Bengaluru",
+    )
+    if (!hasEdits) return
+    try {
+      // Never persist password or confirmPassword
+      localStorage.setItem(
+        REGISTER_DRAFT_KEY,
+        JSON.stringify({
+          fullName,
+          email,
+          phone,
+          workStatus,
+          noticePeriod,
+          city,
+          headline,
+          skillsText,
+        }),
+      )
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [pendingNotice, fullName, email, phone, workStatus, noticePeriod, city, headline, skillsText])
 
   const switchPortal = (next: "candidate" | "employer") => {
     if (next === portal) return
@@ -136,6 +190,12 @@ export function RegisterPage({
         headline: headline.trim() || (workStatus === "fresher" ? "Fresher · Open to opportunities" : undefined),
         skills: parsedSkills,
       })
+
+      try {
+        localStorage.removeItem(REGISTER_DRAFT_KEY)
+      } catch {
+        // Ignore storage errors
+      }
 
       if (result.pendingApproval) {
         setPendingNotice(

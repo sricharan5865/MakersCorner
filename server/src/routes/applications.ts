@@ -3,66 +3,28 @@ import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import {
+  ensureCandidateProfileId,
   handleRouteError,
   resolveActorId,
-  resolveCandidateProfileId,
 } from "../lib/routeHelpers";
+import { shouldAutoShortlist } from "../lib/matching";
+import { EMPLOYER_ROLES } from "../lib/roles";
+import { ALLOWED_STAGES, TERMINAL_STAGES } from "../lib/stages";
 import { requireAuth, requireRole } from "../middleware/auth";
+import {
+  detectFormCvDiscrepancies,
+  scoreCandidateForJob,
+} from "../services/intelligenceEngine";
 
 const router = Router();
-
-const EMPLOYER_ROLES = new Set([
-  "RECRUITER",
-  "HIRING_MANAGER",
-  "INTERVIEWER",
-  "COMPANY_ADMIN",
-]);
-
-const ALLOWED_STAGES = [
-  "Applied",
-  "Under review",
-  "Shortlisted",
-  "Assessment",
-  "Interview",
-  "Interview Round 1",
-  "Interview Round 2",
-  "Final Round",
-  "Offer Extended",
-  "Offer Released",
-  "Hired",
-  "Joined",
-  "Rejected",
-  "Withdrawn",
-] as const;
-
-const TERMINAL_STAGES = new Set(["Hired", "Joined", "Withdrawn"]);
-
-function computeMatchScore(candidateSkills: string[], jobSkills: string[]): number {
-  const normalizedJobSkills = jobSkills
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (normalizedJobSkills.length === 0) {
-    return 0;
-  }
-
-  const candidateSkillSet = new Set(
-    candidateSkills.map((s) => s.trim().toLowerCase()).filter(Boolean),
-  );
-  let matched = 0;
-  for (const skill of normalizedJobSkills) {
-    if (candidateSkillSet.has(skill)) {
-      matched += 1;
-    }
-  }
-
-  return Math.max(0, Math.min(100, Math.round((matched / normalizedJobSkills.length) * 100)));
-}
 
 const createApplicationSchema = z.object({
   jobId: z.string().optional(),
   jobTitle: z.string().optional(),
   resumeId: z.string().optional(),
   coverNote: z.string().max(4000).optional(),
+  formAnswers: z.record(z.string(), z.unknown()).optional(),
+  formAnswersJson: z.record(z.string(), z.unknown()).optional(),
 });
 
 const updateStageSchema = z.object({
@@ -132,14 +94,16 @@ router.post(
       return;
     }
 
-    const { jobId, jobTitle, resumeId, coverNote } = parsed.data;
+    const { jobId, jobTitle, resumeId, coverNote, formAnswers, formAnswersJson } =
+      parsed.data;
+    const resolvedFormAnswers = formAnswers ?? formAnswersJson ?? null;
     if (!jobId && !jobTitle) {
       res.status(400).json({ error: "Either jobId or jobTitle is required" });
       return;
     }
 
     try {
-      const candidateId = await resolveCandidateProfileId(req.user!);
+      const candidateId = await ensureCandidateProfileId(req.user!);
       if (!candidateId) {
         res.status(404).json({ error: "Candidate profile not found" });
         return;
@@ -147,7 +111,13 @@ router.post(
 
       const candidateProfile = await prisma.candidateProfile.findUnique({
         where: { id: candidateId },
-        select: { id: true, skills: true },
+        include: {
+          user: { select: { fullName: true, email: true } },
+          resumeChunks: {
+            select: { section: true, text: true, embedding: true },
+            take: 20,
+          },
+        },
       });
       if (!candidateProfile) {
         res.status(404).json({ error: "Candidate profile not found" });
@@ -219,12 +189,34 @@ router.post(
         validResumeId = resume.id;
       }
 
-      const computedMatchScore = computeMatchScore(
-        candidateProfile.skills,
-        job.skills,
+      const [orgConfig, orgHistoryCount] = await Promise.all([
+        prisma.algorithmConfig.findFirst({
+          where: { organizationId: job.organizationId },
+        }),
+        prisma.application.count({
+          where: {
+            stage: { in: ["Hired", "Joined"] },
+            job: { organizationId: job.organizationId },
+          },
+        }),
+      ]);
+
+      const breakdown = scoreCandidateForJob(
+        candidateProfile,
+        job,
+        orgConfig,
+        [],
+        orgHistoryCount,
       );
+      const discrepancies = detectFormCvDiscrepancies(
+        resolvedFormAnswers,
+        candidateProfile as unknown as Record<string, unknown>,
+      );
+
+      const computedMatchScore = breakdown.score;
       const initialStage =
-        computedMatchScore >= job.autoShortlistThreshold
+        breakdown.aiDecision === "AUTO_SHORTLIST" ||
+        shouldAutoShortlist(computedMatchScore, job.autoShortlistThreshold)
           ? "Shortlisted"
           : "Applied";
       const actorId = await resolveActorId(req.user);
@@ -238,6 +230,10 @@ router.post(
             stage: initialStage,
             coverNote: coverNote?.trim() || "",
             matchScore: computedMatchScore,
+            aiDecision: breakdown.aiDecision,
+            scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
+            formAnswersJson: (resolvedFormAnswers ?? {}) as Prisma.InputJsonValue,
+            discrepanciesJson: discrepancies as unknown as Prisma.InputJsonValue,
           },
           include: {
             job: { include: { organization: { select: { name: true } } } },
@@ -256,6 +252,7 @@ router.post(
               jobTitle: job.title,
               candidateId,
               matchScore: computedMatchScore,
+              aiDecision: breakdown.aiDecision,
               initialStage,
               actorEmail: req.user?.email ?? null,
             },
@@ -333,6 +330,43 @@ router.patch(
           data: { stage: parsed.data.stage },
         });
 
+        // Filling a role consumes one opening, which closes the requisition
+        // once every seat is taken (#23).
+        if (
+          (parsed.data.stage === "Hired" || parsed.data.stage === "Joined") &&
+          existing.stage !== parsed.data.stage
+        ) {
+          const job = await tx.job.findUnique({
+            where: { id: updated.jobId },
+            select: { openings: true, title: true },
+          });
+          if (job && job.openings > 0) {
+            const remaining = job.openings - 1;
+            await tx.job.update({
+              where: { id: updated.jobId },
+              data: {
+                openings: remaining,
+                ...(remaining === 0 ? { status: "CLOSED" } : {}),
+              },
+            });
+            await tx.auditLog.create({
+              data: {
+                actorId,
+                action: "JOB_OPENINGS_UPDATED",
+                targetType: "Job",
+                targetId: updated.jobId,
+                metadata: {
+                  title: job.title,
+                  openings: remaining,
+                  reason: "CANDIDATE_HIRED",
+                  applicationId,
+                  actorEmail: req.user?.email ?? null,
+                },
+              },
+            });
+          }
+        }
+
         await tx.auditLog.create({
           data: {
             actorId,
@@ -389,6 +423,16 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
       return;
     }
 
+    // Hired/Joined applications are the hiring record. Deleting them used to
+    // erase history with no way to restore it (#20).
+    const TERMINAL_RECORDS = new Set(["Hired", "Joined"]);
+    if (TERMINAL_RECORDS.has(existing.stage) && !isSuperAdmin) {
+      res.status(400).json({
+        error: `Applications in the "${existing.stage}" stage cannot be deleted; the hiring record must be preserved.`,
+      });
+      return;
+    }
+
     const actorId = await resolveActorId(req.user);
     await prisma.$transaction(async (tx) => {
       await tx.application.delete({
@@ -411,5 +455,114 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
     handleRouteError(res, err, "applications/delete");
   }
 });
+
+router.post(
+  "/:id/rescore",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const applicationId = String(req.params.id);
+    try {
+      const existing = await prisma.application.findUnique({
+        where: { id: applicationId },
+        include: {
+          job: true,
+          candidate: {
+            include: {
+              user: { select: { fullName: true, email: true } },
+              resumeChunks: {
+                select: { section: true, text: true, embedding: true },
+                take: 20,
+              },
+            },
+          },
+          interviews: {
+            include: {
+              feedbacks: {
+                select: {
+                  technicalScore: true,
+                  problemSolvingScore: true,
+                  communicationScore: true,
+                  cultureScore: true,
+                  recommendation: true,
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!existing) {
+        res.status(404).json({ error: "Application not found" });
+        return;
+      }
+
+      if (
+        req.user!.role !== "SUPER_ADMIN" &&
+        existing.job.organizationId !== req.user!.organizationId
+      ) {
+        res.status(403).json({
+          error: "You do not have permission to rescore this application",
+        });
+        return;
+      }
+
+      const [orgConfig, orgHistoryCount] = await Promise.all([
+        prisma.algorithmConfig.findFirst({
+          where: { organizationId: existing.job.organizationId },
+        }),
+        prisma.application.count({
+          where: {
+            stage: { in: ["Hired", "Joined"] },
+            job: { organizationId: existing.job.organizationId },
+          },
+        }),
+      ]);
+
+      const allFeedbacks = existing.interviews.flatMap((iv) => iv.feedbacks);
+      const breakdown = scoreCandidateForJob(
+        existing.candidate,
+        existing.job,
+        orgConfig,
+        allFeedbacks,
+        orgHistoryCount,
+      );
+
+      const actorId = await resolveActorId(req.user);
+      const updated = await prisma.$transaction(async (tx) => {
+        const record = await tx.application.update({
+          where: { id: applicationId },
+          data: {
+            matchScore: breakdown.score,
+            aiDecision: breakdown.aiDecision,
+            scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            actorId,
+            action: "APPLICATION_RESCORED",
+            targetType: "Application",
+            targetId: applicationId,
+            metadata: {
+              previousScore: existing.matchScore,
+              newScore: breakdown.score,
+              previousDecision: existing.aiDecision,
+              newDecision: breakdown.aiDecision,
+              actorEmail: req.user?.email ?? null,
+            },
+          },
+        });
+
+        return record;
+      });
+
+      res.status(200).json({ application: updated, breakdown });
+    } catch (err) {
+      handleRouteError(res, err, "applications/rescore");
+    }
+  },
+);
 
 export default router;

@@ -31,7 +31,7 @@ export function isPrismaConnectionError(err: unknown): boolean {
       msg.includes("can't reach database server") ||
       msg.includes("econnrefused") ||
       msg.includes("connection terminated") ||
-      msg.includes("database") && msg.includes("unavailable")
+      (msg.includes("database") && msg.includes("unavailable"))
     );
   }
 
@@ -80,14 +80,12 @@ export function handleRouteError(
 export async function resolveActorId(
   user?: AuthUserPayload,
 ): Promise<string | null> {
-  if (!user || user.id.startsWith("demo-")) {
+  // requireAuth has already loaded this user, so no extra query is needed and
+  // audit entries can no longer end up without an actor (#40).
+  if (!user || !user.id || user.id.startsWith("demo-")) {
     return null;
   }
-  const existing = await prisma.user.findUnique({
-    where: { id: user.id },
-    select: { id: true },
-  });
-  return existing?.id ?? null;
+  return user.id;
 }
 
 export async function resolveOrganizationId(
@@ -109,27 +107,42 @@ export async function resolveOrganizationId(
 export async function resolveCandidateProfileId(
   user: AuthUserPayload,
 ): Promise<string | null> {
-  const dbUser = user.id.startsWith("demo-")
-    ? await prisma.user.findUnique({
-        where: { email: user.email },
-        include: { candidateProfile: true },
-      })
-    : await prisma.user.findUnique({
-        where: { id: user.id },
-        include: { candidateProfile: true },
-      });
+  const dbUser = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { candidateProfile: { select: { id: true } } },
+  });
+  // Reads must not create rows: a GET used to silently persist a profile with
+  // a fabricated headline "Open to opportunities" (#19). Callers that need a
+  // profile created do so explicitly (see ensureCandidateProfileId).
+  return dbUser?.candidateProfile?.id ?? null;
+}
 
+/**
+ * Explicit version used by write paths that genuinely need a profile row to
+ * exist (applying to a job, uploading a resume).
+ */
+export async function ensureCandidateProfileId(
+  user: AuthUserPayload,
+): Promise<string | null> {
+  const existing = await resolveCandidateProfileId(user);
+  if (existing) return existing;
+
+  const dbUser = await prisma.user.findUnique({
+    where: { id: user.id },
+    select: { id: true, fullName: true },
+  });
   if (!dbUser) return null;
-  if (dbUser.candidateProfile) return dbUser.candidateProfile.id;
 
-  const createdProfile = await prisma.candidateProfile.create({
-    data: {
+  const created = await prisma.candidateProfile.upsert({
+    where: { userId: dbUser.id },
+    update: {},
+    create: {
       userId: dbUser.id,
-      headline: "Open to opportunities",
+      headline: "",
       skills: [],
       certifications: [],
     },
     select: { id: true },
   });
-  return createdProfile.id;
+  return created.id;
 }

@@ -7,17 +7,11 @@ import {
   resolveCandidateProfileId,
   resolveOrganizationId,
 } from "../lib/routeHelpers";
+import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth, requireRole } from "../middleware/auth";
 import { generateOfferLetterBuffer } from "../services/offerDocxGenerator";
 
 const router = Router();
-
-const EMPLOYER_ROLES = new Set([
-  "RECRUITER",
-  "HIRING_MANAGER",
-  "INTERVIEWER",
-  "COMPANY_ADMIN",
-]);
 
 const OFFER_STATUSES = [
   "Pending Approval",
@@ -67,7 +61,11 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         res.status(200).json({ offers: [], page, limit, total: 0 });
         return;
       }
-      whereClause = { candidateId };
+      // Internally pending offers are not the candidate's business (#69).
+      whereClause = {
+        candidateId,
+        status: { in: ["Offer Released", "Accepted", "Declined", "Revoked"] },
+      };
     } else if (EMPLOYER_ROLES.has(user.role)) {
       if (!user.organizationId || user.organizationId.startsWith("demo-")) {
         res.status(403).json({ error: "Organization membership is required" });
@@ -197,7 +195,9 @@ router.post(
             roleTitle: data.roleTitle.trim(),
             compensation: data.compensation.trim(),
             joiningDate: data.joiningDate.trim(),
-            status: data.status || "Pending Approval",
+            // Offers always start pending approval; a client could previously
+            // create one already "Accepted" (#65).
+            status: "Pending Approval",
           },
           include: {
             job: { select: { id: true, title: true } },
@@ -279,8 +279,9 @@ router.patch(
       }
 
       if (existing.status !== nextStatus) {
+        // A missing transition entry must deny, not allow every move (#66).
         const allowed = ALLOWED_OFFER_TRANSITIONS[existing.status];
-        if (allowed && !allowed.has(nextStatus)) {
+        if (!allowed || !allowed.has(nextStatus)) {
           res.status(400).json({
             error: `Cannot transition offer from "${existing.status}" to "${nextStatus}"`,
           });
@@ -299,6 +300,25 @@ router.patch(
             organization: { select: { id: true, name: true } },
           },
         });
+
+        // Keep the linked application's pipeline stage in sync, otherwise an
+        // accepted offer leaves the candidate stranded in an earlier stage (#67).
+        if (updated.applicationId && existing.status !== updated.status) {
+          const nextStage =
+            updated.status === "Offer Released"
+              ? "Offer Released"
+              : updated.status === "Accepted"
+                ? "Hired"
+                : updated.status === "Declined"
+                  ? "Rejected"
+                  : null;
+          if (nextStage) {
+            await tx.application.update({
+              where: { id: updated.applicationId },
+              data: { stage: nextStage },
+            });
+          }
+        }
 
         await tx.auditLog.create({
           data: {
@@ -357,7 +377,10 @@ router.get("/:id/document", requireAuth, async (req: Request, res: Response) => 
       joiningDate: offer.joiningDate,
       organizationName: offer.organization?.name,
     });
-    const safeName = offer.candidateName.replace(/[^a-zA-Z0-9_-]+/g, "_");
+    // A non-Latin name used to collapse to an empty filename (#68).
+    const safeName =
+      offer.candidateName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") ||
+      "Candidate";
     res.setHeader(
       "Content-Type",
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",

@@ -3,10 +3,17 @@ import { Router, type Request, type Response } from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import prisma from "../lib/prisma";
+import { computeMatchScore } from "../lib/matching";
 import { handleRouteError, resolveActorId } from "../lib/routeHelpers";
+import { isAllowedStage, TERMINAL_STAGES } from "../lib/stages";
 import { requireAuth, requireRole } from "../middleware/auth";
-import { generateCandidateQA, getEffectiveAISettings } from "../services/aiProvider";
-import { searchCandidatesRAG } from "../services/ragSearch";
+import {
+  callAIProvider,
+  generateCandidateQA,
+  getEffectiveAISettings,
+} from "../services/aiProvider";
+import { compressCandidateProfile } from "../services/ollamaOptimizer";
+import { searchCandidatesRAG, findSimilarCandidates } from "../services/ragSearch";
 
 const router = Router();
 
@@ -129,16 +136,25 @@ router.get(
         return;
       }
 
-      const profile = await prisma.candidateProfile.upsert({
+      // A read must not create a row (or a fabricated headline) as a side
+      // effect (#19). New candidates see a blank, unsaved profile instead.
+      const existing = await prisma.candidateProfile.findUnique({
         where: { userId: user.id },
-        update: {},
-        create: {
-          userId: user.id,
-          headline: "Open to opportunities",
-          skills: [],
-          certifications: [],
-        },
       });
+      const profile = existing ?? {
+        id: "",
+        headline: "",
+        phone: "",
+        workStatus: "",
+        city: "",
+        noticePeriod: "",
+        currentCtc: "",
+        expectedCtc: "",
+        summary: "",
+        skills: [],
+        experienceJson: [],
+        certifications: [],
+      };
 
       res.status(200).json({ profile: formatSelfProfile(user, profile) });
     } catch (err) {
@@ -197,10 +213,10 @@ router.patch(
           where: { userId: existingUser.id },
           create: {
             userId: existingUser.id,
-            headline: data.headline?.trim() ?? "Open to opportunities",
+            headline: data.headline?.trim() ?? "",
             phone: data.phone?.trim() ?? "",
             workStatus: data.workStatus?.trim() ?? "",
-            city: nextCity?.trim() ?? "Bengaluru",
+            city: nextCity?.trim() ?? "",
             noticePeriod: nextNotice?.trim() ?? "30 days",
             currentCtc: data.currentCtc?.trim() ?? "",
             expectedCtc: nextExpectedCtc?.trim() ?? "",
@@ -239,6 +255,25 @@ router.patch(
               : {}),
           },
         });
+
+        // Skills drive the match score, so stored applications must be
+        // rescored when the candidate edits them (#24).
+        if (cleanSkills !== undefined) {
+          const applications = await tx.application.findMany({
+            where: { candidateId: profile.id },
+            select: { id: true, job: { select: { skills: true } } },
+          });
+          for (const application of applications) {
+            const nextScore = computeMatchScore(
+              cleanSkills,
+              application.job.skills,
+            );
+            await tx.application.update({
+              where: { id: application.id },
+              data: { matchScore: nextScore },
+            });
+          }
+        }
 
         return { user: updatedUser, profile };
       });
@@ -440,6 +475,13 @@ router.patch(
     const candidateId = String(req.params.id);
     const stage = parsed.data.stage.trim();
 
+    // This endpoint used to accept any string and skip the pipeline guard that
+    // /api/applications enforces (#22).
+    if (!isAllowedStage(stage)) {
+      res.status(400).json({ error: "Unknown application stage" });
+      return;
+    }
+
     try {
       const targetApplication = parsed.data.applicationId
         ? await prisma.application.findUnique({
@@ -469,9 +511,39 @@ router.patch(
         return;
       }
 
-      const updated = await prisma.application.update({
-        where: { id: targetApplication.id },
-        data: { stage },
+      if (
+        !isSuperAdmin &&
+        TERMINAL_STAGES.has(targetApplication.stage) &&
+        targetApplication.stage !== stage
+      ) {
+        res.status(400).json({
+          error: `Cannot move application out of terminal stage "${targetApplication.stage}"`,
+        });
+        return;
+      }
+
+      const actorId = await resolveActorId(req.user);
+      const updated = await prisma.$transaction(async (tx) => {
+        const record = await tx.application.update({
+          where: { id: targetApplication.id },
+          data: { stage },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            actorId,
+            action: "APPLICATION_STAGE_UPDATED",
+            targetType: "Application",
+            targetId: record.id,
+            metadata: {
+              stage: record.stage,
+              previousStage: targetApplication.stage,
+              actorEmail: req.user?.email ?? null,
+            },
+          },
+        });
+
+        return record;
       });
 
       res.status(200).json({
@@ -643,11 +715,46 @@ router.post(
         settings,
       );
 
+      if (qa.hrQuestions.length === 0 && qa.technicalQuestions.length === 0) {
+        // Never present canned questions as AI output (#41).
+        res.status(503).json({
+          error:
+            "No AI provider produced interview questions. Connect a provider in Settings → AI Provider and try again.",
+        });
+        return;
+      }
+
+      // Keep previous sets in parsedMetaJson so regenerating no longer destroys
+      // the questions a panel was already using (#51).
+      const freshProfile = await prisma.candidateProfile.findUnique({
+        where: { id: candidateId },
+        select: { hrQuestionsJson: true, technicalQuestionsJson: true, parsedMetaJson: true },
+      });
+      const meta =
+        freshProfile?.parsedMetaJson &&
+        typeof freshProfile.parsedMetaJson === "object" &&
+        !Array.isArray(freshProfile.parsedMetaJson)
+          ? (freshProfile.parsedMetaJson as Record<string, unknown>)
+          : {};
+      const history = Array.isArray(meta.questionHistory)
+        ? (meta.questionHistory as unknown[])
+        : [];
+      const nextHistory = [
+        {
+          generatedAt: new Date().toISOString(),
+          provider: qa.provider,
+          hrQuestions: freshProfile?.hrQuestionsJson ?? [],
+          technicalQuestions: freshProfile?.technicalQuestionsJson ?? [],
+        },
+        ...history,
+      ].slice(0, 5);
+
       await prisma.candidateProfile.update({
         where: { id: candidateId },
         data: {
           hrQuestionsJson: qa.hrQuestions as unknown as object,
           technicalQuestionsJson: qa.technicalQuestions as unknown as object,
+          parsedMetaJson: { ...meta, questionHistory: nextHistory } as unknown as object,
         },
       });
 
@@ -658,6 +765,190 @@ router.post(
       });
     } catch (err) {
       handleRouteError(res, err, "candidates/generate-questions");
+    }
+  },
+);
+
+function extractJsonFromText(raw: string): Record<string, unknown> | null {
+  const text = raw.trim();
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(candidate.slice(start, end + 1));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+router.post(
+  "/:id/generate-jd-questions",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "INTERVIEWER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const candidateId = String(req.params.id);
+    const bodySchema = z.object({
+      jobId: z.string().optional(),
+      jobDescription: z.string().max(12000).optional(),
+    });
+    const parsedBody = bodySchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      res.status(400).json({
+        error: parsedBody.error.issues[0]?.message || "Invalid payload",
+      });
+      return;
+    }
+
+    const { jobId, jobDescription } = parsedBody.data;
+    if (!jobId && !jobDescription?.trim()) {
+      res.status(400).json({
+        error: "Either jobId or jobDescription is required",
+      });
+      return;
+    }
+
+    try {
+      const candidate = await prisma.candidateProfile.findUnique({
+        where: { id: candidateId },
+        include: { user: { select: { fullName: true, email: true } } },
+      });
+      if (!candidate) {
+        res.status(404).json({ error: "Candidate not found" });
+        return;
+      }
+
+      if (req.user!.role !== "SUPER_ADMIN") {
+        const hasApp = await prisma.application.findFirst({
+          where: { candidateId, job: { organizationId: req.user!.organizationId! } },
+          select: { id: true },
+        });
+        if (!hasApp) {
+          res.status(403).json({
+            error: "You do not have permission to generate questions for this candidate",
+          });
+          return;
+        }
+      }
+
+      let jdContext = jobDescription?.trim() || "";
+      let resolvedJobTitle = "";
+      if (jobId) {
+        const job = await prisma.job.findUnique({
+          where: { id: jobId },
+          select: {
+            id: true,
+            organizationId: true,
+            title: true,
+            department: true,
+            experience: true,
+            skills: true,
+            description: true,
+          },
+        });
+        if (!job) {
+          res.status(404).json({ error: "Job not found" });
+          return;
+        }
+        if (
+          req.user!.role !== "SUPER_ADMIN" &&
+          job.organizationId !== req.user!.organizationId
+        ) {
+          res.status(403).json({ error: "You do not have permission to access this job" });
+          return;
+        }
+        resolvedJobTitle = job.title;
+        jdContext = [
+          `Title: ${job.title}`,
+          job.department ? `Department: ${job.department}` : "",
+          job.experience ? `Experience: ${job.experience}` : "",
+          job.skills.length ? `Required Skills: ${job.skills.join(", ")}` : "",
+          job.description ? `Description:\n${job.description}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+      }
+
+      const settings = await getEffectiveAISettings(req.user!.organizationId);
+      const compressed = compressCandidateProfile({
+        fullName: candidate.user.fullName,
+        headline: candidate.headline,
+        city: candidate.city,
+        noticePeriod: candidate.noticePeriod,
+        summary: candidate.summary,
+        skills: candidate.skills,
+        experienceJson: candidate.experienceJson,
+      });
+
+      const aiRes = await callAIProvider(
+        `Generate 4 JD-specific HR interview questions+answers and 4 JD-specific Technical interview questions+answers tailored to this candidate for the target job.\nReturn strict JSON: {"hrQuestions":[{"question":string,"answer":string}],"technicalQuestions":[{"question":string,"answer":string}]}\n\nTARGET JOB:\n${jdContext.slice(0, 5000)}\n\nCANDIDATE:\n${JSON.stringify(compressed)}`,
+        "You are a senior hiring panelist. Return valid JSON only with concise, job-specific and candidate-specific questions and strong expected answers.",
+        settings,
+      );
+
+      const parsedJson = aiRes.text ? extractJsonFromText(aiRes.text) : null;
+      const norm = (arr: unknown) =>
+        Array.isArray(arr)
+          ? arr
+              .filter((x) => x && typeof x === "object")
+              .map((x) => {
+                const r = x as Record<string, unknown>;
+                return {
+                  question: String(r.question || "").trim(),
+                  answer: String(r.answer || "").trim(),
+                };
+              })
+              .filter((x) => x.question && x.answer)
+              .slice(0, 4)
+          : [];
+
+      const hrQuestions = parsedJson ? norm(parsedJson.hrQuestions) : [];
+      const technicalQuestions = parsedJson ? norm(parsedJson.technicalQuestions) : [];
+
+      if (hrQuestions.length === 0 && technicalQuestions.length === 0) {
+        res.status(503).json({
+          error:
+            aiRes.error ||
+            "No AI provider produced JD-specific interview questions. Connect a provider in Settings -> AI Provider and try again.",
+          attempted: aiRes.attempted ?? [],
+        });
+        return;
+      }
+
+      res.status(200).json({
+        hrQuestions,
+        technicalQuestions,
+        provider: aiRes.provider,
+        jobId: jobId ?? null,
+        jobTitle: resolvedJobTitle || undefined,
+      });
+    } catch (err) {
+      handleRouteError(res, err, "candidates/generate-jd-questions");
+    }
+  },
+);
+
+router.get(
+  "/:id/similar",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "INTERVIEWER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const candidateId = String(req.params.id);
+    const limit = Math.min(20, Math.max(1, Number.parseInt(String(req.query.limit ?? "5"), 10) || 5));
+    try {
+      const similar = await findSimilarCandidates(
+        candidateId,
+        req.user!.organizationId,
+        req.user!.role === "SUPER_ADMIN",
+        limit,
+      );
+      res.status(200).json({ candidateId, similar });
+    } catch (err) {
+      handleRouteError(res, err, "candidates/similar");
     }
   },
 );

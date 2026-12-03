@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router"
 import {
   Area,
@@ -32,6 +32,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   Search,
   Send,
   SlidersHorizontal,
@@ -53,6 +54,10 @@ import { SharedCalendarView } from "../components/calendar/SharedCalendarView"
 import { AvailableSlotsPanel } from "../components/interviews/AvailableSlotsPanel"
 import { InterviewFeedbackModal } from "../components/interviews/InterviewFeedbackModal"
 import { ScheduleInterviewModal } from "../components/interviews/ScheduleInterviewModal"
+import {
+  AlgorithmBreakdownCard,
+  type ScoreBreakdownData,
+} from "../components/AlgorithmBreakdownCard"
 import {
   Avatar,
   Badge,
@@ -985,6 +990,129 @@ export function CreateJobPage() {
   const [addingManager, setAddingManager] = useState(false)
   const [newManagerInput, setNewManagerInput] = useState("")
 
+  const draftKey = `mc_job_draft_${user?.id || "anon"}`
+  const [draftRestored, setDraftRestored] = useState(false)
+  const restoredKeyRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (restoredKeyRef.current === draftKey) return
+    restoredKeyRef.current = draftKey
+    try {
+      const raw = localStorage.getItem(draftKey)
+      if (!raw) return
+      const draft = JSON.parse(raw) as Record<string, unknown>
+      if (!draft || typeof draft !== "object") return
+      if (typeof draft.step === "number" && draft.step >= 1 && draft.step <= 5) setStep(draft.step)
+      if (typeof draft.title === "string") setTitle(draft.title)
+      if (typeof draft.department === "string") setDepartment(draft.department)
+      if (typeof draft.employmentType === "string") setEmploymentType(draft.employmentType)
+      if (typeof draft.workplaceType === "string") setWorkplaceType(draft.workplaceType)
+      if (typeof draft.location === "string") setLocation(draft.location)
+      if (typeof draft.minSalary === "string") setMinSalary(draft.minSalary)
+      if (typeof draft.maxSalary === "string") setMaxSalary(draft.maxSalary)
+      if (typeof draft.experienceRange === "string") setExperienceRange(draft.experienceRange)
+      if (typeof draft.description === "string") setDescription(draft.description)
+      if (typeof draft.requiredSkills === "string") setRequiredSkills(draft.requiredSkills)
+      if (typeof draft.screeningQ1 === "string") setScreeningQ1(draft.screeningQ1)
+      if (typeof draft.screeningQ2 === "string") setScreeningQ2(draft.screeningQ2)
+      if (typeof draft.autoShortlistThreshold === "number") {
+        setAutoShortlistThreshold(draft.autoShortlistThreshold)
+      }
+      if (typeof draft.hiringManager === "string") setHiringManager(draft.hiringManager)
+      setDraftRestored(true)
+    } catch {
+      // Ignore malformed or unavailable localStorage
+    }
+  }, [draftKey])
+
+  useEffect(() => {
+    if (restoredKeyRef.current !== draftKey || published || saved) return
+    const hasEdits = Boolean(
+      title ||
+        minSalary ||
+        maxSalary ||
+        description ||
+        requiredSkills ||
+        screeningQ1 ||
+        screeningQ2 ||
+        step > 1 ||
+        department !== "Engineering" ||
+        workplaceType !== "Hybrid" ||
+        location !== "Bengaluru, Karnataka" ||
+        autoShortlistThreshold !== 80,
+    )
+    if (!hasEdits) return
+    try {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          step,
+          title,
+          department,
+          employmentType,
+          workplaceType,
+          location,
+          minSalary,
+          maxSalary,
+          experienceRange,
+          description,
+          requiredSkills,
+          screeningQ1,
+          screeningQ2,
+          autoShortlistThreshold,
+          hiringManager,
+        }),
+      )
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+  }, [
+    draftKey,
+    published,
+    saved,
+    step,
+    title,
+    department,
+    employmentType,
+    workplaceType,
+    location,
+    minSalary,
+    maxSalary,
+    experienceRange,
+    description,
+    requiredSkills,
+    screeningQ1,
+    screeningQ2,
+    autoShortlistThreshold,
+    hiringManager,
+  ])
+
+  const handleDiscardDraft = () => {
+    try {
+      localStorage.removeItem(draftKey)
+    } catch {
+      // Ignore storage errors
+    }
+    setStep(1)
+    setTitle("")
+    setDepartment("Engineering")
+    setEmploymentType(jobTypeParam === "internship" ? "Internship" : "Full-time")
+    setWorkplaceType("Hybrid")
+    setLocation("Bengaluru, Karnataka")
+    setMinSalary("")
+    setMaxSalary("")
+    setExperienceRange(jobTypeParam === "internship" ? "0–1 years" : "3–6 years")
+    setDescription("")
+    setRequiredSkills("")
+    setScreeningQ1("")
+    setScreeningQ2("")
+    setAutoShortlistThreshold(80)
+    setHiringManager(user?.fullName || "")
+    setFormError("")
+    setSaved(false)
+    setDraftRestored(false)
+  }
+
   const vacancyTitle =
     jobTypeParam === "hot"
       ? "Hot Vacancy (3x Visibility & Priority Requisition)"
@@ -1001,13 +1129,94 @@ export function CreateJobPage() {
   const [aiSuggestions, setAiSuggestions] = useState<{ provider: string; text: string } | null>(null)
   const [aiError, setAiError] = useState("")
   const [aiLoading, setAiLoading] = useState(false)
+  const [jdGenerating, setJdGenerating] = useState(false)
+  const [jdGenerateError, setJdGenerateError] = useState("")
+  const [jdGenerateNotice, setJdGenerateNotice] = useState("")
+
+  const generateFullJd = async () => {
+    if (!token) {
+      setJdGenerateError("Sign in again to use AI JD generation.")
+      return
+    }
+    if (!title.trim()) {
+      setJdGenerateError("Enter a job title first so AI can generate a tailored JD.")
+      return
+    }
+    setJdGenerating(true)
+    setJdGenerateError("")
+    setJdGenerateNotice("")
+    try {
+      const res = await fetch("/api/jobs/generate", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          title: title.trim(),
+          department,
+          employmentType,
+          workplaceType,
+          location,
+          experienceRange,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        title?: string
+        description?: string
+        skills?: string[] | string
+        screeningQuestions?: string[]
+        provider?: string
+        error?: string
+        detail?: string
+      }
+      if (!res.ok) {
+        setJdGenerateError(
+          [data.error || "Unable to generate JD.", data.detail]
+            .filter(Boolean)
+            .join(" — "),
+        )
+        return
+      }
+      if (data.title && data.title.trim()) setTitle(data.title.trim())
+      if (data.description && data.description.trim()) {
+        setDescription(data.description.trim().slice(0, 10_000))
+      }
+      if (Array.isArray(data.skills) && data.skills.length > 0) {
+        setRequiredSkills(data.skills.join(", "))
+      } else if (typeof data.skills === "string" && data.skills.trim()) {
+        setRequiredSkills(data.skills.trim())
+      }
+      if (Array.isArray(data.screeningQuestions)) {
+        if (!screeningQ1.trim() && data.screeningQuestions[0]) {
+          setScreeningQ1(data.screeningQuestions[0])
+        }
+        if (!screeningQ2.trim() && data.screeningQuestions[1]) {
+          setScreeningQ2(data.screeningQuestions[1])
+        }
+      }
+      setJdGenerateNotice(
+        `Generated title, description, and skills${data.provider ? ` via ${data.provider}` : ""}.`,
+      )
+    } catch {
+      setJdGenerateError("Network error while contacting AI JD generator.")
+    } finally {
+      setJdGenerating(false)
+    }
+  }
 
   const requestAiSuggestions = async () => {
-    setAssistant(true)
+    // Validate before opening the assistant panel, and never submit a
+    // placeholder title the user did not write (#103).
     if (!token) {
       setAiError("Sign in again to use the AI assistant.")
       return
     }
+    if (!title.trim()) {
+      setAiError("Add a job title before asking the AI assistant.")
+      return
+    }
+    setAssistant(true)
     setAiLoading(true)
     setAiError("")
     setAiSuggestions(null)
@@ -1018,10 +1227,7 @@ export function CreateJobPage() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          title: title.trim() || "Untitled role",
-          description,
-        }),
+        body: JSON.stringify({ title: title.trim(), description }),
       })
       const data = (await res.json().catch(() => ({}))) as {
         text?: string
@@ -1045,18 +1251,30 @@ export function CreateJobPage() {
 
   const handleApplyAiSuggestions = () => {
     if (!aiSuggestions?.text) return
-    setDescription((prev) => `${prev.trimEnd()}\n\n${aiSuggestions.text}`)
+    // The API caps descriptions at 10,000 characters; appending blindly made
+    // saving fail with a 400 (#104).
+    const MAX_DESCRIPTION = 10_000
+    setDescription((prev) => {
+      const merged = `${prev.trimEnd()}\n\n${aiSuggestions.text}`
+      return merged.slice(0, MAX_DESCRIPTION)
+    })
     setAssistant(false)
   }
 
   const [formError, setFormError] = useState("")
 
   const parseNumericSal = (val: string): number => {
-    const cleaned = val.replace(/[₹,\s]/g, "")
-    if (cleaned.toLowerCase().endsWith("l")) {
-      return Number(cleaned.slice(0, -1)) * 100000
-    }
-    return Number(cleaned.replace(/[^\d.]/g, ""))
+    // `replace(/[^\d.]/g, "")` turned "10-15" into 1015 (#105). Read the first
+    // number and honour k / L / LPA suffixes like the server does.
+    const raw = val.toLowerCase().replace(/[₹,\s]/g, "")
+    const match = raw.match(/(\d+(?:\.\d+)?)/)
+    if (!match) return Number.NaN
+    const amount = Number(match[1])
+    if (!Number.isFinite(amount)) return Number.NaN
+    const suffix = raw.slice((match.index ?? 0) + match[0].length)
+    if (suffix.startsWith("l")) return amount * 100000
+    if (suffix.startsWith("k")) return amount * 1000
+    return amount < 200 ? amount * 100000 : amount
   }
 
   const validateStep = (s: number): string | null => {
@@ -1107,7 +1325,7 @@ export function CreateJobPage() {
     setStep(targetStep)
   }
 
-  const handlePublish = (asDraft = false) => {
+  const handlePublish = async (asDraft = false) => {
     setFormError("")
     if (!title.trim()) {
       setFormError("Job title is required.")
@@ -1131,7 +1349,7 @@ export function CreateJobPage() {
       if (num >= 100000) return `₹${Math.round((num / 100000) * 10) / 10}L`
       return `₹${Math.round(num).toLocaleString("en-IN")}`
     }
-    addJob({
+    const created = await addJob({
       title: title.trim(),
       company: user?.organizationName?.trim() || "Your organization",
       department,
@@ -1147,6 +1365,18 @@ export function CreateJobPage() {
       screeningQuestions: [screeningQ1, screeningQ2].filter(Boolean),
       autoShortlistThreshold,
     })
+    if (!created) {
+      setFormError(
+        "The job could not be saved on the server. Check your connection and try again.",
+      )
+      return
+    }
+    try {
+      localStorage.removeItem(draftKey)
+    } catch {
+      // Ignore storage errors
+    }
+    setDraftRestored(false)
     if (asDraft) {
       setSaved(true)
     } else {
@@ -1154,13 +1384,31 @@ export function CreateJobPage() {
     }
   }
 
+  const hasDraftContent = Boolean(
+    title ||
+      minSalary ||
+      maxSalary ||
+      description ||
+      requiredSkills ||
+      screeningQ1 ||
+      screeningQ2 ||
+      step > 1,
+  )
+
   return (
     <>
       <div className="back-row">
         <Button variant="ghost" onClick={() => navigate("/employer/jobs")}>
           <ArrowLeft size={16} /> Back to jobs
         </Button>
-        <span>Step {step} of 5{saved ? " · Draft saved" : ""}</span>
+        <div className="flex items-center gap-2.5">
+          {draftRestored && (
+            <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
+              Draft restored
+            </span>
+          )}
+          <span>Step {step} of 5{saved ? " · Draft saved" : ""}</span>
+        </div>
       </div>
       {formError && (
         <div className="mb-3 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
@@ -1172,9 +1420,16 @@ export function CreateJobPage() {
         title={`Create Job · ${vacancyTitle}`}
         description="Define the role, requirements, compensation, and autonomous screening workflow."
         actions={
-          <Button variant="secondary" onClick={() => handlePublish(true)}>
-            Save draft
-          </Button>
+          <div className="flex items-center gap-2">
+            {(draftRestored || hasDraftContent) && (
+              <Button variant="ghost" onClick={handleDiscardDraft}>
+                Discard Draft
+              </Button>
+            )}
+            <Button variant="secondary" onClick={() => handlePublish(true)}>
+              Save draft
+            </Button>
+          </div>
         }
       />
 
@@ -1305,7 +1560,21 @@ export function CreateJobPage() {
                     <Button variant="ghost" onClick={requestAiSuggestions} aria-label="Improve with AI">
                       <WandSparkles /> Improve with AI
                     </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={() => void generateFullJd()}
+                      disabled={jdGenerating}
+                      aria-label="AI Generate JD"
+                    >
+                      <Sparkles size={14} /> {jdGenerating ? "Generating JD..." : "AI Generate JD"}
+                    </Button>
                   </div>
+                  {jdGenerateError && (
+                    <p className="text-xs text-rose-600 mt-1.5 font-medium">{jdGenerateError}</p>
+                  )}
+                  {jdGenerateNotice && (
+                    <p className="text-xs text-emerald-700 mt-1.5 font-medium">{jdGenerateNotice}</p>
+                  )}
                   <textarea
                     id="job-description"
                     className="textarea"
@@ -1864,11 +2133,107 @@ export function CandidatesPage() {
 
 export function CandidateProfilePage() {
   const { id } = useParams()
+  const { token } = useAuth()
   const { candidatesList, updateCandidateStage, addCandidateNote } = useAppState()
   const c = candidatesList.find((item) => item.id === id)
   const navigate = useNavigate()
   const [noteInput, setNoteInput] = useState("")
   const [resumeOpen, setResumeOpen] = useState(false)
+  const [linkedApp, setLinkedApp] = useState<{
+    id: string
+    jobTitle?: string
+    matchScore: number
+    aiDecision?: string
+    scoreBreakdown?: ScoreBreakdownData | null
+  } | null>(null)
+  const [rescoring, setRescoring] = useState(false)
+  const [rescoreError, setRescoreError] = useState("")
+
+  useEffect(() => {
+    if (!token || !c || c.id.startsWith("cand-")) {
+      setLinkedApp(null)
+      return
+    }
+    let active = true
+    void fetch("/api/applications", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: {
+        applications?: Array<{
+          id: string
+          candidateId?: string
+          matchScore?: number | null
+          aiDecision?: string | null
+          scoreBreakdown?: ScoreBreakdownData | null
+          job?: { title?: string } | null
+        }>
+      } | null) => {
+        if (!active || !data?.applications) return
+        const found = data.applications.find((app) => app.candidateId === c.id)
+        if (found) {
+          setLinkedApp({
+            id: found.id,
+            jobTitle: found.job?.title,
+            matchScore: typeof found.matchScore === "number" ? found.matchScore : c.match,
+            aiDecision: found.aiDecision || undefined,
+            scoreBreakdown: found.scoreBreakdown || null,
+          })
+        }
+      })
+      .catch(() => {
+        // Keep fallback match score when offline
+      })
+    return () => {
+      active = false
+    }
+  }, [token, c])
+
+  const handleRescore = async () => {
+    if (!token || !linkedApp) {
+      setRescoreError("No active job application linked to this candidate for re-scoring.")
+      return
+    }
+    setRescoring(true)
+    setRescoreError("")
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(linkedApp.id)}/rescore`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        application?: {
+          matchScore?: number
+          aiDecision?: string
+          scoreBreakdown?: ScoreBreakdownData | null
+        }
+        matchScore?: number
+        aiDecision?: string
+        scoreBreakdown?: ScoreBreakdownData | null
+        error?: string
+      }
+      if (!res.ok) {
+        setRescoreError(data.error || "Failed to re-score application.")
+        return
+      }
+      const nextApp = data.application || data
+      setLinkedApp((prev) =>
+        prev
+          ? {
+              ...prev,
+              matchScore:
+                typeof nextApp.matchScore === "number" ? nextApp.matchScore : prev.matchScore,
+              aiDecision: nextApp.aiDecision || prev.aiDecision,
+              scoreBreakdown: nextApp.scoreBreakdown ?? prev.scoreBreakdown,
+            }
+          : prev,
+      )
+    } catch {
+      setRescoreError("Network error while re-scoring application.")
+    } finally {
+      setRescoring(false)
+    }
+  }
 
   if (!c) {
     return (
@@ -1998,24 +2363,33 @@ export function CandidateProfilePage() {
           <CandidateQAPanel candidateId={c.id} />
         </div>
         <aside className="profile-side">
-          <Card className="match-summary">
-            <span className="eyebrow">AI-assisted match</span>
-            <div className="big-score">
-              {c.match}
-              <small>%</small>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="eyebrow">Explainable AI Match</span>
+              <Button
+                variant="secondary"
+                className="h-7 text-xs px-2.5"
+                onClick={() => void handleRescore()}
+                disabled={rescoring}
+              >
+                <RefreshCw size={12} className={rescoring ? "animate-spin" : ""} />{" "}
+                {rescoring ? "Re-scoring..." : "Re-score"}
+              </Button>
             </div>
-            <strong>Strong potential fit</strong>
-            <p>
-              Based on role requirements and profile evidence. Review context
-              before deciding.
-            </p>
-            <Button
-              variant="secondary"
-              onClick={() => navigate("/employer/matching")}
-            >
-              View match explanation
-            </Button>
-          </Card>
+            {rescoreError && (
+              <p className="text-xs text-rose-600">{rescoreError}</p>
+            )}
+            <AlgorithmBreakdownCard
+              candidateName={c.name}
+              roleTitle={linkedApp?.jobTitle || c.role}
+              matchScore={linkedApp?.matchScore ?? c.match}
+              aiDecision={linkedApp?.aiDecision}
+              scoreBreakdown={linkedApp?.scoreBreakdown}
+              matchedSkills={c.skills}
+              summary={c.summary}
+              compact
+            />
+          </div>
           <Card>
             <h3>Candidate details</h3>
             <dl>
@@ -3031,10 +3405,13 @@ export function InterviewsPage() {
 
 function CandidateQAPanel({ candidateId }: { candidateId: string }) {
   const { token } = useAuth()
+  const { jobsList } = useAppState()
   const [tab, setTab] = useState<"hr" | "technical">("hr")
+  const [selectedJobId, setSelectedJobId] = useState("")
   const [hrQuestions, setHrQuestions] = useState<Array<{ question: string; answer: string }>>([])
   const [technicalQuestions, setTechnicalQuestions] = useState<Array<{ question: string; answer: string }>>([])
   const [loading, setLoading] = useState(false)
+  const [jdLoading, setJdLoading] = useState(false)
   const [provider, setProvider] = useState("")
   const [error, setError] = useState("")
 
@@ -3067,6 +3444,54 @@ function CandidateQAPanel({ candidateId }: { candidateId: string }) {
     }
   }
 
+  const generateJdQuestions = async () => {
+    if (!token || candidateId.startsWith("cand-")) {
+      setError("Sign in with a live candidate record to generate JD-specific questions.")
+      return
+    }
+    const targetJob = jobsList.find((j) => j.id === selectedJobId) || jobsList[0]
+    setJdLoading(true)
+    setError("")
+    try {
+      const res = await fetch(
+        `/api/candidates/${encodeURIComponent(candidateId)}/generate-jd-questions`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(
+            targetJob && !targetJob.id.startsWith("job-")
+              ? { jobId: targetJob.id }
+              : {
+                  jobDescription: targetJob
+                    ? `${targetJob.title}${targetJob.department ? ` - ${targetJob.department}` : ""}`
+                    : "Software Engineering Role",
+                },
+          ),
+        },
+      )
+      const data = (await res.json().catch(() => ({}))) as {
+        hrQuestions?: Array<{ question: string; answer: string }>
+        technicalQuestions?: Array<{ question: string; answer: string }>
+        provider?: string
+        error?: string
+      }
+      if (!res.ok) {
+        setError(data.error || "Unable to generate JD questions")
+        return
+      }
+      setHrQuestions(data.hrQuestions || [])
+      setTechnicalQuestions(data.technicalQuestions || [])
+      setProvider(data.provider || "JD-Tailored AI")
+    } catch {
+      setError("Network error while generating JD questions.")
+    } finally {
+      setJdLoading(false)
+    }
+  }
+
   const activeList = tab === "hr" ? hrQuestions : technicalQuestions
 
   return (
@@ -3076,9 +3501,31 @@ function CandidateQAPanel({ candidateId }: { candidateId: string }) {
           <h2>AI Interview Q&amp;A Kit</h2>
           {provider && <Badge tone="purple">{provider}</Badge>}
         </div>
-        <Button variant="secondary" onClick={() => void generateQA()} disabled={loading}>
-          <Sparkles size={14} /> {loading ? "Generating..." : "Regenerate Q&A"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {jobsList.length > 0 && (
+            <Select
+              value={selectedJobId || jobsList[0]?.id || ""}
+              onChange={(e) => setSelectedJobId(e.target.value)}
+              className="h-8 text-xs w-44"
+            >
+              {jobsList.map((job) => (
+                <option key={job.id} value={job.id}>
+                  {job.title}
+                </option>
+              ))}
+            </Select>
+          )}
+          <Button
+            variant="secondary"
+            onClick={() => void generateJdQuestions()}
+            disabled={jdLoading || loading}
+          >
+            <WandSparkles size={14} /> {jdLoading ? "Generating..." : "Generate JD Questions"}
+          </Button>
+          <Button variant="secondary" onClick={() => void generateQA()} disabled={loading || jdLoading}>
+            <Sparkles size={14} /> {loading ? "Generating..." : "Regenerate Q&A"}
+          </Button>
+        </div>
       </div>
 
       <div className="flex gap-2">

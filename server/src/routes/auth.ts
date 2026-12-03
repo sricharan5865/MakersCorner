@@ -13,8 +13,34 @@ import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
 
 const router = Router();
 
-// Precomputed valid bcrypt hash used to equalize timing when email is not found (#1)
-const DUMMY_PASSWORD_HASH = bcrypt.hashSync("DummyTimingEqualizer!2026", 10);
+// Valid bcrypt hash used to equalize timing when the email is unknown (#1).
+// Hashing is async and memoized: the old hashSync call blocked the event loop
+// during module load (#14).
+let dummyPasswordHashPromise: Promise<string> | null = null;
+function getDummyPasswordHash(): Promise<string> {
+  if (!dummyPasswordHashPromise) {
+    dummyPasswordHashPromise = bcrypt.hash("DummyTimingEqualizer!2026", 10);
+  }
+  return dummyPasswordHashPromise;
+}
+
+const PASSWORD_MIN_LENGTH = 8;
+
+/** bcrypt silently truncates input after 72 BYTES, not characters (#13). */
+function bcryptByteLength(pw: string): number {
+  return Buffer.byteLength(pw, "utf8");
+}
+
+const passwordField = (label: string) =>
+  z
+    .string()
+    .min(PASSWORD_MIN_LENGTH, `${label} must be at least ${PASSWORD_MIN_LENGTH} characters`)
+    .refine((pw) => bcryptByteLength(pw) <= 72, {
+      message: "Password is too long (max 72 bytes; non-ASCII characters count as multiple bytes)",
+    })
+    .refine((pw) => !COMMON_WEAK_PASSWORDS.has(pw.toLowerCase()), {
+      message: "Please choose a stronger, less common password",
+    });
 
 const COMMON_WEAK_PASSWORDS = new Set([
   "123456",
@@ -63,7 +89,12 @@ function setNoStore(res: Response): void {
 
 function writeLoginAuditAsync(params: {
   actorId: string;
-  action: "USER_LOGIN_SUCCEEDED" | "USER_LOGIN_FAILED" | "USER_LOGOUT" | "USER_PASSWORD_CHANGED";
+  action:
+    | "USER_LOGIN_SUCCEEDED"
+    | "USER_LOGIN_FAILED"
+    | "USER_LOGOUT"
+    | "USER_PASSWORD_CHANGED"
+    | "EMPLOYER_SIGNUP_PENDING_APPROVAL";
   targetId: string;
   metadata: Prisma.InputJsonValue;
 }): void {
@@ -85,13 +116,7 @@ function writeLoginAuditAsync(params: {
 const registerSchema = z
   .object({
     email: z.string().trim().email("Enter a valid email address").max(254),
-    password: z
-      .string()
-      .min(6, "Password must be at least 6 characters")
-      .max(72, "Password cannot exceed 72 characters")
-      .refine((pw) => !COMMON_WEAK_PASSWORDS.has(pw.toLowerCase()), {
-        message: "Please choose a stronger, less common password",
-      }),
+    password: passwordField("Password"),
     fullName: z.string().trim().min(1, "Full name is required").max(120),
     portal: z.enum(["candidate", "employer"]).default("candidate"),
     organizationName: z.string().trim().max(150).optional(),
@@ -128,13 +153,7 @@ const loginSchema = z.object({
 
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1, "Current password is required").max(72),
-  newPassword: z
-    .string()
-    .min(6, "New password must be at least 6 characters")
-    .max(72, "New password cannot exceed 72 characters")
-    .refine((pw) => !COMMON_WEAK_PASSWORDS.has(pw.toLowerCase()), {
-      message: "Please choose a stronger, less common password",
-    }),
+  newPassword: passwordField("New password"),
 });
 
 router.post("/register", registerRateLimiter, async (req: Request, res: Response) => {
@@ -171,14 +190,70 @@ router.post("/register", registerRateLimiter, async (req: Request, res: Response
   } = parsed.data;
   const normalizedEmail = email.toLowerCase().trim();
 
-  if (portal === "employer") {
-    res.status(403).json({
-      error: "Enterprise/employer accounts can only be provisioned by a Platform Admin.",
-    });
-    return;
-  }
-
   try {
+    if (portal === "employer") {
+      // Employer self-registration creates a PENDING_APPROVAL organization and
+      // a COMPANY_ADMIN, but no session: an admin must approve first (#11).
+      const orgName = organizationName!.trim();
+      const existingUser = await prisma.user.findUnique({
+        where: { email: normalizedEmail },
+        select: { id: true },
+      });
+      if (existingUser) {
+        res.status(409).json({ error: "An account with this email already exists" });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+      const createdUser = await prisma.$transaction(async (tx) => {
+        const org = await tx.organization.create({
+          data: {
+            name: orgName,
+            status: "PENDING_APPROVAL",
+            seatsUsed: 1,
+          },
+          select: { id: true, name: true },
+        });
+
+        return tx.user.create({
+          data: {
+            email: normalizedEmail,
+            passwordHash,
+            fullName: fullName.trim(),
+            role: "COMPANY_ADMIN",
+            organizationId: org.id,
+          },
+          include: { organization: true },
+        });
+      });
+
+      writeLoginAuditAsync({
+        actorId: createdUser.id,
+        action: "EMPLOYER_SIGNUP_PENDING_APPROVAL",
+        targetId: createdUser.id,
+        metadata: {
+          email: normalizedEmail,
+          organizationId: createdUser.organizationId,
+          ip: getClientIp(req),
+        },
+      });
+
+      res.status(202).json({
+        pendingApproval: true,
+        message:
+          "Your organization has been created and is awaiting platform approval. We will notify you once it is reviewed.",
+        user: {
+          id: createdUser.id,
+          email: createdUser.email,
+          fullName: createdUser.fullName,
+          role: createdUser.role,
+          organizationId: createdUser.organizationId,
+          organizationName: createdUser.organization?.name ?? null,
+        },
+      });
+      return;
+    }
+
     const passwordHash = await bcrypt.hash(password, 10);
 
     const createdUser = await prisma.$transaction(async (tx) => {
@@ -191,11 +266,11 @@ router.post("/register", registerRateLimiter, async (req: Request, res: Response
           role: "CANDIDATE",
           candidateProfile: {
             create: {
-              headline: headline?.trim() || "Open to opportunities",
+              headline: headline?.trim() || "",
               phone: phone?.trim() || "",
               workStatus: workStatus?.trim() || "",
-              city: city?.trim() || "Bengaluru",
-              noticePeriod: noticePeriod?.trim() || "30 days",
+              city: city?.trim() || "",
+              noticePeriod: noticePeriod?.trim() || "",
               summary: "",
               skills: skills ?? [],
               certifications: [],
@@ -255,9 +330,10 @@ router.post("/login", loginIpLimiter, loginAccountLimiter, async (req: Request, 
     });
 
     // Always run bcrypt.compare to prevent email enumeration by timing (#1)
+    const dummyHash = await getDummyPasswordHash();
     const passwordMatches = await bcrypt.compare(
       parsed.data.password,
-      user ? user.passwordHash : DUMMY_PASSWORD_HASH,
+      user ? user.passwordHash : dummyHash,
     );
 
     if (!user || !passwordMatches) {

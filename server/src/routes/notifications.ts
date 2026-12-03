@@ -15,18 +15,23 @@ type NotificationItem = {
 };
 
 function relativeTime(date: Date): string {
+  // Rounding made "in 11 hours" read as "Tomorrow" (#111).
   const diffMs = date.getTime() - Date.now();
-  const diffDays = Math.round(diffMs / 86_400_000);
-  if (diffDays === 0) return "Today";
-  if (diffDays === 1) return "Tomorrow";
-  if (diffDays > 1) return `in ${diffDays} days`;
+  const diffDays = Math.floor(diffMs / 86_400_000);
+  if (diffMs >= 0 && diffMs < 86_400_000) {
+    return diffDays === 0 ? "Today" : "Tomorrow";
+  }
+  if (diffDays >= 1) return `in ${diffDays} days`;
   if (diffDays === -1) return "Yesterday";
   return `${Math.abs(diffDays)} days ago`;
 }
 
+// UTC day boundary keeps "today" stable regardless of server locale (#111).
 function startOfToday(): Date {
   const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  );
 }
 
 async function candidateNotifications(userId: string): Promise<NotificationItem[]> {
@@ -80,6 +85,8 @@ async function candidateNotifications(userId: string): Promise<NotificationItem[
       ? prisma.job.count({
           where: {
             status: "ACTIVE",
+            // Count only live tenants' roles, not suspended ones (#111).
+            organization: { status: { in: ["ACTIVE", "TRIAL"] } },
             createdAt: { gte: new Date(now.getTime() - 7 * 86_400_000) },
             skills: { hasSome: skills },
           },

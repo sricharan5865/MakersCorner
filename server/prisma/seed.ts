@@ -3,10 +3,49 @@ import bcrypt from "bcryptjs"
 
 const prisma = new PrismaClient()
 
-async function main() {
-  const passwordHash = await bcrypt.hash("Demo@1234", 10)
+/**
+ * Development seed.
+ *
+ * Everything here must be internally consistent: seat counts are derived from
+ * real users (not hand-written), dates are relative to today, and the seeded
+ * application points at the resume row that was actually created.
+ */
 
-  // 1. Seed Organizations
+const SEED_PASSWORD = "Demo@1234"
+
+function atLocalTime(daysFromNow: number, hour: number, minute: number): Date {
+  const d = new Date()
+  d.setDate(d.getDate() + daysFromNow)
+  d.setHours(hour, minute, 0, 0)
+  return d
+}
+
+function ymd(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, "0")
+  const day = String(date.getDate()).padStart(2, "0")
+  return `${y}-${m}-${day}`
+}
+
+async function syncSeats(organizationId: string): Promise<void> {
+  const activeUsers = await prisma.user.count({
+    where: { organizationId, isActive: true },
+  })
+  await prisma.organization.update({
+    where: { id: organizationId },
+    data: { seatsUsed: activeUsers },
+  })
+}
+
+async function main() {
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_PROD_SEED !== "1") {
+    throw new Error(
+      "Refusing to seed demo data in production. Set ALLOW_PROD_SEED=1 if this is intentional.",
+    )
+  }
+
+  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10)
+
   const nexora = await prisma.organization.upsert({
     where: { id: "org-nexora" },
     update: {},
@@ -16,49 +55,11 @@ async function main() {
       industry: "Enterprise SaaS",
       plan: "SCALE",
       seatsTotal: 50,
-      seatsUsed: 42,
-      creditsCap: 10000,
-      creditsUsed: 2580,
       region: "ap-south-1",
       status: "ACTIVE",
     },
   })
 
-  await prisma.organization.upsert({
-    where: { id: "org-tata" },
-    update: {},
-    create: {
-      id: "org-tata",
-      name: "Tata Group Global",
-      industry: "Conglomerate",
-      plan: "ENTERPRISE",
-      seatsTotal: 500,
-      seatsUsed: 480,
-      creditsCap: 100000,
-      creditsUsed: 84200,
-      region: "ap-south-1",
-      status: "ACTIVE",
-    },
-  })
-
-  await prisma.organization.upsert({
-    where: { id: "org-zentrix" },
-    update: {},
-    create: {
-      id: "org-zentrix",
-      name: "Zentrix Labs",
-      industry: "Developer Tools",
-      plan: "SCALE",
-      seatsTotal: 75,
-      seatsUsed: 64,
-      creditsCap: 15000,
-      creditsUsed: 6100,
-      region: "ap-southeast-1",
-      status: "ACTIVE",
-    },
-  })
-
-  // 2. Seed Demo Users (Candidate, Employer, Platform Admin)
   const candidateUser = await prisma.user.upsert({
     where: { email: "priya.sharma@email.com" },
     update: {},
@@ -82,7 +83,7 @@ async function main() {
     },
   })
 
-  const adminUser = await prisma.user.upsert({
+  await prisma.user.upsert({
     where: { email: "aditi.rao@talentnetwork.ai" },
     update: {},
     create: {
@@ -93,7 +94,8 @@ async function main() {
     },
   })
 
-  // 3. Seed Candidate Profile & Resume Versions
+  await syncSeats(nexora.id)
+
   const priyaProfile = await prisma.candidateProfile.upsert({
     where: { userId: candidateUser.id },
     update: {},
@@ -102,8 +104,8 @@ async function main() {
       headline: "Senior Product Designer · Design Systems & Fintech UX",
       city: "Bengaluru",
       noticePeriod: "30 days",
-      currentCtc: "₹24L PA",
-      expectedCtc: "₹32L PA",
+      currentCtc: "24L",
+      expectedCtc: "32L",
       summary:
         "Senior Product Designer with 7+ years of experience leading cross-functional token architecture and merchant onboarding flows.",
       skills: ["Figma Variables", "Design Systems", "User Research", "Prototyping", "Style Dictionary"],
@@ -112,99 +114,80 @@ async function main() {
           company: "Razorpay",
           role: "Lead Product Designer",
           period: "2022 – Present",
-          impact: "Drove 24% merchant onboarding activation lift.",
+          impact: "Drove a 24% merchant onboarding activation lift.",
         },
       ],
       certifications: ["Google UX Design Professional Certificate"],
     },
   })
 
-  await prisma.resumeVersion.upsert({
-    where: { id: "cv-ver-1" },
-    update: {},
+  const resume = await prisma.resumeVersion.upsert({
+    where: { id: "resume-seed-1" },
+    update: { candidateId: priyaProfile.id },
     create: {
-      id: "cv-ver-1",
+      id: "resume-seed-1",
       candidateId: priyaProfile.id,
       title: "Fintech & Design Systems Lead (Primary)",
-      fileName: "Priya_Sharma_Product_Design_Lead_2026.pdf",
+      fileName: "Priya_Sharma_Product_Design_Lead.pdf",
+      fileUrl: "",
       targetRole: "Senior / Staff Product Designer",
-      atsScore: 96,
       isDefault: true,
       primarySkills: ["Figma Variables", "Design Tokens", "User Research"],
+      extractedText: "",
     },
   })
 
-  // 4. Seed Jobs
-  const job1 = await prisma.job.upsert({
-    where: { id: "job-1" },
+  const job = await prisma.job.upsert({
+    where: { id: "job-seed-1" },
     update: {},
     create: {
-      id: "job-1",
+      id: "job-seed-1",
       organizationId: nexora.id,
       title: "Senior Product Designer",
       department: "Product & Design",
-      location: "Bengaluru · Hybrid",
+      location: "Bengaluru",
       workMode: "Hybrid",
       salaryMin: 2800000,
       salaryMax: 3600000,
       salaryDisplay: "₹28L–₹36L",
       type: "HOT",
       status: "ACTIVE",
+      openings: 2,
       description: "Shape end-to-end enterprise platform experiences and scale our design system.",
       skills: ["Figma", "Design Systems", "User Research"],
       screeningQuestions: ["Share a design system you scaled across squads."],
-      autoShortlistThreshold: 82,
+      autoShortlistThreshold: 50,
     },
   })
 
-  await prisma.job.upsert({
-    where: { id: "job-2" },
-    update: {},
+  // The application now references the resume created above instead of a
+  // hardcoded id that the client refused to send (#39).
+  const application = await prisma.application.upsert({
+    where: { jobId_candidateId: { jobId: job.id, candidateId: priyaProfile.id } },
+    update: { resumeId: resume.id },
     create: {
-      id: "job-2",
-      organizationId: nexora.id,
-      title: "Staff Backend Engineer",
-      department: "Engineering",
-      location: "Hyderabad · Hybrid",
-      workMode: "Hybrid",
-      salaryMin: 3400000,
-      salaryMax: 4400000,
-      salaryDisplay: "₹34L–₹44L",
-      type: "SMB",
-      status: "ACTIVE",
-      description: "Architect distributed high-concurrency backend services.",
-      skills: ["Go", "PostgreSQL", "Kafka", "Kubernetes"],
-      screeningQuestions: ["Describe a high-QPS bottleneck you resolved."],
-      autoShortlistThreshold: 80,
-    },
-  })
-
-  // 5. Seed Application
-  const app1 = await prisma.application.upsert({
-    where: { jobId_candidateId: { jobId: job1.id, candidateId: priyaProfile.id } },
-    update: {},
-    create: {
-      jobId: job1.id,
+      jobId: job.id,
       candidateId: priyaProfile.id,
-      resumeId: "cv-ver-1",
+      resumeId: resume.id,
       stage: "Interview",
       matchScore: 94,
-      coverNote: "Excited to bring design token governance and fintech UX experience to Nexora Labs.",
+      coverNote:
+        "Excited to bring design token governance and fintech UX experience to Nexora Labs.",
     },
   })
 
-  // 6. Seed Interviewer Availability Window & Pre-Sliced Slots (4 slots of 45 mins)
-  const avail = await prisma.interviewerAvailability.upsert({
-    where: { id: "avail-1" },
-    update: {},
+  const interviewDate = atLocalTime(2, 10, 0)
+  const availability = await prisma.interviewerAvailability.upsert({
+    where: { id: "avail-seed-1" },
+    update: { date: ymd(interviewDate) },
     create: {
-      id: "avail-1",
+      id: "avail-seed-1",
       interviewerId: employerUser.id,
       interviewerName: "Neha Kapoor",
       organizationId: nexora.id,
       roleTitle: "Senior Product Designer",
       roundType: "Portfolio Review",
-      date: "2026-11-28",
+      date: ymd(interviewDate),
       windowStart: "10:00",
       windowEnd: "13:00",
       slotDurationMins: 45,
@@ -213,19 +196,19 @@ async function main() {
   })
 
   const slotPairs = [
-    ["slot-1", "10:00", "10:45", "BOOKED"],
-    ["slot-2", "10:45", "11:30", "AVAILABLE"],
-    ["slot-3", "11:30", "12:15", "AVAILABLE"],
-    ["slot-4", "12:15", "13:00", "AVAILABLE"],
+    ["slot-seed-1", "10:00", "10:45", "BOOKED"],
+    ["slot-seed-2", "10:45", "11:30", "AVAILABLE"],
+    ["slot-seed-3", "11:30", "12:15", "AVAILABLE"],
+    ["slot-seed-4", "12:15", "13:00", "AVAILABLE"],
   ] as const
 
   for (const [id, startTime, endTime, status] of slotPairs) {
     await prisma.timeSlot.upsert({
       where: { id },
-      update: {},
+      update: { endTime, status },
       create: {
         id,
-        availabilityId: avail.id,
+        availabilityId: availability.id,
         startTime,
         endTime,
         status,
@@ -235,39 +218,34 @@ async function main() {
     })
   }
 
-  // 7. Seed Interview & Audit Log
   await prisma.interview.upsert({
     where: { id: "int-seed-1" },
-    update: {},
+    update: { scheduledAt: interviewDate, candidateId: priyaProfile.id },
     create: {
       id: "int-seed-1",
-      applicationId: app1.id,
-      slotId: "slot-1",
+      organizationId: nexora.id,
+      applicationId: application.id,
+      candidateId: priyaProfile.id,
+      slotId: "slot-seed-1",
       title: "Portfolio Review & Systems Deep-Dive",
       candidateName: "Priya Sharma",
       company: "Nexora Labs",
       role: "Senior Product Designer",
       roundType: "Portfolio Review",
-      scheduledAt: new Date("2026-11-28T10:00:00+05:30"),
+      scheduledAt: interviewDate,
       durationMins: 45,
       format: "Google Meet Video Call",
-      meetingLink: "https://meet.google.com/tn-nxr-demo",
-      panelMembers: ["Neha Kapoor", "Vikram Singh"],
+      // No fabricated meeting URL: leave it empty until a real one is created.
+      meetingLink: "",
+      panelMembers: ["Neha Kapoor"],
       status: "SCHEDULED",
     },
   })
 
-  await prisma.auditLog.create({
-    data: {
-      actorId: adminUser.id,
-      action: "SEED_INITIALIZED",
-      targetType: "System",
-      targetId: "talent_network",
-      metadata: { seededAt: new Date().toISOString() },
-    },
-  })
-
   console.log("Seed completed successfully.")
+  console.log(`Candidate login: priya.sharma@email.com / ${SEED_PASSWORD}`)
+  console.log(`Recruiter login: neha.kapoor@nexoralabs.io / ${SEED_PASSWORD}`)
+  console.log(`Admin login: aditi.rao@talentnetwork.ai / ${SEED_PASSWORD}`)
 }
 
 main()

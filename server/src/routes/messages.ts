@@ -12,7 +12,8 @@ const router = Router();
 
 const sendMessageSchema = z.object({
   candidateId: z.string().min(1, "Candidate ID is required"),
-  body: z.string().min(1, "Message body is required"),
+  // Unbounded text used to be storable (#108).
+  body: z.string().min(1, "Message body is required").max(4000, "Message cannot exceed 4000 characters"),
   channel: z.string().optional(),
   organizationId: z.string().optional(),
 });

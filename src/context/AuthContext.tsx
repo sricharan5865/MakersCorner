@@ -101,20 +101,17 @@ function parseTokenPayload(token: string): { sub?: string; exp?: number } | null
   }
 }
 
+// These readers are called from useState initializers. They used to mutate
+// localStorage (clearAuthStorage) mid-render, which React treats as a side
+// effect during render (#99). They now only report validity; cleanup happens
+// in a mount effect below.
 function readStoredToken(): string | null {
   try {
     const stored = localStorage.getItem(TOKEN_STORAGE_KEY)
-    if (!stored || stored.startsWith("demo-local-")) {
-      if (stored) clearAuthStorage()
-      return null
-    }
+    if (!stored || stored.startsWith("demo-local-")) return null
     const payload = parseTokenPayload(stored)
-    if (!payload) {
-      clearAuthStorage()
-      return null
-    }
+    if (!payload) return null
     if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now()) {
-      clearAuthStorage()
       return null
     }
     return stored
@@ -126,26 +123,18 @@ function readStoredToken(): string | null {
 function readStoredUser(expectedToken?: string | null): AuthUser | null {
   try {
     const token = expectedToken ?? readStoredToken()
-    if (!token) {
-      localStorage.removeItem(USER_STORAGE_KEY)
-      return null
-    }
+    if (!token) return null
     const raw = localStorage.getItem(USER_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as AuthUser
-    if (!parsed?.id || parsed.id.startsWith("demo-")) {
-      clearAuthStorage()
-      return null
-    }
+    if (!parsed?.id || parsed.id.startsWith("demo-")) return null
     const tokenPayload = parseTokenPayload(token)
     if (tokenPayload?.sub && tokenPayload.sub !== parsed.id) {
       // Token and cached user belong to different accounts (#28)
-      clearAuthStorage()
       return null
     }
     return parsed
   } catch {
-    clearAuthStorage()
     return null
   }
 }
@@ -163,6 +152,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   userRef.current = user
 
   const clearAuthError = useCallback(() => setAuthError(null), [])
+
+  // One-time cleanup of credentials that failed validation above.
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(TOKEN_STORAGE_KEY)
+      if (!stored) {
+        localStorage.removeItem(USER_STORAGE_KEY)
+        return
+      }
+      if (!readStoredToken() || !readStoredUser()) {
+        clearAuthStorage()
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [])
 
   const persistSession = useCallback((nextToken: string, nextUser: AuthUser) => {
     if (currentUserIdRef.current && currentUserIdRef.current !== nextUser.id) {
@@ -218,8 +223,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } catch {
           // ignore
         }
-        clearSessionState(message)
-        return null
+        // A 403 (suspended org, transient policy denial) must not destroy the
+        // local session and cached work on every refresh (#97).
+        setAuthError(message)
+        return userRef.current
       }
       if (res.status === 429 || res.status >= 500) {
         setAuthError("Server is temporarily unavailable; keeping cached session.")
@@ -370,11 +377,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!res.ok || !data.token) {
         throw new Error(data.error || "Unable to update password")
       }
-      if (user) {
-        persistSession(data.token, user)
+      // `user` could be null here, which saved a token with no user (#98).
+      const nextUser =
+        userRef.current ?? (await refreshMe()) ?? null
+      if (nextUser) {
+        persistSession(data.token, nextUser)
       }
     },
-    [token, user, persistSession],
+    [token, user, persistSession, refreshMe],
   )
 
   return (

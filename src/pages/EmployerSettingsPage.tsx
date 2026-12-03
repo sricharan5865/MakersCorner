@@ -29,7 +29,127 @@ export function EmployerSettingsPage() {
   const [imapPort, setImapPort] = useState("993")
   const [imapUser, setImapUser] = useState("")
   const [imapPass, setImapPass] = useState("")
+  const [smtpHost, setSmtpHost] = useState("")
+  const [smtpPort, setSmtpPort] = useState("587")
+  const [smtpSecure, setSmtpSecure] = useState(false)
+  const [smtpUser, setSmtpUser] = useState("")
+  const [smtpPass, setSmtpPass] = useState("")
+  const [smtpFrom, setSmtpFrom] = useState("")
+  const [smtpConnected, setSmtpConnected] = useState(false)
+  const [smtpStatusMsg, setSmtpStatusMsg] = useState("")
   const [aiStatusMsg, setAiStatusMsg] = useState("")
+
+  // Intelligence Engine & Scoring Weights state
+  const [skillWeight, setSkillWeight] = useState(40)
+  const [semanticWeight, setSemanticWeight] = useState(25)
+  const [experienceWeight, setExperienceWeight] = useState(15)
+  const [locationWeight, setLocationWeight] = useState(10)
+  const [salaryWeight, setSalaryWeight] = useState(10)
+  const [autoShortlistThreshold, setAutoShortlistThreshold] = useState(80)
+  const [interviewThreshold, setInterviewThreshold] = useState(65)
+  const [autoRejectThreshold, setAutoRejectThreshold] = useState(35)
+  const [savingAlgoConfig, setSavingAlgoConfig] = useState(false)
+  const [algoConfigMsg, setAlgoConfigMsg] = useState("")
+
+  // Email Templates & Logs state
+  const [emailTemplates, setEmailTemplates] = useState<
+    Array<{
+      id?: string
+      key: string
+      name: string
+      subject: string
+      body: string
+      isActive: boolean
+      updatedAt?: string
+    }>
+  >([])
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState("")
+  const [templateSubject, setTemplateSubject] = useState("")
+  const [templateBody, setTemplateBody] = useState("")
+  const [templateActive, setTemplateActive] = useState(true)
+  const [savingTemplate, setSavingTemplate] = useState(false)
+  const [emailLogs, setEmailLogs] = useState<
+    Array<{
+      id: string
+      toEmail: string
+      subject: string
+      templateKey?: string | null
+      status: string
+      error?: string | null
+      createdAt: string
+    }>
+  >([])
+  const [loadingEmailOps, setLoadingEmailOps] = useState(false)
+
+  const loadEmailOps = async () => {
+    if (!token) return
+    setLoadingEmailOps(true)
+    try {
+      const [tplRes, logRes] = await Promise.all([
+        fetch("/api/email/templates", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch("/api/email/logs", {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ])
+      if (tplRes.ok) {
+        const tplJson = (await tplRes.json()) as
+          | { templates?: typeof emailTemplates }
+          | typeof emailTemplates
+        const list = Array.isArray(tplJson) ? tplJson : (tplJson.templates ?? [])
+        setEmailTemplates(list)
+        if (list.length > 0 && !selectedTemplateKey) {
+          const first = list[0]
+          setSelectedTemplateKey(first.key)
+          setTemplateSubject(first.subject)
+          setTemplateBody(first.body)
+          setTemplateActive(first.isActive)
+        }
+      }
+      if (logRes.ok) {
+        const logJson = (await logRes.json()) as { logs?: typeof emailLogs } | typeof emailLogs
+        setEmailLogs(Array.isArray(logJson) ? logJson : (logJson.logs ?? []))
+      }
+    } finally {
+      setLoadingEmailOps(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadEmailOps()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token])
+
+  useEffect(() => {
+    if (!token) return
+    void fetch("/api/intelligence/config", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { config?: {
+        skillWeight?: number
+        semanticWeight?: number
+        experienceWeight?: number
+        locationWeight?: number
+        salaryWeight?: number
+        autoShortlistThreshold?: number
+        interviewThreshold?: number
+        autoRejectThreshold?: number
+      } } | null) => {
+        const cfg = data?.config
+        if (!cfg) return
+        if (typeof cfg.skillWeight === "number") setSkillWeight(cfg.skillWeight)
+        if (typeof cfg.semanticWeight === "number") setSemanticWeight(cfg.semanticWeight)
+        if (typeof cfg.experienceWeight === "number") setExperienceWeight(cfg.experienceWeight)
+        if (typeof cfg.locationWeight === "number") setLocationWeight(cfg.locationWeight)
+        if (typeof cfg.salaryWeight === "number") setSalaryWeight(cfg.salaryWeight)
+        if (typeof cfg.autoShortlistThreshold === "number") setAutoShortlistThreshold(cfg.autoShortlistThreshold)
+        if (typeof cfg.interviewThreshold === "number") setInterviewThreshold(cfg.interviewThreshold)
+        if (typeof cfg.autoRejectThreshold === "number") setAutoRejectThreshold(cfg.autoRejectThreshold)
+      })
+      .catch(() => undefined)
+  }, [token])
 
   useEffect(() => {
     if (!token) return
@@ -47,6 +167,12 @@ export function EmployerSettingsPage() {
         imapHost?: string
         imapPort?: number
         imapUser?: string
+        smtpHost?: string
+        smtpPort?: number
+        smtpSecure?: boolean
+        smtpUser?: string
+        smtpFrom?: string
+        smtpConnected?: boolean
       } } | null) => {
         if (!data?.settings) return
         if (data.settings.activeProvider) setAiProvider(data.settings.activeProvider)
@@ -58,6 +184,12 @@ export function EmployerSettingsPage() {
         if (data.settings.imapHost) setImapHost(data.settings.imapHost)
         if (data.settings.imapPort) setImapPort(String(data.settings.imapPort))
         if (data.settings.imapUser) setImapUser(data.settings.imapUser)
+        if (data.settings.smtpHost) setSmtpHost(data.settings.smtpHost)
+        if (data.settings.smtpPort) setSmtpPort(String(data.settings.smtpPort))
+        if (data.settings.smtpSecure !== undefined) setSmtpSecure(Boolean(data.settings.smtpSecure))
+        if (data.settings.smtpUser) setSmtpUser(data.settings.smtpUser)
+        if (data.settings.smtpFrom) setSmtpFrom(data.settings.smtpFrom)
+        setSmtpConnected(Boolean(data.settings.smtpConnected))
       })
       .catch(() => undefined)
   }, [token])
@@ -399,6 +531,566 @@ export function EmployerSettingsPage() {
           >
             Sync IMAP Inbox Now
           </Button>
+        </div>
+
+        {/* Outgoing Mail (SMTP) Per-Organization Connection */}
+        <div className="pt-5 border-t border-gray-200 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-gray-900">Outgoing Mail Connection (SMTP)</h3>
+              <p className="text-xs text-gray-500">
+                Connect your organization&apos;s mailbox so outreach campaigns, offer letters, and candidate updates send from your own domain.
+              </p>
+            </div>
+            <Badge tone={smtpConnected ? "green" : "amber"}>
+              {smtpConnected ? "SMTP Connected" : "Not Connected"}
+            </Badge>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-gray-500">Quick Presets:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setSmtpHost("smtp.gmail.com")
+                setSmtpPort("465")
+                setSmtpSecure(true)
+              }}
+              className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 font-semibold text-gray-700 cursor-pointer"
+            >
+              Gmail / Google Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSmtpHost("smtp.office365.com")
+                setSmtpPort("587")
+                setSmtpSecure(false)
+              }}
+              className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 font-semibold text-gray-700 cursor-pointer"
+            >
+              Microsoft 365 / Outlook
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSmtpHost("")
+                setSmtpPort("587")
+                setSmtpSecure(false)
+              }}
+              className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-gray-200 font-semibold text-gray-700 cursor-pointer"
+            >
+              Custom SMTP
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <label className="font-bold text-gray-700">
+              SMTP Host
+              <Input
+                placeholder="smtp.gmail.com"
+                value={smtpHost}
+                onChange={(e) => setSmtpHost(e.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="font-bold text-gray-700">
+              SMTP Port
+              <Input
+                type="number"
+                placeholder="587"
+                value={smtpPort}
+                onChange={(e) => setSmtpPort(e.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="font-bold text-gray-700">
+              Sender Display / From Email
+              <Input
+                placeholder="careers@company.com"
+                value={smtpFrom}
+                onChange={(e) => setSmtpFrom(e.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="font-bold text-gray-700">
+              SMTP Username / Email
+              <Input
+                placeholder="hr@company.com"
+                value={smtpUser}
+                onChange={(e) => setSmtpUser(e.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="font-bold text-gray-700">
+              SMTP Password / App Password
+              <Input
+                type="password"
+                placeholder={smtpConnected ? "Saved (enter new password to rotate)" : "App password or SMTP secret"}
+                value={smtpPass}
+                onChange={(e) => setSmtpPass(e.target.value)}
+                className="mt-1"
+              />
+            </label>
+            <label className="flex items-center gap-2 font-bold text-gray-700 pt-5">
+              <input
+                type="checkbox"
+                checked={smtpSecure}
+                onChange={(e) => setSmtpSecure(e.target.checked)}
+              />
+              Use SSL/TLS (Port 465)
+            </label>
+          </div>
+
+          {smtpStatusMsg && (
+            <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+              {smtpStatusMsg}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              variant="secondary"
+              onClick={async () => {
+                if (!token) return
+                setSmtpStatusMsg("Testing SMTP connection...")
+                const res = await fetch("/api/settings/smtp/test", {
+                  method: "POST",
+                  headers: { Authorization: `Bearer ${token}` },
+                })
+                const body = (await res.json().catch(() => ({}))) as { ok?: boolean; host?: string; user?: string; error?: string }
+                if (body.ok) {
+                  setSmtpConnected(true)
+                  setSmtpStatusMsg(`Connected to ${body.host} as ${body.user}.`)
+                } else {
+                  setSmtpStatusMsg(body.error || "SMTP connection test failed.")
+                }
+              }}
+            >
+              Test SMTP Connection
+            </Button>
+            <Button
+              onClick={async () => {
+                if (!token) return
+                const payload: Record<string, unknown> = {
+                  smtpHost,
+                  smtpPort: Number(smtpPort) || 587,
+                  smtpSecure,
+                  smtpUser,
+                  smtpFrom,
+                }
+                if (smtpPass.trim()) payload.smtpPass = smtpPass.trim()
+                const res = await fetch("/api/settings/ai", {
+                  method: "PUT",
+                  headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify(payload),
+                })
+                const body = (await res.json().catch(() => ({}))) as {
+                  ok?: boolean
+                  error?: string
+                  settings?: { smtpConnected?: boolean }
+                }
+                if (res.ok) {
+                  setSmtpPass("")
+                  setSmtpConnected(Boolean(body.settings?.smtpConnected))
+                  setSmtpStatusMsg("Saved organization SMTP configuration.")
+                  setToast("Saved organization outgoing mail (SMTP) settings.")
+                } else {
+                  setSmtpStatusMsg(body.error || "Failed to save SMTP settings.")
+                }
+              }}
+            >
+              Save SMTP Settings
+            </Button>
+          </div>
+        </div>
+      </Card>
+
+      {/* INTELLIGENCE ENGINE & SCORING WEIGHTS */}
+      <Card className="p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-bold text-gray-900">
+              Intelligence Engine &amp; Scoring Weights
+            </h2>
+            <p className="text-xs text-gray-500">
+              Configure multi-factor XAI candidate scoring weights (must total 100%) and automated
+              decision thresholds.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              className="text-xs"
+              onClick={() => {
+                setSkillWeight(40)
+                setSemanticWeight(25)
+                setExperienceWeight(15)
+                setLocationWeight(10)
+                setSalaryWeight(10)
+                setAlgoConfigMsg("Applied Balanced preset (40/25/15/10/10)")
+              }}
+            >
+              Balanced (40/25/15/10/10)
+            </Button>
+            <Button
+              variant="secondary"
+              className="text-xs"
+              onClick={() => {
+                setSkillWeight(55)
+                setSemanticWeight(20)
+                setExperienceWeight(10)
+                setLocationWeight(5)
+                setSalaryWeight(10)
+                setAlgoConfigMsg("Applied Skills-First preset (55/20/10/5/10)")
+              }}
+            >
+              Skills-First (55/20/10/5/10)
+            </Button>
+            <Button
+              variant="secondary"
+              className="text-xs"
+              onClick={() => {
+                setSkillWeight(30)
+                setSemanticWeight(20)
+                setExperienceWeight(30)
+                setLocationWeight(10)
+                setSalaryWeight(10)
+                setAlgoConfigMsg("Applied Experience-First preset (30/20/30/10/10)")
+              }}
+            >
+              Experience-First (30/20/30/10/10)
+            </Button>
+          </div>
+        </div>
+
+        {(() => {
+          const weightSum =
+            skillWeight + semanticWeight + experienceWeight + locationWeight + salaryWeight
+          const weightsValid = weightSum === 100
+          const thresholdsValid =
+            autoRejectThreshold < interviewThreshold &&
+            interviewThreshold < autoShortlistThreshold
+
+          const weightRows = [
+            { label: "Skills Match Weight", value: skillWeight, setter: setSkillWeight },
+            { label: "Semantic Fit Weight", value: semanticWeight, setter: setSemanticWeight },
+            { label: "Experience Weight", value: experienceWeight, setter: setExperienceWeight },
+            { label: "Location Weight", value: locationWeight, setter: setLocationWeight },
+            { label: "Salary Alignment Weight", value: salaryWeight, setter: setSalaryWeight },
+          ]
+
+          return (
+            <div className="space-y-5">
+              <div className="flex items-center justify-between rounded-xl bg-gray-50 border border-gray-200 px-3.5 py-2 text-xs">
+                <span className="font-semibold text-gray-700">Total Weight Allocation</span>
+                <Badge tone={weightsValid ? "green" : "red"}>
+                  {weightSum}% / 100% {weightsValid ? "(Valid)" : "(Must equal 100%)"}
+                </Badge>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {weightRows.map((row) => (
+                  <div
+                    key={row.label}
+                    className="rounded-xl border border-gray-200 p-3 space-y-2 bg-white"
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-gray-800">{row.label}</span>
+                      <span className="font-bold text-blue-700 tabular-nums">{row.value}%</span>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={row.value}
+                        onChange={(e) =>
+                          row.setter(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
+                        }
+                        className="flex-1 accent-blue-600 cursor-pointer"
+                      />
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={row.value}
+                        onChange={(e) =>
+                          row.setter(Math.max(0, Math.min(100, Number(e.target.value) || 0)))
+                        }
+                        className="w-16 h-8 text-xs text-center"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2 border-t border-gray-100 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-gray-800 uppercase tracking-wider">
+                    AI Decision Thresholds
+                  </span>
+                  {!thresholdsValid && (
+                    <Badge tone="red">
+                      Must satisfy: Auto-Reject &lt; Interview &lt; Auto-Shortlist
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <label className="text-xs font-semibold text-gray-700 block">
+                    Auto-Reject (&lt; score)
+                    <Input
+                      type="number"
+                      min={0}
+                      max={98}
+                      value={autoRejectThreshold}
+                      onChange={(e) =>
+                        setAutoRejectThreshold(Math.max(0, Math.min(98, Number(e.target.value) || 0)))
+                      }
+                      className="mt-1"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-gray-700 block">
+                    Recommend Interview (&ge; score)
+                    <Input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={interviewThreshold}
+                      onChange={(e) =>
+                        setInterviewThreshold(Math.max(1, Math.min(99, Number(e.target.value) || 1)))
+                      }
+                      className="mt-1"
+                    />
+                  </label>
+                  <label className="text-xs font-semibold text-gray-700 block">
+                    Auto-Shortlist (&ge; score)
+                    <Input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={autoShortlistThreshold}
+                      onChange={(e) =>
+                        setAutoShortlistThreshold(
+                          Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                        )
+                      }
+                      className="mt-1"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {algoConfigMsg && (
+                <div className="text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
+                  {algoConfigMsg}
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <Button
+                  disabled={savingAlgoConfig || !weightsValid || !thresholdsValid}
+                  onClick={async () => {
+                    if (!token) return
+                    setSavingAlgoConfig(true)
+                    setAlgoConfigMsg("")
+                    try {
+                      const res = await fetch("/api/intelligence/config", {
+                        method: "PUT",
+                        headers: {
+                          "Content-Type": "application/json",
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          skillWeight,
+                          semanticWeight,
+                          experienceWeight,
+                          locationWeight,
+                          salaryWeight,
+                          autoShortlistThreshold,
+                          interviewThreshold,
+                          autoRejectThreshold,
+                        }),
+                      })
+                      const body = (await res.json().catch(() => ({}))) as { error?: string }
+                      if (!res.ok) {
+                        setAlgoConfigMsg(body.error || `Save failed (HTTP ${res.status})`)
+                        return
+                      }
+                      setAlgoConfigMsg("Saved Intelligence Engine weights & thresholds.")
+                      setToast("Intelligence Engine configuration saved.")
+                    } finally {
+                      setSavingAlgoConfig(false)
+                    }
+                  }}
+                >
+                  {savingAlgoConfig ? "Saving..." : "Save Scoring Weights"}
+                </Button>
+              </div>
+            </div>
+          )
+        })()}
+      </Card>
+
+      {/* EMAIL TEMPLATES & LOGS */}
+      <Card className="p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-extrabold text-gray-900">Email Templates &amp; Delivery Logs</h2>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Customize automated candidate email templates (application received, shortlist, interview, offer, reject) and inspect recent outbound delivery logs.
+            </p>
+          </div>
+          <Button variant="secondary" onClick={() => void loadEmailOps()} disabled={loadingEmailOps}>
+            {loadingEmailOps ? "Refreshing..." : "Refresh Templates & Logs"}
+          </Button>
+        </div>
+
+        {emailTemplates.length > 0 ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <label className="font-bold text-gray-700 block">
+                Template
+                <Select
+                  value={selectedTemplateKey}
+                  onChange={(e) => {
+                    const key = e.target.value
+                    setSelectedTemplateKey(key)
+                    const tpl = emailTemplates.find((t) => t.key === key)
+                    if (tpl) {
+                      setTemplateSubject(tpl.subject)
+                      setTemplateBody(tpl.body)
+                      setTemplateActive(tpl.isActive)
+                    }
+                  }}
+                  className="mt-1"
+                >
+                  {emailTemplates.map((tpl) => (
+                    <option key={tpl.key} value={tpl.key}>
+                      {tpl.name} ({tpl.key})
+                    </option>
+                  ))}
+                </Select>
+              </label>
+
+              <label className="font-bold text-gray-700 flex items-center gap-2 pt-5">
+                <input
+                  type="checkbox"
+                  checked={templateActive}
+                  onChange={(e) => setTemplateActive(e.target.checked)}
+                />
+                Template Active (auto-send enabled)
+              </label>
+            </div>
+
+            <label className="text-xs font-bold text-gray-700 block">
+              Email Subject
+              <Input
+                value={templateSubject}
+                onChange={(e) => setTemplateSubject(e.target.value)}
+                placeholder="Subject line (supports {{candidateName}}, {{jobTitle}}, {{companyName}})"
+                className="mt-1"
+              />
+            </label>
+
+            <label className="text-xs font-bold text-gray-700 block">
+              Email Body
+              <textarea
+                value={templateBody}
+                onChange={(e) => setTemplateBody(e.target.value)}
+                rows={5}
+                className="input mt-1 w-full font-mono text-xs"
+                placeholder="Template body..."
+              />
+            </label>
+
+            <div className="flex justify-end">
+              <Button
+                disabled={savingTemplate || !selectedTemplateKey}
+                onClick={async () => {
+                  if (!token || !selectedTemplateKey) return
+                  setSavingTemplate(true)
+                  try {
+                    const current = emailTemplates.find((t) => t.key === selectedTemplateKey)
+                    const res = await fetch(`/api/email/templates/${encodeURIComponent(selectedTemplateKey)}`, {
+                      method: "PUT",
+                      headers: {
+                        "Content-Type": "application/json",
+                        Authorization: `Bearer ${token}`,
+                      },
+                      body: JSON.stringify({
+                        name: current?.name || selectedTemplateKey,
+                        subject: templateSubject,
+                        body: templateBody,
+                        isActive: templateActive,
+                      }),
+                    })
+                    const body = (await res.json().catch(() => ({}))) as { error?: string }
+                    if (!res.ok) {
+                      setToast(body.error || `Failed to save template (HTTP ${res.status})`)
+                      return
+                    }
+                    setToast(`Saved email template "${selectedTemplateKey}".`)
+                    await loadEmailOps()
+                  } finally {
+                    setSavingTemplate(false)
+                  }
+                }}
+              >
+                {savingTemplate ? "Saving..." : "Save Email Template"}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600">
+            No email templates loaded yet.
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <div className="text-xs font-bold text-gray-800">Recent Outbound Email Logs ({emailLogs.length})</div>
+          <div className="overflow-x-auto border border-slate-200 rounded-xl">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 uppercase">
+                  <th className="py-2 px-3">Recipient</th>
+                  <th className="py-2 px-3">Subject</th>
+                  <th className="py-2 px-3">Template</th>
+                  <th className="py-2 px-3">Status</th>
+                  <th className="py-2 px-3">Sent At</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {emailLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-slate-500">
+                      No outbound emails logged yet.
+                    </td>
+                  </tr>
+                ) : (
+                  emailLogs.slice(0, 20).map((log) => (
+                    <tr key={log.id}>
+                      <td className="py-2 px-3 font-medium text-slate-800">{log.toEmail}</td>
+                      <td className="py-2 px-3 text-slate-700 max-w-xs truncate">{log.subject}</td>
+                      <td className="py-2 px-3 text-slate-500">{log.templateKey || "custom"}</td>
+                      <td className="py-2 px-3">
+                        <Badge tone={log.status === "SENT" ? "green" : log.status === "FAILED" ? "red" : "amber"}>
+                          {log.status}
+                        </Badge>
+                      </td>
+                      <td className="py-2 px-3 text-slate-500 whitespace-nowrap">
+                        {new Date(log.createdAt).toLocaleString()}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </Card>
 

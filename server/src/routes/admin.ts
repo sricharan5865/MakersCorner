@@ -4,6 +4,7 @@ import { z } from "zod"
 import { prisma } from "../lib/prisma"
 import { requireAuth, requireRole } from "../middleware/auth"
 import { handleRouteError } from "../lib/routeHelpers"
+import { scoreCandidateForJob } from "../services/intelligenceEngine"
 
 const router = Router()
 
@@ -111,7 +112,13 @@ router.post("/organizations", requireAuth, requireRole("SUPER_ADMIN"), async (re
       seatsTotal: z.number().int().positive().default(50),
       adminName: z.string().trim().max(120).optional(),
       adminEmail: z.string().trim().email().max(254).optional(),
-      adminPassword: z.string().min(6).max(72).optional(),
+      adminPassword: z
+        .string()
+        .min(8, "Password must be at least 8 characters")
+        .refine((pw) => Buffer.byteLength(pw, "utf8") <= 72, {
+          message: "Password is too long (max 72 bytes)",
+        })
+        .optional(),
     }).safeParse(req.body)
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid organization payload" })
@@ -417,6 +424,9 @@ router.get("/analytics", requireAuth, async (req, res) => {
       candidatesCount,
       organizationsCount,
       sourcedEmailsCount,
+      orgConfig,
+      orgHistoryCount,
+      pipelineApps,
     ] = await Promise.all([
       prisma.job.findMany({
         where: jobWhere,
@@ -447,6 +457,47 @@ router.get("/analytics", requireAuth, async (req, res) => {
       prisma.candidateProfile.count(),
       isSuperAdmin ? prisma.organization.count() : Promise.resolve(1),
       prisma.sourcedEmail.count({ where: { createdAt: { gte: since } } }),
+      prisma.algorithmConfig.findFirst({
+        where: isSuperAdmin ? { organizationId: null } : { organizationId: orgId! },
+      }),
+      prisma.application.count({
+        where: {
+          stage: { in: ["Hired", "Joined"] },
+          ...(isSuperAdmin ? {} : { job: { organizationId: orgId! } }),
+        },
+      }),
+      prisma.application.findMany({
+        where: {
+          stage: { notIn: ["Rejected", "Withdrawn", "Hired", "Joined"] },
+          ...(isSuperAdmin ? {} : { job: { organizationId: orgId! } }),
+        },
+        include: {
+          job: true,
+          candidate: {
+            include: {
+              user: { select: { fullName: true, email: true } },
+              resumeChunks: {
+                select: { section: true, text: true, embedding: true },
+                take: 10,
+              },
+            },
+          },
+          interviews: {
+            include: {
+              feedbacks: {
+                select: {
+                  technicalScore: true,
+                  problemSolvingScore: true,
+                  communicationScore: true,
+                  cultureScore: true,
+                  recommendation: true,
+                },
+              },
+            },
+          },
+        },
+        take: 100,
+      }),
     ])
 
     const activeJobs = jobs.filter((j) => j.status === "ACTIVE").length
@@ -501,6 +552,32 @@ router.get("/analytics", requireAuth, async (req, res) => {
       .sort((a, b) => b.applications - a.applications || b.jobs - a.jobs)
       .slice(0, 6)
 
+    const pipelinePredictions = pipelineApps.map((app) => {
+      const feedbacks = app.interviews.flatMap((iv) => iv.feedbacks)
+      return scoreCandidateForJob(app.candidate, app.job, orgConfig, feedbacks, orgHistoryCount)
+        .predictions
+    })
+    const predCount = pipelinePredictions.length
+    const avgOfferAcceptanceProb =
+      predCount > 0
+        ? Math.round(
+            pipelinePredictions.reduce((sum, p) => sum + p.offerAcceptanceProb, 0) / predCount,
+          )
+        : null
+    const avgPredictedTthDays =
+      predCount > 0
+        ? Math.round(
+            pipelinePredictions.reduce((sum, p) => sum + p.estimatedTthDays, 0) / predCount,
+          )
+        : null
+    const highDropoutRiskCount = pipelinePredictions.filter(
+      (p) => p.dropoutRisk.level === "High",
+    ).length
+    const predictionBasis =
+      orgHistoryCount >= 10
+        ? "Org Calibrated"
+        : `Heuristic Baseline (${orgHistoryCount}/10 org records)`
+
     res.json({
       timeframe,
       kpis: {
@@ -524,6 +601,12 @@ router.get("/analytics", requireAuth, async (req, res) => {
         resumesParsed: resumesCount,
         sourcedEmails: sourcedEmailsCount,
         interviewsScheduled: interviewsCount,
+      },
+      predictions: {
+        avgOfferAcceptanceProb,
+        avgPredictedTthDays,
+        highDropoutRiskCount,
+        predictionBasis,
       },
     })
   } catch (err) {

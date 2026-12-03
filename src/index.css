@@ -1,6 +1,13 @@
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap');
 @import 'tailwindcss';
-@import './demo.css';
+
+.demo-feature-icon { width:40px; height:40px; display:flex; align-items:center; justify-content:center; margin-bottom:13px; border-radius:10px; color:var(--primary); background:var(--primary-soft); }
+.demo-feature-icon svg { width:19px; }
+.onboarding-complete { min-height:245px; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:22px; border-radius:14px; background:var(--green-soft); text-align:center; }
+.onboarding-complete>span { width:50px; height:50px; display:flex; align-items:center; justify-content:center; border-radius:50%; color:white; background:var(--green); }
+.onboarding-complete h3 { margin:12px 0 4px; font-size:19px; }
+.onboarding-complete p { max-width:430px; color:var(--muted); font-size:13px; }
+.onboarding-complete>div { display:flex; gap:6px; }
 
 :root {
   --ink: #0f172a;

@@ -1,20 +1,22 @@
 import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
+import type { UserRole } from "@prisma/client";
 import prisma from "../lib/prisma";
 
 export interface AuthUserPayload {
   id: string;
   email: string;
   fullName: string;
-  role: string;
+  /** Narrowed to the Prisma enum so role checks are type-checked. */
+  role: UserRole;
   organizationId?: string | null;
   organizationName?: string | null;
 }
 
 interface JwtTokenClaims {
   sub: string;
-  role: string;
+  role: UserRole;
   orgId?: string | null;
   ver: number;
   jti: string;
@@ -45,7 +47,7 @@ export function getJwtSecret(): string {
 
 export function signAuthToken(user: {
   id: string;
-  role: string;
+  role: UserRole;
   organizationId?: string | null;
   tokenVersion?: number;
 }): string {
@@ -145,12 +147,31 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
       organizationName: dbUser.organization?.name ?? null,
     };
     next();
-  } catch {
-    res.status(401).json({ error: "Invalid or expired token" });
+  } catch (err) {
+    // A missing/weak JWT_SECRET is a server misconfiguration, not a bad token.
+    // Reporting it as 401 hides the real problem from operators (#15).
+    if (err instanceof jwt.JsonWebTokenError || err instanceof jwt.NotBeforeError) {
+      res.status(401).json({ error: "Invalid or expired token" });
+      return;
+    }
+    if (err instanceof jwt.TokenExpiredError) {
+      res.status(401).json({ error: "Invalid or expired token" });
+      return;
+    }
+    if (
+      err instanceof Error &&
+      err.message.includes("JWT_SECRET environment variable")
+    ) {
+      console.error("[auth] Configuration error:", err.message);
+      res.status(500).json({ error: "Server authentication configuration error" });
+      return;
+    }
+    console.error("[auth] Unexpected authentication failure:", err);
+    res.status(500).json({ error: "Unable to verify session" });
   }
 }
 
-export function requireRole(...roles: string[]) {
+export function requireRole(...roles: UserRole[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     if (!req.user) {
       res.status(401).json({ error: "Authentication required" });

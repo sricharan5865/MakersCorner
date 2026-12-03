@@ -27,7 +27,7 @@ export interface AutomationRule {
   lastTriggered: string
 }
 
-export const initialAutomations: AutomationRule[] = [
+const initialAutomations: AutomationRule[] = [
   {
     id: "auto-1",
     name: "Auto-Screen & Tag Tier-1 Engineering Applicants",

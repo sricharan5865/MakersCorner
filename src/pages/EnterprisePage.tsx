@@ -33,7 +33,7 @@ export interface BusinessUnit {
 
 const initialEnterpriseUnits: BusinessUnit[] = []
 
-export const enterpriseRoles = [
+const enterpriseRoles = [
   { id: "super_admin", label: "Super Administrator", desc: "Full multi-tenant platform & cross-company sovereignty" },
   { id: "company_admin", label: "Company Administrator", desc: "Tenant branding, legal entity setup & billing authority" },
   { id: "hr_manager", label: "HR Manager", desc: "Workforce headcount planning & compensation approval" },

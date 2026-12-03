@@ -29,7 +29,7 @@ export interface BillingPlan {
   current?: boolean
 }
 
-export const subscriptionPlans: BillingPlan[] = [
+const subscriptionPlans: BillingPlan[] = [
   {
     id: "free",
     name: "Free Trial",

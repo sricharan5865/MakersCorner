@@ -9,14 +9,17 @@ import {
   CheckCircle2,
   Download,
   FolderKanban,
+  Hash,
   HeartHandshake,
   MapPin,
+  MessageSquareText,
   Plus,
   RotateCcw,
   Search,
   Send,
   SlidersHorizontal,
   Sparkles,
+  Tag,
 } from "lucide-react"
 import {
   Badge,
@@ -127,7 +130,9 @@ const rPdwCategories = [
 
 export function AdvancedSearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const isSavedTab = searchParams.get("tab") === "saved"
+  const tabParam = searchParams.get("tab")
+  const initialTab: "search" | "saved" | "rag" =
+    tabParam === "saved" ? "saved" : tabParam === "rag" ? "rag" : "search"
   const { candidatesList: appCandidates } = useAppState()
 
   const sourceCandidates = useMemo(
@@ -138,15 +143,179 @@ export function AdvancedSearchPage() {
   const [candidatesList, setCandidatesList] = useState<SearchCandidate[]>(sourceCandidates)
   const [toast, setToast] = useState("")
 
+  // Tag Cloud state (GET /api/intelligence/tags)
+  const [tagCloud, setTagCloud] = useState<{ tag: string; count: number }[]>([])
+  const [tagsLoading, setTagsLoading] = useState(false)
+  const [selectedTag, setSelectedTag] = useState<string | null>(null)
+
+  // Ask AI (RAG Q&A) state (POST /api/intelligence/rag-ask)
+  const [ragQuestion, setRagQuestion] = useState("")
+  const [ragLoading, setRagLoading] = useState(false)
+  const [ragError, setRagError] = useState("")
+  const [ragResult, setRagResult] = useState<{
+    answer: string
+    citations: Array<{
+      candidateId?: string
+      name: string
+      role?: string
+      matchScore?: number
+      snippet?: string
+      skills?: string[]
+      city?: string
+    }>
+  } | null>(null)
+
   useEffect(() => {
     setCandidatesList(sourceCandidates)
   }, [sourceCandidates])
 
-  // Active view tab: "Search Resumes" vs "Saved Searches"
-  const [activeTab, setActiveTabState] = useState<"search" | "saved">(isSavedTab ? "saved" : "search")
-  const setActiveTab = (tab: "search" | "saved") => {
+  useEffect(() => {
+    const token = localStorage.getItem("tn-auth-token")
+    if (!token) return
+    let active = true
+    setTagsLoading(true)
+    void fetch("/api/intelligence/tags", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { tags?: Array<string | { tag?: string; name?: string; count?: number }> } | null) => {
+        if (!active || !data?.tags) return
+        const normalized = data.tags
+          .map((item) => {
+            if (typeof item === "string") return { tag: item, count: 1 }
+            const label = item.tag || item.name || ""
+            return label ? { tag: label, count: item.count ?? 1 } : null
+          })
+          .filter((item): item is { tag: string; count: number } => Boolean(item))
+        setTagCloud(normalized)
+      })
+      .catch(() => {
+        // Ignore if intelligence tags endpoint is unavailable
+      })
+      .finally(() => {
+        if (active) setTagsLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // Active view tab: "Search Resumes", "Ask AI (RAG Q&A)", or "Saved Searches"
+  const [activeTab, setActiveTabState] = useState<"search" | "saved" | "rag">(initialTab)
+  const setActiveTab = (tab: "search" | "saved" | "rag") => {
     setActiveTabState(tab)
-    setSearchParams(tab === "saved" ? { tab: "saved" } : {})
+    setSearchParams(tab === "search" ? {} : { tab })
+  }
+
+  const handleTagFilter = (tag: string | null) => {
+    setSelectedTag(tag)
+    if (!tag) {
+      setCandidatesList(sourceCandidates)
+      return
+    }
+    const lower = tag.toLowerCase()
+    const filtered = sourceCandidates.filter(
+      (c) =>
+        c.skills.some((s) => s.toLowerCase().includes(lower)) ||
+        c.role.toLowerCase().includes(lower) ||
+        c.department.toLowerCase().includes(lower),
+    )
+    setCandidatesList(filtered)
+    setToast(`Filtered ${filtered.length} candidates for #${tag}`)
+  }
+
+  const handleRagAsk = async (questionOverride?: string) => {
+    const q = (questionOverride ?? ragQuestion).trim()
+    if (!q) return
+    if (questionOverride) setRagQuestion(questionOverride)
+    const token = localStorage.getItem("tn-auth-token")
+    if (!token) {
+      setRagError("Please sign in to query candidate intelligence.")
+      return
+    }
+    setRagLoading(true)
+    setRagError("")
+    try {
+      const res = await fetch("/api/intelligence/rag-ask", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ question: q, query: q }),
+      })
+      const raw = await res.text()
+      const data = raw
+        ? (JSON.parse(raw) as {
+            error?: string
+            answer?: string
+            citations?: Array<{
+              candidateId?: string
+              id?: string
+              name?: string
+              fullName?: string
+              role?: string
+              headline?: string
+              matchScore?: number
+              score?: number
+              snippet?: string
+              excerpt?: string
+              skills?: string[]
+              city?: string
+            }>
+            sources?: Array<{
+              candidateId?: string
+              id?: string
+              name?: string
+              fullName?: string
+              role?: string
+              headline?: string
+              matchScore?: number
+              score?: number
+              snippet?: string
+              excerpt?: string
+              skills?: string[]
+              city?: string
+            }>
+            candidates?: Array<{
+              candidateId?: string
+              id?: string
+              name?: string
+              fullName?: string
+              role?: string
+              headline?: string
+              matchScore?: number
+              score?: number
+              snippet?: string
+              excerpt?: string
+              skills?: string[]
+              city?: string
+            }>
+          })
+        : {}
+
+      if (!res.ok) {
+        throw new Error(data.error || `RAG query failed (HTTP ${res.status})`)
+      }
+
+      const rawCitations = data.citations ?? data.sources ?? data.candidates ?? []
+      setRagResult({
+        answer: data.answer || "No synthesized answer returned.",
+        citations: rawCitations.map((c) => ({
+          candidateId: c.candidateId || c.id,
+          name: c.name || c.fullName || "Candidate",
+          role: c.role || c.headline,
+          matchScore: c.matchScore ?? c.score,
+          snippet: c.snippet || c.excerpt,
+          skills: c.skills,
+          city: c.city,
+        })),
+      })
+    } catch (err) {
+      setRagError(err instanceof Error ? err.message : "Failed to run Ask AI query")
+    } finally {
+      setRagLoading(false)
+    }
   }
 
   // 1. Keyword search dropdowns & options
@@ -472,8 +641,8 @@ export function AdvancedSearchPage() {
         </div>
       </div>
 
-      {/* Tabs Row: Search Resumes vs Saved Searches */}
-      <div className="flex items-center gap-2 border-b border-gray-200">
+      {/* Tabs Row: Search Resumes vs Ask AI (RAG Q&A) vs Saved Searches */}
+      <div className="flex items-center gap-2 border-b border-gray-200 flex-wrap">
         <button
           type="button"
           onClick={() => setActiveTab("search")}
@@ -484,6 +653,17 @@ export function AdvancedSearchPage() {
           }`}
         >
           <Search size={15} /> Search Resumes ({candidatesList.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("rag")}
+          className={`px-4 py-2.5 text-sm font-bold border-b-2 transition flex items-center gap-2 cursor-pointer ${
+            activeTab === "rag"
+              ? "border-purple-600 text-purple-700"
+              : "border-transparent text-gray-500 hover:text-gray-900"
+          }`}
+        >
+          <Sparkles size={15} /> Ask AI (RAG Q&amp;A)
         </button>
         <button
           type="button"
@@ -498,7 +678,147 @@ export function AdvancedSearchPage() {
         </button>
       </div>
 
-      {activeTab === "saved" ? (
+      {activeTab === "rag" ? (
+        /* ASK AI (RAG Q&A) TAB */
+        <div className="space-y-4">
+          <Card className="p-6 space-y-4 border border-purple-100 bg-gradient-to-br from-white to-purple-50/30">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Badge tone="purple">
+                    <Sparkles size={12} /> Semantic RAG Q&amp;A
+                  </Badge>
+                  <span className="text-xs text-gray-500">
+                    Natural-language talent search with cited candidate snippets
+                  </span>
+                </div>
+                <h2 className="text-lg font-bold text-gray-900 mt-1">
+                  Ask AI About Your Candidate Pool
+                </h2>
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleRagAsk()
+              }}
+              className="flex flex-col sm:flex-row gap-2.5"
+            >
+              <div className="relative flex-1">
+                <MessageSquareText
+                  size={16}
+                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-purple-500"
+                />
+                <Input
+                  value={ragQuestion}
+                  onChange={(e) => setRagQuestion(e.target.value)}
+                  placeholder="Ask e.g. 'Who has 5+ years of React & Node.js experience in Bengaluru under 30 days notice?'"
+                  className="pl-10 h-11 text-sm bg-white"
+                />
+              </div>
+              <Button
+                type="submit"
+                disabled={ragLoading || !ragQuestion.trim()}
+                className="h-11 px-5 text-sm bg-purple-600 hover:bg-purple-700 text-white"
+              >
+                <Sparkles size={15} /> {ragLoading ? "Searching..." : "Ask AI"}
+              </Button>
+            </form>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-gray-500">Try asking:</span>
+              {[
+                "Top React & TypeScript engineers available within 30 days",
+                "Candidates with fintech or payment gateway experience",
+                "Backend engineers with Python, PostgreSQL, and AWS",
+              ].map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => void handleRagAsk(prompt)}
+                  className="px-2.5 py-1 rounded-full bg-white border border-purple-200 text-purple-700 hover:bg-purple-50 font-medium cursor-pointer transition"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+
+            {ragError && (
+              <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs font-medium text-rose-700">
+                {ragError}
+              </div>
+            )}
+          </Card>
+
+          {ragResult && (
+            <div className="space-y-4">
+              <Card className="p-5 border border-purple-200 bg-white space-y-2">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-purple-700">
+                  <Sparkles size={14} /> AI Synthesized Answer
+                </div>
+                <p className="text-sm text-gray-800 leading-relaxed whitespace-pre-line">
+                  {ragResult.answer}
+                </p>
+              </Card>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-gray-900">
+                    Cited Candidate Snippets ({ragResult.citations.length})
+                  </h3>
+                </div>
+                {ragResult.citations.length === 0 ? (
+                  <Card className="p-5 text-xs text-gray-500">
+                    No individual candidate snippets were cited for this query.
+                  </Card>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {ragResult.citations.map((cit, idx) => (
+                      <Card
+                        key={cit.candidateId || `${cit.name}-${idx}`}
+                        className="p-4 space-y-2.5 border border-gray-200"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-sm font-bold text-gray-900">{cit.name}</div>
+                            {cit.role && (
+                              <div className="text-xs text-gray-500">
+                                {cit.role}
+                                {cit.city ? ` · ${cit.city}` : ""}
+                              </div>
+                            )}
+                          </div>
+                          {typeof cit.matchScore === "number" && (
+                            <Badge tone="green">{Math.round(cit.matchScore)}% Match</Badge>
+                          )}
+                        </div>
+                        {cit.snippet && (
+                          <blockquote className="text-xs text-gray-700 bg-purple-50/50 border-l-2 border-purple-400 pl-3 py-1.5 rounded-r-lg">
+                            "{cit.snippet}"
+                          </blockquote>
+                        )}
+                        {cit.skills && cit.skills.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {cit.skills.slice(0, 6).map((s) => (
+                              <span
+                                key={s}
+                                className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-700"
+                              >
+                                {s}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </Card>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : activeTab === "saved" ? (
         /* SAVED SEARCHES TAB */
         <Card className="p-6 space-y-4">
           <div className="flex items-center justify-between">
@@ -556,6 +876,80 @@ export function AdvancedSearchPage() {
         </Card>
       ) : (
         /* MAIN SEARCH RESUMES INTERFACE */
+        <div className="space-y-4">
+          {/* TAG CLOUD FILTER BAR (GET /api/intelligence/tags) */}
+          <Card className="p-3.5 border border-gray-200 bg-white">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700 mr-1">
+                <Tag size={14} className="text-blue-600" />
+                <span>Tag Cloud:</span>
+              </div>
+              {tagsLoading ? (
+                <span className="text-xs text-gray-400">Loading intelligence tags...</span>
+              ) : (
+                (() => {
+                  const effectiveTags =
+                    tagCloud.length > 0
+                      ? tagCloud
+                      : Array.from(
+                          sourceCandidates.reduce((map, c) => {
+                            for (const s of c.skills) {
+                              map.set(s, (map.get(s) ?? 0) + 1)
+                            }
+                            return map
+                          }, new Map<string, number>()),
+                        )
+                          .sort((a, b) => b[1] - a[1])
+                          .slice(0, 14)
+                          .map(([tag, count]) => ({ tag, count }))
+
+                  if (effectiveTags.length === 0) {
+                    return <span className="text-xs text-gray-400">No tags available yet</span>
+                  }
+
+                  return (
+                    <>
+                      {effectiveTags.slice(0, 18).map((item) => {
+                        const isActive = selectedTag === item.tag
+                        return (
+                          <button
+                            key={item.tag}
+                            type="button"
+                            onClick={() => handleTagFilter(isActive ? null : item.tag)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                              isActive
+                                ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                                : "bg-gray-50 text-gray-700 border-gray-200 hover:border-blue-300 hover:bg-blue-50/50"
+                            }`}
+                          >
+                            <Hash size={11} />
+                            <span>{item.tag}</span>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.2 rounded-full ${
+                                isActive ? "bg-blue-500 text-white" : "bg-gray-200/80 text-gray-600"
+                              }`}
+                            >
+                              {item.count}
+                            </span>
+                          </button>
+                        )
+                      })}
+                      {selectedTag && (
+                        <button
+                          type="button"
+                          onClick={() => handleTagFilter(null)}
+                          className="text-xs font-semibold text-blue-600 hover:underline ml-1 cursor-pointer"
+                        >
+                          Clear tag
+                        </button>
+                      )}
+                    </>
+                  )
+                })()
+              )}
+            </div>
+          </Card>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT FILTER ACCORDION / CONTROLS (4.5 cols) */}
           <div className="lg:col-span-5 space-y-4">
@@ -1336,6 +1730,7 @@ export function AdvancedSearchPage() {
               ))}
             </div>
           </div>
+        </div>
         </div>
       )}
 

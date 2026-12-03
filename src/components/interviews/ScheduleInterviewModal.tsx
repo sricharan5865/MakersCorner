@@ -100,7 +100,8 @@ export function ScheduleInterviewModal({
       durationMins,
       type: roundType === "AI Prep" ? "prep" : "interview",
       format,
-      meetingLink: `https://meet.google.com/tn-${Date.now().toString().slice(-4)}`,
+      // Do not invent a Google Meet URL that does not exist (#106).
+      meetingLink: "",
       panelMembers: panel.split(",").map((s) => s.trim()).filter(Boolean),
       status: "Scheduled",
     })

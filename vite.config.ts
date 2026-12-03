@@ -14,9 +14,8 @@ export default defineConfig(({ mode }) => {
   return {
     base: process.env.FIGMA_PUBLIC_URL
       ? `${process.env.FIGMA_PUBLIC_URL}/`
-      : mode === "production"
-        ? "/ai-talent-recruitment-platform/"
-        : "/",
+      : process.env.VITE_BASE_PATH ||
+        (mode === "production" ? "/ai-talent-recruitment-platform/" : "/"),
     build: {
       sourcemap: emitSourcemaps ? "inline" : false,
       minify: !emitSourcemaps,

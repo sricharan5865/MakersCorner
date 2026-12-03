@@ -5,9 +5,11 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import multer from "multer";
 import prisma from "../lib/prisma";
 import {
+  ensureCandidateProfileId,
   handleRouteError,
   resolveCandidateProfileId,
 } from "../lib/routeHelpers";
+import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth } from "../middleware/auth";
 import { extractTextFromFile } from "../services/resumeParser";
 import { getEffectiveAISettings, parseResumeWithAI } from "../services/aiProvider";
@@ -64,6 +66,53 @@ function handleResumeUpload(req: Request, res: Response, next: NextFunction): vo
   });
 }
 
+/**
+ * Multer's fileFilter only sees client-supplied metadata. Verify the actual
+ * file signature so a renamed executable or crafted MIME type is rejected (#2).
+ */
+async function hasValidFileSignature(
+  filePath: string,
+  extension: string,
+): Promise<boolean> {
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(filePath, "r");
+    const buffer = Buffer.alloc(8);
+    const { bytesRead } = await handle.read(buffer, 0, 8, 0);
+    if (bytesRead < 4) return false;
+
+    if (extension === ".pdf") {
+      return buffer.subarray(0, 4).toString("latin1") === "%PDF";
+    }
+    if (extension === ".docx") {
+      // OOXML files are ZIP containers.
+      return (
+        buffer[0] === 0x50 &&
+        buffer[1] === 0x4b &&
+        (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07)
+      );
+    }
+    if (extension === ".doc") {
+      // OLE2 compound document signature.
+      return (
+        buffer[0] === 0xd0 &&
+        buffer[1] === 0xcf &&
+        buffer[2] === 0x11 &&
+        buffer[3] === 0xe0 &&
+        buffer[4] === 0xa1 &&
+        buffer[5] === 0xb1 &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0xe1
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function safeUnlink(filePath?: string | null): Promise<void> {
   if (!filePath) return;
   try {
@@ -83,12 +132,6 @@ class ResumeLimitError extends Error {
 router.get("/", requireAuth, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
-    const EMPLOYER_ROLES = new Set([
-      "RECRUITER",
-      "HIRING_MANAGER",
-      "INTERVIEWER",
-      "COMPANY_ADMIN",
-    ]);
 
     if (user.role === "CANDIDATE") {
       const candidateId = await resolveCandidateProfileId(user);
@@ -176,7 +219,16 @@ router.post(
     }
 
     try {
-      const candidateId = await resolveCandidateProfileId(req.user!);
+      const extension = path.extname(req.file.originalname).toLowerCase();
+      if (!(await hasValidFileSignature(req.file.path, extension))) {
+        await safeUnlink(req.file.path);
+        res.status(400).json({
+          error: "The uploaded file content does not match a PDF or Word document",
+        });
+        return;
+      }
+
+      const candidateId = await ensureCandidateProfileId(req.user!);
       if (!candidateId) {
         await safeUnlink(req.file?.path);
         res.status(404).json({ error: "Candidate profile not found" });
@@ -440,6 +492,20 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
 
     if (req.user!.role !== "SUPER_ADMIN" && existing.candidateId !== candidateId) {
       res.status(403).json({ error: "You do not have permission to delete this resume" });
+      return;
+    }
+
+    // Deleting a resume used to null out Application.resumeId on every past
+    // application, silently detaching it from hiring history (#21).
+    const linkedApplications = await prisma.application.count({
+      where: { resumeId },
+    });
+    if (linkedApplications > 0 && req.user!.role !== "SUPER_ADMIN") {
+      res.status(409).json({
+        error: `This resume is attached to ${linkedApplications} application${
+          linkedApplications === 1 ? "" : "s"
+        } and cannot be deleted. Set another resume as default, or ask a platform admin to remove it.`,
+      });
       return;
     }
 

@@ -82,8 +82,9 @@ model Organization {
   jobs           Job[]
   availabilities InterviewerAvailability[]
   interviews     Interview[]
-  messageThreads MessageThread[]
-  offers         Offer[]
+  messageThreads   MessageThread[]
+  offers           Offer[]
+  algorithmConfigs AlgorithmConfig[]
 }
 
 model User {
@@ -128,6 +129,9 @@ model CandidateProfile {
   hrQuestionsJson        Json     @default("[]")
   technicalQuestionsJson Json     @default("[]")
   parsedMetaJson         Json     @default("{}")
+  experienceYears        Float?
+  expectedCtcLakhs       Float?
+  noticePeriodDays       Int?
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
 
@@ -191,6 +195,12 @@ model AISettings {
   imapPort       Int      @default(993)
   imapUser       String   @default("")
   imapPass       String   @default("")
+  smtpHost       String   @default("")
+  smtpPort       Int      @default(587)
+  smtpSecure     Boolean  @default(false)
+  smtpUser       String   @default("")
+  smtpPass       String   @default("")
+  smtpFrom       String   @default("")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 }
@@ -232,6 +242,9 @@ model Job {
   skills                 String[]
   screeningQuestions     String[]
   autoShortlistThreshold Int          @default(80)
+  customFieldsJson       Json         @default("[]")
+  jobEmbedding           Json         @default("[]")
+  checklistJson          Json         @default("[]")
   createdAt              DateTime     @default(now())
   updatedAt              DateTime     @updatedAt
 
@@ -252,9 +265,14 @@ model Application {
   resume      ResumeVersion?   @relation(fields: [resumeId], references: [id], onDelete: SetNull)
   stage       String           @default("Applied")
   coverNote   String           @default("")
-  matchScore  Int              @default(0)
-  notesJson   Json             @default("[]")
-  createdAt   DateTime         @default(now())
+  matchScore        Int              @default(0)
+  notesJson         Json             @default("[]")
+  formAnswersJson   Json             @default("{}")
+  discrepanciesJson Json             @default("[]")
+  trackingId        String?          @unique
+  aiDecision        String           @default("PENDING")
+  scoreBreakdown    Json             @default("{}")
+  createdAt         DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
 
   interviews Interview[]
@@ -450,4 +468,116 @@ model PlatformIntegration {
   lastSyncAt  DateTime?
   eventsCount Int       @default(0)
   updatedAt   DateTime  @updatedAt
+}
+
+model EmailTemplate {
+  id             String   @id @default(cuid())
+  organizationId String?
+  key            String
+  name           String
+  subject        String
+  body           String
+  isActive       Boolean  @default(true)
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, key])
+}
+
+model EmailLog {
+  id             String   @id @default(cuid())
+  organizationId String?
+  candidateId    String?
+  toEmail        String
+  subject        String
+  templateKey    String?
+  status         String   @default("SENT")
+  error          String?
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId])
+}
+
+model IngestionLog {
+  id             String   @id @default(cuid())
+  organizationId String?
+  source         String
+  fileName       String?
+  candidateId    String?
+  status         String
+  message        String?
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId])
+}
+
+model Referral {
+  id             String   @id @default(cuid())
+  organizationId String
+  jobId          String?
+  referrerName   String
+  referrerEmail  String
+  candidateName  String
+  candidateEmail String
+  candidatePhone String?
+  referralCode   String   @unique
+  status         String   @default("SUBMITTED")
+  bonusAmount    Int      @default(0)
+  notes          String?
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId])
+}
+
+model AlgorithmConfig {
+  id                     String        @id @default(cuid())
+  organizationId         String?
+  organization           Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  skillWeight            Int           @default(40)
+  semanticWeight         Int           @default(25)
+  experienceWeight       Int           @default(15)
+  locationWeight         Int           @default(10)
+  salaryWeight           Int           @default(10)
+  autoShortlistThreshold Int           @default(80)
+  interviewThreshold     Int           @default(65)
+  autoRejectThreshold    Int           @default(35)
+  updatedAt              DateTime      @updatedAt
+
+  @@index([organizationId])
+}
+
+model OutreachCampaign {
+  id             String              @id @default(cuid())
+  organizationId String
+  jobId          String?
+  name           String
+  targetSegment  String
+  filtersJson    Json                @default("{}")
+  subject        String
+  body           String
+  sentCount      Int                 @default(0)
+  failedCount    Int                 @default(0)
+  repliedCount   Int                 @default(0)
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  recipients     OutreachRecipient[]
+
+  @@index([organizationId])
+}
+
+model OutreachRecipient {
+  id             String           @id @default(cuid())
+  campaignId     String
+  campaign       OutreachCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  candidateId    String?
+  candidateName  String
+  candidateEmail String
+  status         String           @default("SENT")
+  error          String?
+  replyText      String?
+  repliedAt      DateTime?
+  sentAt         DateTime         @default(now())
+
+  @@index([campaignId])
+  @@index([candidateEmail])
 }

@@ -1,21 +1,44 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: talent-network-postgres
+    container_name: makerscorner-postgres
     restart: unless-stopped
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: talent_network
+      POSTGRES_DB: makerscorner
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d talent_network"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d makerscorner"]
       interval: 5s
       timeout: 5s
       retries: 5
 
+  app:
+    profiles: ["fullstack"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: makerscorner-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${APP_HOST_PORT:-4000}:4000"
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      SERVE_STATIC: "true"
+      TRUST_PROXY_HOPS: "1"
+      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/makerscorner?schema=public"
+      JWT_SECRET: "${JWT_SECRET:-local-dev-docker-secret-change-me}"
+    volumes:
+      - uploads_data:/app/server/uploads
+
 volumes:
   postgres_data:
+  uploads_data:

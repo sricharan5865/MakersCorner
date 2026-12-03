@@ -8,6 +8,7 @@ import {
   resolveCandidateProfileId,
   resolveOrganizationId,
 } from "../lib/routeHelpers";
+import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth, requireRole, type AuthUserPayload } from "../middleware/auth";
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
 
@@ -21,21 +22,17 @@ const bookSlotRateLimiter = createRateLimiter({
     req.user?.id ? `book-slot:user:${req.user.id}` : `book-slot:ip:${getClientIp(req)}`,
 });
 
-const EMPLOYER_ROLES = new Set([
-  "RECRUITER",
-  "HIRING_MANAGER",
-  "INTERVIEWER",
-  "COMPANY_ADMIN",
-]);
-
 function timeToMinutes(hhmm: string): number {
   const [h, m] = hhmm.split(":").map(Number);
   return (h || 0) * 60 + (m || 0);
 }
 
 function minutesToTime(mins: number): string {
-  const h = Math.floor(mins / 60) % 24;
-  const m = mins % 60;
+  // Do not wrap with % 24: a slot starting at 23:30 must end at 24:30, not
+  // 00:30, otherwise the end time appears before the start (#58).
+  const safe = Math.max(0, mins);
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
 }
 
@@ -82,10 +79,73 @@ function mapRecommendation(
   return { value: null, valid: false };
 }
 
+// Organizations were all implicitly pinned to IST (#57). This is now
+// configurable per deployment instead of hardcoded; a per-org column would be
+// the next step.
+const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || "Asia/Kolkata";
+
+function timeZoneOffsetMinutes(timeZone: string, utcDate: Date): number {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const parts = dtf.formatToParts(utcDate).reduce<Record<string, number>>(
+    (acc, part) => {
+      if (part.type !== "literal") acc[part.type] = Number(part.value);
+      return acc;
+    },
+    {},
+  );
+  const asUtc = Date.UTC(
+    parts.year,
+    (parts.month || 1) - 1,
+    parts.day || 1,
+    parts.hour === 24 ? 0 : parts.hour || 0,
+    parts.minute || 0,
+    parts.second || 0,
+  );
+  return (asUtc - utcDate.getTime()) / 60_000;
+}
+
+function zonedTimeToUtc(
+  dateStr: string,
+  timeStr: string,
+  timeZone: string,
+): Date | null {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [hh, mm] = timeStr.split(":").map(Number);
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(m) ||
+    !Number.isFinite(d) ||
+    !Number.isFinite(hh) ||
+    !Number.isFinite(mm)
+  ) {
+    return null;
+  }
+
+  const naiveUtc = Date.UTC(y, m - 1, d, hh, mm, 0);
+  let offset = timeZoneOffsetMinutes(timeZone, new Date(naiveUtc));
+  let timestamp = naiveUtc - offset * 60_000;
+  // Second pass handles DST transitions correctly.
+  offset = timeZoneOffsetMinutes(timeZone, new Date(timestamp));
+  timestamp = naiveUtc - offset * 60_000;
+
+  const result = new Date(timestamp);
+  return Number.isNaN(result.getTime()) ? null : result;
+}
+
 function buildScheduledAt(
   scheduledAt?: string,
   date?: string,
   startTime?: string,
+  timeZone = DEFAULT_TIMEZONE,
 ): Date | null {
   if (scheduledAt) {
     const parsed = new Date(scheduledAt);
@@ -93,10 +153,7 @@ function buildScheduledAt(
     return null;
   }
   if (date) {
-    const time = startTime || "10:00";
-    const parsed = new Date(`${date}T${time}:00+05:30`);
-    if (!Number.isNaN(parsed.getTime())) return parsed;
-    return null;
+    return zonedTimeToUtc(date, startTime || "10:00", timeZone);
   }
   return null;
 }
@@ -123,6 +180,7 @@ const bookSlotSchema = z.object({
 
 const createInterviewSchema = z.object({
   title: z.string().min(1, "Interview title is required").max(200),
+  organizationId: z.string().optional(),
   candidateName: z.string().min(1, "Candidate name is required").max(120),
   candidateId: z.string().optional(),
   company: z.string().min(1, "Company name is required").max(160).optional(),
@@ -641,13 +699,78 @@ router.post(
         return;
       }
 
+      const organizationId = isSuperAdmin
+        ? await resolveOrganizationId(data.organizationId || req.user?.organizationId)
+        : req.user!.organizationId!;
+
+      // An employer could attach any candidate id (#63); the candidate must be
+      // in this organization's pipeline.
+      if (resolvedCandidateId) {
+        const ownsCandidate = await prisma.application.findFirst({
+          where: { candidateId: resolvedCandidateId, job: { organizationId } },
+          select: { id: true },
+        });
+        if (!ownsCandidate) {
+          res.status(403).json({
+            error: "This candidate has no application in your organization",
+          });
+          return;
+        }
+      }
+
+      // Direct scheduling skipped conflict detection entirely (#62).
+      const requestedEnd = new Date(
+        scheduledAt.getTime() + data.durationMins * 60_000,
+      );
+      const nearby = await prisma.interview.findMany({
+        where: {
+          organizationId,
+          status: { in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE] },
+          scheduledAt: {
+            gte: new Date(scheduledAt.getTime() - 4 * 60 * 60_000),
+            lte: new Date(scheduledAt.getTime() + 4 * 60 * 60_000),
+          },
+        },
+        select: {
+          id: true,
+          scheduledAt: true,
+          durationMins: true,
+          candidateId: true,
+          panelMembers: true,
+        },
+      });
+      const conflictsWith = nearby.find((other) => {
+        const otherEnd = new Date(
+          other.scheduledAt.getTime() + (other.durationMins || 45) * 60_000,
+        );
+        const overlaps =
+          scheduledAt < otherEnd && requestedEnd > other.scheduledAt;
+        if (!overlaps) return false;
+        const sameCandidate =
+          Boolean(resolvedCandidateId) && other.candidateId === resolvedCandidateId;
+        const sharedPanel = other.panelMembers.some((member) =>
+          data.panelMembers.includes(member),
+        );
+        return sameCandidate || sharedPanel;
+      });
+      if (conflictsWith) {
+        res.status(409).json({
+          error:
+            "A conflicting interview already exists for this candidate or panel member at that time.",
+          conflictId: conflictsWith.id,
+        });
+        return;
+      }
+
       const companyName = isSuperAdmin
         ? (data.company?.trim() || "Organization")
         : (req.user!.organizationName || data.company?.trim() || "Organization");
 
       const interview = await prisma.interview.create({
         data: {
-          organizationId: req.user!.organizationId ?? null,
+          // Never null: an organization-less interview was unreachable by every
+          // employer through the authorization helper (#64).
+          organizationId,
           applicationId: validApplicationId,
           candidateId: resolvedCandidateId,
           title: data.title.trim(),
@@ -720,6 +843,7 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       select: {
         id: true,
         organizationId: true,
+        status: true,
         candidateId: true,
         slotId: true,
         applicationId: true,
@@ -752,7 +876,21 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       return;
     }
 
+    // Completed/Cancelled interviews are terminal; rescheduling requests used
+    // to be accepted on them, rewriting history (#60).
+    const TERMINAL: InterviewStatus[] = [
+      InterviewStatus.COMPLETED,
+      InterviewStatus.CANCELLED,
+    ];
+    if (TERMINAL.includes(existing.status) && mappedStatus !== existing.status) {
+      res.status(400).json({
+        error: `This interview is already ${existing.status.toLowerCase()} and cannot be changed.`,
+      });
+      return;
+    }
+
     const interview = await prisma.$transaction(async (tx) => {
+      const isCancelling = mappedStatus === InterviewStatus.CANCELLED;
       const updated = await tx.interview.update({
         where: { id: existing.id },
         data: {
@@ -761,17 +899,16 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
           ...(parsed.data.notes !== undefined
             ? { notes: parsed.data.notes.trim() }
             : {}),
+          // Detach the slot before freeing it, so a released slot can never be
+          // re-booked while a cancelled interview still points at it (#59).
+          ...(isCancelling && existing.slotId ? { slotId: null } : {}),
         },
         include: {
           slot: { select: { id: true, availabilityId: true } },
         },
       });
 
-      if (
-        (mappedStatus === InterviewStatus.CANCELLED ||
-          mappedStatus === InterviewStatus.PENDING_RESCHEDULE) &&
-        existing.slotId
-      ) {
+      if (isCancelling && existing.slotId) {
         await tx.timeSlot.update({
           where: { id: existing.slotId },
           data: {
@@ -905,16 +1042,8 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
         },
       });
 
-      if (
-        reviewerRole !== "CANDIDATE" &&
-        existing.status === InterviewStatus.SCHEDULED
-      ) {
-        await tx.interview.update({
-          where: { id: existing.id },
-          data: { status: InterviewStatus.COMPLETED },
-        });
-      }
-
+      // One panelist's scorecard no longer completes the whole interview (#61).
+      // Completion is an explicit PATCH after the panel has submitted.
       return created;
     });
 
@@ -923,5 +1052,70 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
     handleRouteError(res, err, "interviews/submit-feedback");
   }
 });
+
+// PATCH /api/interviews/:id/feedback/:feedbackId — share or unshare a
+// scorecard with the candidate. There was no way back once submitted (#70).
+router.patch(
+  "/:id/feedback/:feedbackId",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "INTERVIEWER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const parsed = z
+      .object({ sharedWithCandidate: z.boolean() })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "sharedWithCandidate boolean is required" });
+      return;
+    }
+
+    try {
+      const feedback = await prisma.interviewFeedback.findUnique({
+        where: { id: String(req.params.feedbackId) },
+        include: {
+          interview: {
+            select: {
+              id: true,
+              organizationId: true,
+              slot: { select: { availability: { select: { organizationId: true } } } },
+              application: { select: { job: { select: { organizationId: true } } } },
+            },
+          },
+        },
+      });
+
+      if (!feedback || feedback.interviewId !== String(req.params.id)) {
+        res.status(404).json({ error: "Feedback not found" });
+        return;
+      }
+
+      const interviewOrgId =
+        feedback.interview.organizationId ??
+        feedback.interview.slot?.availability?.organizationId ??
+        feedback.interview.application?.job?.organizationId ??
+        null;
+
+      const isAuthor =
+        feedback.reviewerId === req.user!.id &&
+        feedback.interviewId === String(req.params.id);
+      const isOrgAdmin =
+        req.user!.role === "SUPER_ADMIN" ||
+        (interviewOrgId != null && interviewOrgId === req.user!.organizationId);
+
+      if (!isAuthor && !isOrgAdmin) {
+        res.status(403).json({ error: "You do not have permission to change this feedback" });
+        return;
+      }
+
+      const updated = await prisma.interviewFeedback.update({
+        where: { id: feedback.id },
+        data: { sharedWithCandidate: parsed.data.sharedWithCandidate },
+      });
+
+      res.status(200).json({ feedback: updated });
+    } catch (err) {
+      handleRouteError(res, err, "interviews/update-feedback-visibility");
+    }
+  },
+);
 
 export default router;

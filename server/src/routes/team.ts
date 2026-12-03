@@ -3,9 +3,19 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import { handleRouteError } from "../lib/routeHelpers";
+import { roleRank } from "../lib/roles";
 import { requireAuth, requireRole } from "../middleware/auth";
 
 const router = Router();
+
+class SeatLimitError extends Error {
+  readonly seatsTotal: number;
+  constructor(seatsTotal: number) {
+    super("Seat limit reached");
+    this.name = "SeatLimitError";
+    this.seatsTotal = seatsTotal;
+  }
+}
 
 const TEAM_ROLES = [
   "RECRUITER",
@@ -17,7 +27,12 @@ const TEAM_ROLES = [
 const createTeamMemberSchema = z.object({
   fullName: z.string().trim().min(1, "Full name is required").max(120),
   email: z.string().trim().email("Valid work email is required").max(254),
-  password: z.string().min(6, "Password must be at least 6 characters").max(72),
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters")
+    .refine((pw) => Buffer.byteLength(pw, "utf8") <= 72, {
+      message: "Password is too long (max 72 bytes)",
+    }),
   role: z.enum(TEAM_ROLES),
   organizationId: z.string().optional(),
 });
@@ -100,12 +115,13 @@ router.post(
         return;
       }
 
-      const activeCount = await prisma.user.count({
-        where: { organizationId: org.id, isActive: true },
-      });
-      if (activeCount >= org.seatsTotal) {
-        res.status(400).json({
-          error: `Seat limit reached (${activeCount}/${org.seatsTotal}). Contact Platform Admin to increase seats.`,
+      // Suspended/pending organizations must not gain new members (#35).
+      if (org.status !== "ACTIVE" && org.status !== "TRIAL") {
+        res.status(403).json({
+          error:
+            org.status === "SUSPENDED"
+              ? "Your organization is suspended and cannot add team members."
+              : "Your organization is not approved yet and cannot add team members.",
         });
         return;
       }
@@ -113,6 +129,16 @@ router.post(
       const passwordHash = await bcrypt.hash(data.password, 10);
 
       const member = await prisma.$transaction(async (tx) => {
+        // Row lock makes the seat check and the write atomic, so concurrent
+        // invites cannot push seatsUsed past seatsTotal (#34).
+        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${org.id} FOR UPDATE`;
+        const activeCount = await tx.user.count({
+          where: { organizationId: org.id, isActive: true },
+        });
+        if (activeCount >= org.seatsTotal) {
+          throw new SeatLimitError(org.seatsTotal);
+        }
+
         const created = await tx.user.create({
           data: {
             email: normalizedEmail,
@@ -157,6 +183,12 @@ router.post(
 
       res.status(201).json({ member });
     } catch (err) {
+      if (err instanceof SeatLimitError) {
+        res.status(400).json({
+          error: `Seat limit reached (${err.seatsTotal}). Contact Platform Admin to increase seats.`,
+        });
+        return;
+      }
       handleRouteError(res, err, "team/create");
     }
   },
@@ -182,7 +214,13 @@ router.patch(
     try {
       const target = await prisma.user.findUnique({
         where: { id: memberId },
-        select: { id: true, organizationId: true, email: true, role: true },
+        select: {
+          id: true,
+          organizationId: true,
+          email: true,
+          role: true,
+          isActive: true,
+        },
       });
       if (!target || !target.organizationId) {
         res.status(404).json({ error: "Team member not found" });
@@ -196,32 +234,78 @@ router.patch(
         return;
       }
 
-      const updated = await prisma.user.update({
-        where: { id: memberId },
-        data: {
-          isActive: parsed.data.isActive,
-          tokenVersion: { increment: 1 },
-        },
-        select: {
-          id: true,
-          fullName: true,
-          email: true,
-          role: true,
-          isActive: true,
-          createdAt: true,
-        },
-      });
+      // No role hierarchy meant an admin could deactivate a peer admin (#36).
+      if (
+        req.user!.role !== "SUPER_ADMIN" &&
+        roleRank(target.role) >= roleRank(req.user!.role)
+      ) {
+        res.status(403).json({
+          error: "You cannot change the status of a member with equal or higher privileges.",
+        });
+        return;
+      }
 
-      const activeSeats = await prisma.user.count({
-        where: { organizationId: target.organizationId, isActive: true },
-      });
-      await prisma.organization.update({
-        where: { id: target.organizationId },
-        data: { seatsUsed: activeSeats },
+      if (!target.organizationId) {
+        res.status(400).json({ error: "Target user does not belong to an organization" });
+        return;
+      }
+
+      const targetOrgId = target.organizationId;
+
+      const updated = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
+
+        // Reactivating a member used to bypass the seat limit (#37).
+        if (parsed.data.isActive && !target.isActive) {
+          const [org, activeCount] = await Promise.all([
+            tx.organization.findUniqueOrThrow({
+              where: { id: targetOrgId },
+              select: { seatsTotal: true },
+            }),
+            tx.user.count({
+              where: { organizationId: targetOrgId, isActive: true },
+            }),
+          ]);
+          if (activeCount >= org.seatsTotal) {
+            throw new SeatLimitError(org.seatsTotal);
+          }
+        }
+
+        const member = await tx.user.update({
+          where: { id: memberId },
+          data: {
+            isActive: parsed.data.isActive,
+            tokenVersion: { increment: 1 },
+          },
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+            role: true,
+            isActive: true,
+            createdAt: true,
+          },
+        });
+
+        const activeSeats = await tx.user.count({
+          where: { organizationId: targetOrgId, isActive: true },
+        });
+        await tx.organization.update({
+          where: { id: targetOrgId },
+          data: { seatsUsed: activeSeats },
+        });
+
+        return member;
       });
 
       res.status(200).json({ member: updated });
     } catch (err) {
+      if (err instanceof SeatLimitError) {
+        res.status(400).json({
+          error: `Seat limit reached (${err.seatsTotal}). Deactivate another member or ask Platform Admin to increase seats.`,
+        });
+        return;
+      }
       handleRouteError(res, err, "team/update-status");
     }
   },

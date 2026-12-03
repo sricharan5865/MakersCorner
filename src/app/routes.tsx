@@ -6,6 +6,11 @@ import { RegisterPage, SimpleAuthPage } from "../pages/AuthPages"
 import { PublicHomePage } from "../pages/PublicHomePage"
 
 const PublicJobPage = lazy(() => import("../pages/PublicJobPage").then((m) => ({ default: m.PublicJobPage })))
+const PublicApplyPage = lazy(() => import("../pages/PublicApplyPage").then((m) => ({ default: m.PublicApplyPage })))
+const PublicStatusPage = lazy(() => import("../pages/PublicStatusPage").then((m) => ({ default: m.PublicStatusPage })))
+const PublicReferPage = lazy(() => import("../pages/EmployerReferralsPage").then((m) => ({ default: m.PublicReferPage })))
+const EmployerReferralsPage = lazy(() => import("../pages/EmployerReferralsPage").then((m) => ({ default: m.EmployerReferralsPage })))
+const EmployerIngestionPage = lazy(() => import("../pages/EmployerIngestionPage").then((m) => ({ default: m.EmployerIngestionPage })))
 const EmployerDashboard = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.EmployerDashboard })))
 const JobsPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.JobsPage })))
 const CreateJobPage = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.CreateJobPage })))
@@ -37,6 +42,8 @@ const CandidateAssistantPage = lazy(() => import("../pages/CandidateAssistantPag
 const CandidateInterviewCenterPage = lazy(() => import("../pages/CandidateInterviewCenterPage").then((m) => ({ default: m.CandidateInterviewCenterPage })))
 const CandidateSettingsPage = lazy(() => import("../pages/CandidateSettingsPage").then((m) => ({ default: m.CandidateSettingsPage })))
 const EmployerOffersPage = lazy(() => import("../pages/EmployerOffersPage").then((m) => ({ default: m.EmployerOffersPage })))
+const EmployerPlacementsPage = lazy(() => import("../pages/EmployerPlacementsPage").then((m) => ({ default: m.EmployerPlacementsPage })))
+const EmployerComparePage = lazy(() => import("../pages/EmployerComparePage").then((m) => ({ default: m.EmployerComparePage })))
 const EmployerAutomationsPage = lazy(() => import("../pages/EmployerAutomationsPage").then((m) => ({ default: m.EmployerAutomationsPage })))
 const EmployerSettingsPage = lazy(() => import("../pages/EmployerSettingsPage").then((m) => ({ default: m.EmployerSettingsPage })))
 const AdminAuditLogsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminAuditLogsPage })))
@@ -122,6 +129,10 @@ function ProtectedRoute({
 export const router = createBrowserRouter([
   { path: "/", element: <PublicHomePage /> },
   { path: "/jobs/:id", element: <LazyRoute><PublicJobPage /></LazyRoute> },
+  { path: "/apply/:jobId", element: <LazyRoute><PublicApplyPage /></LazyRoute> },
+  { path: "/status", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
+  { path: "/status/:trackingId", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
+  { path: "/refer", element: <LazyRoute><PublicReferPage /></LazyRoute> },
   { path: "/login", element: <Navigate to="/?login=1" replace /> },
   { path: "/employer/login", element: <Navigate to="/?login=1" replace /> },
   { path: "/candidate/login", element: <Navigate to="/?login=1" replace /> },
@@ -184,12 +195,16 @@ export const router = createBrowserRouter([
       { path: "agents", element: <LazyRoute><AgentControlCenterPage /></LazyRoute> },
       { path: "billing", element: <LazyRoute><BillingPage /></LazyRoute> },
       { path: "offers", element: <LazyRoute><EmployerOffersPage /></LazyRoute> },
+      { path: "placements", element: <LazyRoute><EmployerPlacementsPage /></LazyRoute> },
+      { path: "compare", element: <LazyRoute><EmployerComparePage /></LazyRoute> },
       { path: "analytics", element: <LazyRoute><AnalyticsPage portal="employer" /></LazyRoute> },
       {
         path: "automations",
         element: <LazyRoute><EmployerAutomationsPage /></LazyRoute>,
       },
       { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "referrals", element: <LazyRoute><EmployerReferralsPage /></LazyRoute> },
+      { path: "ingestion", element: <LazyRoute><EmployerIngestionPage /></LazyRoute> },
       { path: "settings", element: <LazyRoute><EmployerSettingsPage /></LazyRoute> },
     ],
   },

@@ -67,6 +67,8 @@ export function createRateLimiter(options: RateLimitOptions): RequestHandler {
           }
         }
         if (store.size >= maxEntries) {
+          // Map preserves insertion order: re-inserting on every hit below
+          // makes the first key the least recently used, not the oldest (#109).
           const oldestKey = store.keys().next().value;
           if (oldestKey !== undefined) {
             store.delete(oldestKey);
@@ -78,8 +80,13 @@ export function createRateLimiter(options: RateLimitOptions): RequestHandler {
       store.set(key, entry);
     } else {
       existing.count += 1;
+      // Touch for LRU ordering.
+      store.delete(key);
+      store.set(key, existing);
       entry = existing;
     }
+
+    const windowResetAt = entry.resetAt;
 
     const effectiveCount =
       options.skipSuccessfulRequests && entry.count <= max
@@ -106,7 +113,9 @@ export function createRateLimiter(options: RateLimitOptions): RequestHandler {
       res.on("finish", () => {
         if (res.statusCode < 400) {
           const current = store.get(key);
-          if (current && current.count > 0) {
+          // Only decrement the window this request was counted in; otherwise a
+          // slow request could decrement a newer window (#109).
+          if (current && current.resetAt === windowResetAt && current.count > 0) {
             current.count -= 1;
             if (current.count === 0) {
               store.delete(key);

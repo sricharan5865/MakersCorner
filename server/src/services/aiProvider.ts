@@ -1,10 +1,13 @@
 import prisma from "../lib/prisma";
+import { decryptSecret } from "../lib/secrets";
 import { compressCandidateProfile } from "./ollamaOptimizer";
 
 export interface ResolvedAISettings {
   activeProvider: string;
   ollamaUrl: string;
   ollamaModel: string;
+  /** True only when an Ollama URL was configured (or Ollama is the chosen provider). */
+  ollamaConfigured: boolean;
   geminiApiKey: string;
   openaiApiKey: string;
   claudeApiKey: string;
@@ -12,6 +15,12 @@ export interface ResolvedAISettings {
   imapPort: number;
   imapUser: string;
   imapPass: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUser: string;
+  smtpPass: string;
+  smtpFrom: string;
 }
 
 export interface QAItem {
@@ -29,54 +38,143 @@ export interface ParsedResumeResult {
     period: string;
     impact: string;
   }>;
+  /** 0 means "no assessment was produced"; it is never a fabricated score. */
   atsScore: number;
   provider: string;
+}
+
+const SETTINGS_CACHE_TTL_MS = 30_000;
+const settingsCache = new Map<
+  string,
+  { value: ResolvedAISettings; expiresAt: number }
+>();
+
+/** Called after settings are written so the next request re-reads the row. */
+export function invalidateAISettingsCache(organizationId?: string | null): void {
+  settingsCache.delete(organizationId ?? "__global__");
+}
+
+function cacheKey(organizationId?: string | null): string {
+  return organizationId ?? "__global__";
 }
 
 export async function getEffectiveAISettings(
   organizationId?: string | null,
 ): Promise<ResolvedAISettings> {
-  const dbSettings = organizationId
-    ? (await prisma.aISettings.findUnique({ where: { organizationId } })) ??
-      (await prisma.aISettings.findFirst({ where: { organizationId: null } }))
-    : await prisma.aISettings.findFirst({ where: { organizationId: null } });
+  const key = cacheKey(organizationId);
+  const cached = settingsCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
 
-  return {
-    activeProvider: (
-      dbSettings?.activeProvider ||
-      process.env.AI_PROVIDER ||
-      "ollama"
-    ).toLowerCase(),
-    ollamaUrl:
-      dbSettings?.ollamaUrl ||
-      process.env.OLLAMA_URL ||
-      "http://127.0.0.1:11434",
+  const dbSettings = organizationId
+    ? await prisma.aISettings.findUnique({ where: { organizationId } })
+    : await prisma.aISettings.findFirst({
+        where: { organizationId: null },
+        orderBy: { createdAt: "asc" },
+      });
+
+  const activeProvider = (
+    dbSettings?.activeProvider ||
+    process.env.AI_PROVIDER ||
+    "ollama"
+  ).toLowerCase();
+
+  const configuredOllamaUrl =
+    dbSettings?.ollamaUrl?.trim() || process.env.OLLAMA_URL?.trim() || "";
+  const ollamaConfigured = Boolean(configuredOllamaUrl) || activeProvider === "ollama";
+
+  // Organization-scoped settings never borrow the platform's environment keys,
+  // so one tenant's traffic cannot be billed to the shared platform key (#47).
+  const useEnvKeys = organizationId == null;
+
+  const value: ResolvedAISettings = {
+    activeProvider,
+    ollamaUrl: configuredOllamaUrl || "http://127.0.0.1:11434",
     ollamaModel:
-      dbSettings?.ollamaModel ||
-      process.env.OLLAMA_MODEL ||
-      "llama3.2:3b",
+      dbSettings?.ollamaModel || process.env.OLLAMA_MODEL || "llama3.2:3b",
+    ollamaConfigured,
     geminiApiKey:
-      dbSettings?.geminiApiKey || process.env.GEMINI_API_KEY || "",
+      decryptSecret(dbSettings?.geminiApiKey) ||
+      (useEnvKeys ? process.env.GEMINI_API_KEY || "" : ""),
     openaiApiKey:
-      dbSettings?.openaiApiKey || process.env.OPENAI_API_KEY || "",
+      decryptSecret(dbSettings?.openaiApiKey) ||
+      (useEnvKeys ? process.env.OPENAI_API_KEY || "" : ""),
     claudeApiKey:
-      dbSettings?.claudeApiKey || process.env.CLAUDE_API_KEY || "",
+      decryptSecret(dbSettings?.claudeApiKey) ||
+      (useEnvKeys ? process.env.CLAUDE_API_KEY || "" : ""),
     imapHost: dbSettings?.imapHost || process.env.IMAP_HOST || "",
     imapPort: dbSettings?.imapPort || Number(process.env.IMAP_PORT || 993),
     imapUser: dbSettings?.imapUser || process.env.IMAP_USER || "",
-    imapPass: dbSettings?.imapPass || process.env.IMAP_PASS || "",
+    imapPass: decryptSecret(dbSettings?.imapPass) || process.env.IMAP_PASS || "",
+    smtpHost: dbSettings?.smtpHost || process.env.SMTP_HOST || "",
+    smtpPort: dbSettings?.smtpPort || Number(process.env.SMTP_PORT || 587),
+    smtpSecure:
+      dbSettings?.smtpHost
+        ? Boolean(dbSettings.smtpSecure)
+        : process.env.SMTP_SECURE !== undefined
+          ? process.env.SMTP_SECURE.toLowerCase() === "true"
+          : (Number(process.env.SMTP_PORT || 587) === 465),
+    smtpUser: dbSettings?.smtpUser || process.env.SMTP_USER || "",
+    smtpPass: decryptSecret(dbSettings?.smtpPass) || process.env.SMTP_PASS || "",
+    smtpFrom: dbSettings?.smtpFrom || process.env.SMTP_FROM || "",
   };
+
+  settingsCache.set(key, {
+    value,
+    expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS,
+  });
+  return value;
 }
 
+/** Extract the first complete top-level JSON object, ignoring braces inside strings. */
 function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const first = raw.indexOf("{");
-  const last = raw.lastIndexOf("}");
-  if (first === -1 || last <= first) return null;
-  try {
-    return JSON.parse(raw.slice(first, last + 1)) as Record<string, unknown>;
-  } catch {
-    return null;
+  const text = raw.trim();
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidates = fenced ? [fenced[1], text] : [text];
+
+  for (const candidate of candidates) {
+    const start = candidate.indexOf("{");
+    if (start === -1) continue;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < candidate.length; i += 1) {
+      const ch = candidate[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === "{") depth += 1;
+      if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(candidate.slice(start, i + 1));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              return parsed as Record<string, unknown>;
+            }
+          } catch {
+            // keep scanning for the next balanced object
+          }
+          break;
+        }
+      }
+    }
   }
+  return null;
 }
 
 // Model IDs retire regularly; override any of these from the environment
@@ -86,14 +184,41 @@ const OPENROUTER_GEMINI_MODEL =
   process.env.OPENROUTER_GEMINI_MODEL || "google/gemini-3.8-flash";
 const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
 const OPENROUTER_OPENAI_MODEL =
-  process.env.OPENROUTER_OPENAI_MODEL || "openai/gpt-6-luna";
+  process.env.OPENROUTER_OPENAI_MODEL || "google/gpt-6-luna";
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-5-5";
+
+const MAX_OUTPUT_TOKENS = Number.parseInt(
+  process.env.AI_MAX_OUTPUT_TOKENS ?? "2048",
+  10,
+);
 
 export interface AIProviderResult {
   text: string;
   provider: string;
   error?: string;
   attempted?: string[];
+}
+
+/** Retry 429/5xx with a short backoff; never retry 4xx client errors. */
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 2,
+): Promise<Response> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status !== 429 && res.status < 500) return res;
+      if (attempt === attempts - 1) return res;
+      await res.text().catch(() => undefined);
+    } catch (err) {
+      lastError = err;
+      if (attempt === attempts - 1) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+  }
+  throw lastError instanceof Error ? lastError : new Error("Request failed");
 }
 
 async function describeHttpFailure(
@@ -124,11 +249,14 @@ export async function callAIProvider(
   if (!providersToTry.includes("claude") && settings.claudeApiKey) {
     providersToTry.push("claude");
   }
-  if (!providersToTry.includes("ollama")) {
+  // Ollama is only a fallback when it was actually configured. Blindly
+  // appending it cost every failed request an extra 25s connection timeout (#45).
+  if (!providersToTry.includes("ollama") && settings.ollamaConfigured) {
     providersToTry.push("ollama");
   }
 
   const failures: string[] = [];
+  const maxTokens = Number.isFinite(MAX_OUTPUT_TOKENS) ? MAX_OUTPUT_TOKENS : 2048;
 
   for (const provider of providersToTry) {
     let missingConfig: string | null = null;
@@ -138,7 +266,7 @@ export async function callAIProvider(
       missingConfig = "openai: no OpenAI API key saved";
     } else if (provider === "claude" && !settings.claudeApiKey) {
       missingConfig = "claude: no Claude API key saved";
-    } else if (provider === "ollama" && !settings.ollamaUrl) {
+    } else if (provider === "ollama" && !settings.ollamaConfigured) {
       missingConfig = "ollama: no Ollama URL configured";
     }
     if (missingConfig) {
@@ -150,21 +278,25 @@ export async function callAIProvider(
       if (provider === "gemini" && settings.geminiApiKey) {
         const apiKey = settings.geminiApiKey.trim();
         if (apiKey.startsWith("sk-or-")) {
-          const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${apiKey}`,
+          const res = await fetchWithRetry(
+            "https://openrouter.ai/api/v1/chat/completions",
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${apiKey}`,
+              },
+              signal: AbortSignal.timeout(20_000),
+              body: JSON.stringify({
+                model: OPENROUTER_GEMINI_MODEL,
+                max_tokens: maxTokens,
+                messages: [
+                  { role: "system", content: systemInstruction },
+                  { role: "user", content: prompt },
+                ],
+              }),
             },
-            signal: AbortSignal.timeout(20_000),
-            body: JSON.stringify({
-              model: OPENROUTER_GEMINI_MODEL,
-              messages: [
-                { role: "system", content: systemInstruction },
-                { role: "user", content: prompt },
-              ],
-            }),
-          });
+          );
           if (res.ok) {
             const json = (await res.json()) as {
               choices?: Array<{ message?: { content?: string } }>;
@@ -176,15 +308,21 @@ export async function callAIProvider(
             failures.push(await describeHttpFailure("openrouter", res));
           }
         } else {
-          const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
+          // The key travels in a header, never in the query string, so it does
+          // not leak into proxy logs or browser history (#9).
+          const res = await fetchWithRetry(
+            `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
             {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                "x-goog-api-key": apiKey,
+              },
               signal: AbortSignal.timeout(20_000),
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: systemInstruction }] },
                 contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: { maxOutputTokens: maxTokens },
               }),
             },
           );
@@ -208,7 +346,7 @@ export async function callAIProvider(
         const url = apiKey.startsWith("sk-or-")
           ? "https://openrouter.ai/api/v1/chat/completions"
           : "https://api.openai.com/v1/chat/completions";
-        const res = await fetch(url, {
+        const res = await fetchWithRetry(url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -216,7 +354,10 @@ export async function callAIProvider(
           },
           signal: AbortSignal.timeout(20_000),
           body: JSON.stringify({
-            model: apiKey.startsWith("sk-or-") ? OPENROUTER_OPENAI_MODEL : OPENAI_MODEL,
+            model: apiKey.startsWith("sk-or-")
+              ? OPENROUTER_OPENAI_MODEL
+              : OPENAI_MODEL,
+            max_tokens: maxTokens,
             messages: [
               { role: "system", content: systemInstruction },
               { role: "user", content: prompt },
@@ -237,7 +378,7 @@ export async function callAIProvider(
 
       if (provider === "claude" && settings.claudeApiKey) {
         const apiKey = settings.claudeApiKey.trim();
-        const res = await fetch("https://api.anthropic.com/v1/messages", {
+        const res = await fetchWithRetry("https://api.anthropic.com/v1/messages", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -247,7 +388,7 @@ export async function callAIProvider(
           signal: AbortSignal.timeout(20_000),
           body: JSON.stringify({
             model: CLAUDE_MODEL,
-            max_tokens: 1500,
+            max_tokens: maxTokens,
             system: systemInstruction,
             messages: [{ role: "user", content: prompt }],
           }),
@@ -264,15 +405,16 @@ export async function callAIProvider(
         }
       }
 
-      if (provider === "ollama" && settings.ollamaUrl) {
+      if (provider === "ollama" && settings.ollamaConfigured) {
         const base = settings.ollamaUrl.replace(/\/+$/, "");
-        const res = await fetch(`${base}/api/chat`, {
+        const res = await fetchWithRetry(`${base}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: AbortSignal.timeout(25_000),
           body: JSON.stringify({
             model: settings.ollamaModel || "llama3.2:3b",
             stream: false,
+            options: { num_predict: maxTokens },
             messages: [
               { role: "system", content: systemInstruction },
               { role: "user", content: prompt },
@@ -313,9 +455,22 @@ const KNOWN_SKILLS = [
   "Machine Learning", "PyTorch", "TensorFlow", "C++", "Spring Boot", "Express",
 ];
 
+const SKILL_PATTERNS = KNOWN_SKILLS.map((skill) => ({
+  skill,
+  // Word-boundary-ish match so "Java" does not match "JavaScript",
+  // "SQL" does not match "MySQL" and "Git" does not match "digital" (#44).
+  pattern: new RegExp(
+    `(^|[^a-z0-9+#])${skill
+      .toLowerCase()
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9+#])`,
+    "i",
+  ),
+}));
+
 function extractSkillsHeuristic(rawText: string): string[] {
-  const lower = rawText.toLowerCase();
-  return KNOWN_SKILLS.filter((skill) => lower.includes(skill.toLowerCase()));
+  return SKILL_PATTERNS.filter(({ pattern }) => pattern.test(rawText)).map(
+    ({ skill }) => skill,
+  );
 }
 
 export async function parseResumeWithAI(
@@ -326,8 +481,8 @@ export async function parseResumeWithAI(
   const trimmed = rawText.slice(0, 12000).trim();
   if (trimmed) {
     const aiRes = await callAIProvider(
-      `Parse this resume for target role "${targetRole || "General"}". Return strict JSON: {"headline":string,"skills":string[],"summary":string,"experience":[{"company":string,"role":string,"period":string,"impact":string}],"atsScore":number}\n\nRESUME:\n${trimmed}`,
-      "You are an expert technical recruiter and ATS resume parser. Return valid JSON only.",
+      `Parse this resume for target role "${targetRole || "General"}". Return strict JSON: {"headline":string,"skills":string[],"summary":string,"experience":[{"company":string,"role":string,"period":string,"impact":string}],"atsScore":number|null}\n\nRESUME:\n${trimmed}`,
+      "You are an expert technical recruiter and ATS resume parser. Return valid JSON only. Never invent a numeric ATS score: return null when you cannot justify one.",
       settings,
     );
     if (aiRes?.text) {
@@ -349,11 +504,15 @@ export async function parseResumeWithAI(
           : [];
         const atsRaw = Number(parsed.atsScore);
         return {
-          headline: String(parsed.headline || targetRole || "Candidate").slice(0, 180),
+          headline: String(parsed.headline || targetRole || "").slice(0, 180),
           skills,
-          summary: String(parsed.summary || trimmed.slice(0, 320)).slice(0, 1500),
+          // Never fall back to slicing the raw PDF text into a "summary" (#43).
+          summary: String(parsed.summary || "").slice(0, 1500),
           experience,
-          atsScore: Number.isFinite(atsRaw) ? Math.max(0, Math.min(100, Math.round(atsRaw))) : Math.min(95, 55 + skills.length * 5),
+          // A missing score stays 0 (unknown) instead of a made-up number (#42).
+          atsScore: Number.isFinite(atsRaw)
+            ? Math.max(0, Math.min(100, Math.round(atsRaw)))
+            : 0,
           provider: aiRes.provider,
         };
       }
@@ -361,13 +520,12 @@ export async function parseResumeWithAI(
   }
 
   const heuristicSkills = extractSkillsHeuristic(trimmed);
-  const firstLine = trimmed.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 4 && l.length < 120) || "";
   return {
-    headline: targetRole || firstLine || "Uploaded Resume",
+    headline: targetRole || "",
     skills: heuristicSkills,
-    summary: trimmed ? trimmed.slice(0, 320).replace(/\s+/g, " ") : "Resume uploaded.",
+    summary: "",
     experience: [],
-    atsScore: heuristicSkills.length > 0 ? Math.min(92, 50 + heuristicSkills.length * 6) : 50,
+    atsScore: 0,
     provider: "heuristic",
   };
 }
@@ -387,66 +545,30 @@ export async function generateCandidateQA(
     settings,
   );
 
-  if (aiRes?.text) {
-    const parsed = extractJsonObject(aiRes.text);
-    if (parsed) {
-      const norm = (arr: unknown): QAItem[] =>
-        Array.isArray(arr)
-          ? arr
-              .filter((x) => x && typeof x === "object")
-              .map((x) => {
-                const r = x as Record<string, unknown>;
-                return {
-                  question: String(r.question || "").trim(),
-                  answer: String(r.answer || "").trim(),
-                };
-              })
-              .filter((x) => x.question && x.answer)
-          : [];
-      const hrQuestions = norm(parsed.hrQuestions);
-      const technicalQuestions = norm(parsed.technicalQuestions);
-      if (hrQuestions.length > 0 || technicalQuestions.length > 0) {
-        return { hrQuestions, technicalQuestions, provider: aiRes.provider };
-      }
-    }
+  const parsed = aiRes?.text ? extractJsonObject(aiRes.text) : null;
+  if (!parsed) {
+    // No canned questions: they were presented as AI output but were not (#41).
+    return { hrQuestions: [], technicalQuestions: [], provider: "" };
   }
 
-  const skills = Array.isArray(profile.skills) ? profile.skills.map(String) : [];
-  const headline = String(profile.headline || "this role");
-  const city = String(profile.city || "your location");
-  const notice = String(profile.noticePeriod || "your notice period");
-  const primarySkill = skills[0] || "your primary stack";
-  const secondarySkill = skills[1] || "system architecture";
+  const norm = (arr: unknown): QAItem[] =>
+    Array.isArray(arr)
+      ? arr
+          .filter((x) => x && typeof x === "object")
+          .map((x) => {
+            const r = x as Record<string, unknown>;
+            return {
+              question: String(r.question || "").trim(),
+              answer: String(r.answer || "").trim(),
+            };
+          })
+          .filter((x) => x.question && x.answer)
+          .slice(0, 4)
+      : [];
 
   return {
-    hrQuestions: [
-      {
-        question: `What motivates your transition into ${headline}?`,
-        answer: `Look for alignment between their background in ${primarySkill}, growth goals, and the team's roadmap.`,
-      },
-      {
-        question: `How do you manage stakeholder trade-offs under tight delivery timelines?`,
-        answer: `Strong answer uses STAR format, clarifies prioritization criteria, and cites a measurable outcome.`,
-      },
-      {
-        question: `Are you comfortable with work arrangements in ${city} and joining within ${notice}?`,
-        answer: `Confirm availability, relocation/hybrid readiness, and notice buyout flexibility.`,
-      },
-    ],
-    technicalQuestions: [
-      {
-        question: `Walk through a production challenge you solved using ${primarySkill}.`,
-        answer: `Probe depth on root-cause analysis, performance/reliability metrics, and trade-offs made.`,
-      },
-      {
-        question: `How would you design a scalable module combining ${primarySkill} and ${secondarySkill}?`,
-        answer: `Evaluate data modeling, error boundaries, caching, and observability choices.`,
-      },
-      {
-        question: `How do you test and maintain code quality across releases?`,
-        answer: `Look for automated unit/integration testing, type safety, and regression prevention.`,
-      },
-    ],
-    provider: "heuristic",
+    hrQuestions: norm(parsed.hrQuestions),
+    technicalQuestions: norm(parsed.technicalQuestions),
+    provider: aiRes.provider,
   };
 }

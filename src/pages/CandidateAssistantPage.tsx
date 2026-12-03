@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router"
 import {
   Bot,
@@ -48,6 +48,26 @@ export function CandidateAssistantPage() {
   const [isTyping, setIsTyping] = useState(false)
   const [toast, setToast] = useState("")
   const [aiStatus, setAiStatus] = useState<{ configured: boolean; provider: string } | null>(null)
+  // Monotonic ids: `Date.now()` collided for messages created in the same
+  // millisecond and produced duplicate React keys (#100).
+  const messageIdRef = useRef(0)
+  const nextMessageId = (prefix: string) => {
+    messageIdRef.current += 1
+    return `${prefix}-${messageIdRef.current}`
+  }
+  const journalKey = user?.id ? `tn-career-journal-${user.id}` : null
+
+  useEffect(() => {
+    if (!journalKey) return
+    try {
+      const raw = localStorage.getItem(journalKey)
+      if (!raw) return
+      const stored = JSON.parse(raw) as ChatMessage[]
+      if (Array.isArray(stored) && stored.length > 0) setMessages(stored)
+    } catch {
+      // ignore corrupt journal entries
+    }
+  }, [journalKey])
 
   useEffect(() => {
     if (!token) return
@@ -60,7 +80,9 @@ export function CandidateAssistantPage() {
       .catch(() => undefined)
   }, [token])
 
-  const canConfigureAi = user?.role !== "CANDIDATE"
+  // This page only renders for candidates, so the old
+  // `user?.role !== "CANDIDATE"` check hid the button forever (#102).
+  const canConfigureAi = false
 
   const quickPrompts = [
     `How should I position my ${candidateProfile.skills[0] || "core"} experience in interviews?`,
@@ -74,7 +96,7 @@ export function CandidateAssistantPage() {
     if (!text) return
 
     const newMsg: ChatMessage = {
-      id: `msg-${Date.now()}`,
+      id: nextMessageId("msg"),
       sender: "candidate",
       text,
       time: "Just now",
@@ -102,7 +124,7 @@ export function CandidateAssistantPage() {
         setMessages((prev) => [
           ...prev,
           {
-            id: `ai-${Date.now()}`,
+            id: nextMessageId("ai"),
             sender: "ai",
             text: [data.error || "AI Career Assistant is currently unavailable.", data.detail]
               .filter(Boolean)
@@ -114,13 +136,13 @@ export function CandidateAssistantPage() {
       }
       setMessages((prev) => [
         ...prev,
-        { id: `ai-${Date.now()}`, sender: "ai", text: data.text!, time: "Just now" },
+        { id: nextMessageId("ai"), sender: "ai", text: data.text!, time: "Just now" },
       ])
     } catch {
       setMessages((prev) => [
         ...prev,
         {
-          id: `ai-${Date.now()}`,
+          id: nextMessageId("ai"),
           sender: "ai",
           text: "Unable to reach the AI assistant endpoint right now.",
           time: "Just now",
@@ -152,7 +174,22 @@ export function CandidateAssistantPage() {
           <Button variant="secondary" onClick={() => navigate("/candidate/radar")}>
             <Target size={15} /> Opportunity Radar
           </Button>
-          <Button onClick={() => setToast("Saved conversation session to Career Journal")}>
+          <Button
+            onClick={() => {
+              // Persist the conversation instead of showing a toast for a save
+              // that never happened (#101).
+              if (!journalKey) {
+                setToast("Sign in again to save this session")
+                return
+              }
+              try {
+                localStorage.setItem(journalKey, JSON.stringify(messages))
+                setToast("Saved conversation session to Career Journal")
+              } catch {
+                setToast("Could not save the session in this browser")
+              }
+            }}
+          >
             <Check size={15} /> Save Session
           </Button>
         </div>
@@ -207,6 +244,13 @@ export function CandidateAssistantPage() {
                 className="h-8 text-xs text-gray-500 hover:text-gray-900"
                 onClick={() => {
                   setMessages(messages.slice(0, 1))
+                  if (journalKey) {
+                    try {
+                      localStorage.removeItem(journalKey)
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }
                   setToast("Cleared conversation buffer")
                 }}
               >

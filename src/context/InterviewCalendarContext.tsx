@@ -73,7 +73,7 @@ export interface InterviewFeedback {
     communication: number
     cultureFit: number
   }
-  recommendation: "Strong Hire" | "Hire" | "Hold" | "No Hire"
+  recommendation: "Strong Hire" | "Hire" | "Hold" | "No Hire" | "Pending"
   strengths: string
   concerns: string
   summary: string
@@ -146,9 +146,11 @@ function mapApiStatus(status: string): InterviewEvent["status"] {
 function mapApiRecommendation(rec?: string | null): InterviewFeedback["recommendation"] {
   const r = (rec || "").toUpperCase()
   if (r === "STRONG_HIRE") return "Strong Hire"
+  if (r === "HIRE") return "Hire"
   if (r === "HOLD") return "Hold"
   if (r === "NO_HIRE") return "No Hire"
-  return "Hire"
+  // A missing verdict used to be displayed as "Hire" (#95).
+  return "Pending"
 }
 
 function mapApiRole(role: string): InterviewFeedback["reviewerRole"] {
@@ -187,6 +189,7 @@ interface ApiAvailability {
 interface ApiInterview {
   id: string
   candidateId?: string | null
+  applicationId?: string | null
   slotId?: string | null
   slot?: { id: string; availabilityId: string } | null
   title: string
@@ -256,6 +259,9 @@ function toInterviewEvent(item: ApiInterview): InterviewEvent {
     meetingLink: item.meetingLink,
     panelMembers: item.panelMembers || [],
     status: mapApiStatus(item.status),
+    // The link was sent to the server but never mapped back, so it vanished
+    // after a sync (#91).
+    applicationId: item.applicationId || undefined,
     slotId: item.slotId || undefined,
     availabilityId: item.slot?.availabilityId || undefined,
     notes: item.notes || undefined,
@@ -300,10 +306,12 @@ function toFeedback(item: ApiFeedback): InterviewFeedback {
     reviewerName: item.reviewerName,
     reviewerRole: mapApiRole(item.reviewerRole),
     ratings: {
-      technical: item.technicalScore,
-      problemSolving: item.problemSolvingScore,
-      communication: item.communicationScore,
-      cultureFit: item.cultureScore,
+      // Scores are nullable in the database; copying null into a number field
+      // rendered as blank cells (#93).
+      technical: item.technicalScore ?? 0,
+      problemSolving: item.problemSolvingScore ?? 0,
+      communication: item.communicationScore ?? 0,
+      cultureFit: item.cultureScore ?? 0,
     },
     recommendation: mapApiRecommendation(item.recommendation),
     strengths: item.strengths,
@@ -324,17 +332,22 @@ export function timeToMinutes(hhmm: string): number {
 }
 
 export function minutesToTime(mins: number): string {
-  const h = Math.floor(mins / 60) % 24
-  const m = mins % 60
+  // No % 24: 23:30 + 60 minutes ends at 24:30, not 00:30 (#58).
+  const safe = Math.max(0, Math.floor(mins))
+  const h = Math.floor(safe / 60)
+  const m = safe % 60
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`
 }
 
 export function format12h(hhmm: string): string {
-  const [hRaw, m] = hhmm.split(":").map(Number)
-  const h = hRaw ?? 10
+  const [hRaw, mRaw] = hhmm.split(":").map(Number)
+  // `?? 10` does not catch NaN from an empty string, which produced
+  // "NaN:NaN" (#94).
+  const h = Number.isFinite(hRaw) ? hRaw : 10
+  const m = Number.isFinite(mRaw) ? mRaw : 0
   const suffix = h >= 12 ? "PM" : "AM"
   const h12 = h % 12 === 0 ? 12 : h % 12
-  return `${String(h12).padStart(2, "0")}:${String(m || 0).padStart(2, "0")} ${suffix}`
+  return `${String(h12).padStart(2, "0")}:${String(m).padStart(2, "0")} ${suffix}`
 }
 
 export function sliceTimeWindow(
@@ -407,6 +420,10 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
   const { user, token } = useAuth()
   const prevUserIdRef = useRef<string | null | undefined>(user?.id)
   const scopePrefix = user?.id ? `${STORAGE_KEY}-${user.id}` : null
+  // Guards the write effects below: on a user switch they run once with the
+  // new storage key and the previous user's arrays, which used to overwrite
+  // the new user's cache with someone else's interviews (#89).
+  const hydratedScopeRef = useRef<string | null>(scopePrefix)
 
   const [events, setEvents] = useState<InterviewEvent[]>(() =>
     scopePrefix ? readValidatedArray<InterviewEvent>(`${scopePrefix}-events`) : initialEvents,
@@ -421,21 +438,21 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
   )
 
   useEffect(() => {
-    if (!scopePrefix) return
+    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
     try {
       localStorage.setItem(`${scopePrefix}-events`, JSON.stringify(events))
     } catch { /* ignore */ }
   }, [events, scopePrefix])
 
   useEffect(() => {
-    if (!scopePrefix) return
+    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
     try {
       localStorage.setItem(`${scopePrefix}-avails`, JSON.stringify(availabilities))
     } catch { /* ignore */ }
   }, [availabilities, scopePrefix])
 
   useEffect(() => {
-    if (!scopePrefix) return
+    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
     try {
       localStorage.setItem(`${scopePrefix}-feedbacks`, JSON.stringify(feedbacks))
     } catch { /* ignore */ }
@@ -447,6 +464,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     prevUserIdRef.current = user?.id
 
     if (switchedUser) {
+      hydratedScopeRef.current = scopePrefix
       if (scopePrefix) {
         setEvents(readValidatedArray<InterviewEvent>(`${scopePrefix}-events`))
         setAvailabilities(readValidatedArray<InterviewerAvailability>(`${scopePrefix}-avails`))
@@ -485,7 +503,8 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     return () => {
       active = false
     }
-  }, [user?.id, token])
+    // scopePrefix was missing from the deps, leaving a stale storage scope (#90).
+  }, [user?.id, token, scopePrefix])
 
   const scheduleInterview: InterviewCalendarContextValue["scheduleInterview"] = (payload) => {
     const tempId = `int-${Date.now()}`
@@ -538,6 +557,15 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
             : s,
         ),
       })),
+    )
+    // Re-sync with the server so a client-only release cannot drift from the
+    // authoritative slot state (#92).
+    void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then(
+      (sync) => {
+        if (Array.isArray(sync.data?.availabilities)) {
+          setAvailabilities(sync.data.availabilities.map(toAvailability))
+        }
+      },
     )
   }
 
@@ -682,7 +710,9 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       durationMins: avail.slotDurationMins,
       type: "interview",
       format: avail.format,
-      meetingLink: `https://meet.google.com/tn-${slotId.slice(-8)}`,
+      // No fabricated meeting URL: a real one is attached when a
+      // conferencing integration creates it (#106).
+      meetingLink: "",
       panelMembers: [`${avail.interviewerName} (${avail.interviewerRole})`],
       status: "Scheduled",
       slotId: slot.id,
@@ -747,7 +777,10 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
           problemSolving: payload.ratings.problemSolving,
           communication: payload.ratings.communication,
           culture: payload.ratings.cultureFit,
-          recommendation: payload.recommendation,
+          recommendation:
+            payload.recommendation === "Pending"
+              ? undefined
+              : payload.recommendation,
           strengths: payload.strengths,
           concerns: payload.concerns,
           summary: payload.summary,

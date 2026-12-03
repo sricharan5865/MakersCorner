@@ -27,8 +27,9 @@ export function InterviewFeedbackModal({
   const [problemSolving, setProblemSolving] = useState(4)
   const [communication, setCommunication] = useState(5)
   const [cultureFit, setCultureFit] = useState(5)
+  // No verdict is chosen for the reviewer (#96).
   const [recommendation, setRecommendation] =
-    useState<InterviewFeedback["recommendation"]>("Strong Hire")
+    useState<InterviewFeedback["recommendation"]>("Pending")
   const [strengths, setStrengths] = useState("")
   const [concerns, setConcerns] = useState("")
   const [summary, setSummary] = useState("")
@@ -49,31 +50,26 @@ export function InterviewFeedbackModal({
     id: string
     label: string
     scores: { technical: number; problemSolving: number; communication: number; cultureFit: number }
-    recommendation: InterviewFeedback["recommendation"]
   }[] = [
     {
       id: "engineering",
       label: "Engineering",
       scores: { technical: 4, problemSolving: 4, communication: 3, cultureFit: 4 },
-      recommendation: "Hire",
     },
     {
       id: "product",
       label: "Product",
       scores: { technical: 3, problemSolving: 4, communication: 4, cultureFit: 4 },
-      recommendation: "Hire",
     },
     {
       id: "gtm",
       label: "Go-to-market",
       scores: { technical: 3, problemSolving: 3, communication: 5, cultureFit: 4 },
-      recommendation: "Hire",
     },
     {
       id: "general",
       label: "General",
       scores: { technical: 3, problemSolving: 3, communication: 3, cultureFit: 3 },
-      recommendation: "Hold",
     },
   ]
 
@@ -82,7 +78,7 @@ export function InterviewFeedbackModal({
     setProblemSolving(template.scores.problemSolving)
     setCommunication(template.scores.communication)
     setCultureFit(template.scores.cultureFit)
-    setRecommendation(template.recommendation)
+    // Scores only: the template no longer decides the recommendation for you.
   }
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -270,6 +266,7 @@ export function InterviewFeedbackModal({
                 }
                 className="mt-1"
               >
+                <option value="Pending">Not decided</option>
                 <option value="Strong Hire">Strong Hire</option>
                 <option value="Hire">Hire</option>
                 <option value="Hold">Hold / Needs Follow-up</option>

@@ -1,7 +1,6 @@
 import { Router, type Response } from "express"
 import { z } from "zod"
 import prisma from "../lib/prisma"
-import { resolveActorId } from "../lib/routeHelpers"
 import { requireAuth, requireRole } from "../middleware/auth"
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit"
 import { getEffectiveAISettings } from "../services/aiProvider"
@@ -23,7 +22,9 @@ type AgentRun = {
 }
 
 // Persist every agent invocation to the audit log so the Agent Control Center
-// can report real executions instead of placeholders.
+// can report real executions instead of placeholders. The actor id comes from
+// the authenticated request, so no extra lookup (and no lost telemetry) is
+// needed on either the success or error path (#56).
 async function recordAgentRun(actorId: string | null, run: AgentRun): Promise<void> {
   try {
     await prisma.auditLog.create({
@@ -57,10 +58,11 @@ const aiRateLimiter = createRateLimiter({
 
 function sendAiUnavailable(res: Response, err: unknown) {
   if (err instanceof AiUnavailableError) {
+    // Provider error bodies stay in the server log (#54).
+    console.error("[ai] Provider unavailable:", err.detail)
     res.status(503).json({
       error:
         "AI is not connected. Add a provider API key in Settings → AI Provider, or run Ollama locally.",
-      detail: err.detail,
       attempted: err.attempted,
     })
     return
@@ -110,7 +112,7 @@ router.post(
         parsed.data.description,
         organizationId,
       )
-      void recordAgentRun(await resolveActorId(req.user), {
+      void recordAgentRun(req.user!.id, {
         agent: "JD Assistant",
         feature: "jd-suggest",
         status: "ok",
@@ -120,7 +122,7 @@ router.post(
       })
       res.json(result)
     } catch (err) {
-      void recordAgentRun(await resolveActorId(req.user), {
+      void recordAgentRun(req.user!.id, {
         agent: "JD Assistant",
         feature: "jd-suggest",
         status: "error",
@@ -133,9 +135,16 @@ router.post(
   },
 )
 
-router.post("/career-assistant", requireAuth, aiRateLimiter, async (req, res) => {
-  const parsed = z
-    .object({ prompt: z.string().min(1).max(4000), role: z.string().max(200).optional() })
+router.post(
+  "/career-assistant",
+  requireAuth,
+  // The career coach is a candidate tool; recruiters and admins were able to
+  // burn the same quota from it (#55).
+  requireRole("CANDIDATE"),
+  aiRateLimiter,
+  async (req, res) => {
+    const parsed = z
+      .object({ prompt: z.string().min(1).max(4000), role: z.string().max(200).optional() })
     .safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ error: "Invalid request" })
 
@@ -148,7 +157,7 @@ router.post("/career-assistant", requireAuth, aiRateLimiter, async (req, res) =>
       parsed.data.role,
       organizationId,
     )
-    void recordAgentRun(await resolveActorId(req.user), {
+    void recordAgentRun(req.user!.id, {
       agent: "Career Coach",
       feature: "career-assistant",
       status: "ok",
@@ -158,7 +167,7 @@ router.post("/career-assistant", requireAuth, aiRateLimiter, async (req, res) =>
     })
     res.json(result)
   } catch (err) {
-    void recordAgentRun(await resolveActorId(req.user), {
+    void recordAgentRun(req.user!.id, {
       agent: "Career Coach",
       feature: "career-assistant",
       status: "error",
