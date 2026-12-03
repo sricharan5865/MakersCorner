@@ -10,9 +10,16 @@ param containerImage string
 @description('PostgreSQL administrator username')
 param postgresAdminUser string = 'pgadmin'
 
+@description('PostgreSQL Flexible Server SKU name')
+param postgresSkuName string = 'Standard_B2s'
+
 @secure()
-@description('PostgreSQL administrator password (min 8 chars, mixed complexity)')
-param postgresAdminPassword string
+@description('Optional external managed PostgreSQL URL (e.g. Neon/Supabase). When set, skips Azure PostgreSQL provisioning.')
+param externalDatabaseUrl string = ''
+
+@secure()
+@description('PostgreSQL administrator password (required only when externalDatabaseUrl is empty)')
+param postgresAdminPassword string = ''
 
 @secure()
 @description('JWT signing secret (min 16 random chars)')
@@ -71,11 +78,11 @@ resource uploadsShare 'Microsoft.Storage/storageAccounts/fileServices/shares@202
   }
 }
 
-resource pgServer 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview' = {
+resource pgServer 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview' = if (empty(externalDatabaseUrl)) {
   name: pgServerName
   location: location
   sku: {
-    name: 'Standard_B1ms'
+    name: postgresSkuName
     tier: 'Burstable'
   }
   properties: {
@@ -95,7 +102,7 @@ resource pgServer 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview'
   }
 }
 
-resource pgDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2023-06-01-preview' = {
+resource pgDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2023-06-01-preview' = if (empty(externalDatabaseUrl)) {
   parent: pgServer
   name: pgDatabaseName
   properties: {
@@ -104,7 +111,7 @@ resource pgDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2023-06
   }
 }
 
-resource pgFirewallAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-06-01-preview' = {
+resource pgFirewallAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2023-06-01-preview' = if (empty(externalDatabaseUrl)) {
   parent: pgServer
   name: 'AllowAllAzureServicesAndResourcesWithinAzureIps'
   properties: {
@@ -140,7 +147,9 @@ resource envStorage 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
   }
 }
 
-var databaseUrl = 'postgresql://${uriComponent(postgresAdminUser)}:${uriComponent(postgresAdminPassword)}@${pgServer.properties.fullyQualifiedDomainName}:5432/${pgDatabaseName}?sslmode=require&schema=public'
+var databaseUrl = !empty(externalDatabaseUrl)
+  ? externalDatabaseUrl
+  : 'postgresql://${uriComponent(postgresAdminUser)}:${uriComponent(postgresAdminPassword)}@${pgServer.?properties.fullyQualifiedDomainName ?? ''}:5432/${pgDatabaseName}?sslmode=require&schema=public'
 
 resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   name: containerAppName
@@ -233,4 +242,3 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
 
 output containerAppFqdn string = containerApp.properties.configuration.ingress.fqdn
 output containerAppName string = containerApp.name
-output postgresHost string = pgServer.properties.fullyQualifiedDomainName
