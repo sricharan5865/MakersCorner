@@ -111,4 +111,4 @@ jobs:
         with:
           containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME || 'makerscorner-app' }}
           resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-makerscorner-prod' }}
-          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          imageToDeploy: ghcr.io/sricharan5865/makerscorner:${{ github.sha }}
