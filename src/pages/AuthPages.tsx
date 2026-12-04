@@ -293,7 +293,7 @@ export function RegisterPage({
               <div>
                 <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
                   {portal === "candidate"
-                    ? "Create your TalentNetwork profile"
+                    ? "Create your MakersCorner profile"
                     : "Register your Employer workspace"}
                 </h1>
                 <p className="text-xs sm:text-sm text-slate-500 mt-0.5">

@@ -443,7 +443,7 @@ export function PublicHomePage() {
                 <Sparkles size={17} className="text-white fill-white" />
               </div>
               <span className="font-extrabold text-lg tracking-tight text-slate-900">
-                Talent<span className="text-blue-600">Network</span>
+                Makers<span className="text-blue-600">Corner</span>
               </span>
             </div>
 
@@ -1371,7 +1371,7 @@ export function PublicHomePage() {
             <div className="w-5 h-5 rounded-md bg-blue-600 text-white flex items-center justify-center font-bold text-[10px]">
               <Sparkles size={11} className="text-white fill-white" />
             </div>
-            <span className="font-semibold text-slate-800">TalentNetwork</span>
+            <span className="font-semibold text-slate-800">MakersCorner</span>
             <span className="text-slate-400">© 2026 All rights reserved.</span>
           </div>
           <div className="flex items-center gap-6 text-slate-500 text-xs">
@@ -1551,7 +1551,7 @@ export function PublicHomePage() {
                         <button
                           type="button"
                           onClick={() => {
-                            setToast("Contact your workspace admin or support@talentnetwork.ai to reset your password.")
+                            setToast("Contact your workspace admin or support@makerscorner.ai to reset your password.")
                           }}
                           className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
                         >

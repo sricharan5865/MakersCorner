@@ -1137,7 +1137,7 @@ export function AppShell({
             <>
               <div className="tour-dock-brand">
                 <span className="tour-dock-badge">
-                  <Sparkles size={12} /> {activeTourStep?.company ?? "TalentNetwork"}
+                  <Sparkles size={12} /> {activeTourStep?.company ?? "MakersCorner"}
                 </span>
                 <div>
                   <strong>

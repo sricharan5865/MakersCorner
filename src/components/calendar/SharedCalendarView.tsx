@@ -126,7 +126,7 @@ export function SharedCalendarView({
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
-      "PRODID:-//TalentNetwork//Calendar//EN",
+      "PRODID:-//MakersCorner//Calendar//EN",
       "BEGIN:VEVENT",
       `SUMMARY:${ev.company}: ${ev.title} (${ev.candidateName})`,
       `DESCRIPTION:Panel: ${ev.panelMembers.join(", ")} | Link: ${ev.meetingLink}`,
