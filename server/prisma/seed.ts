@@ -94,6 +94,71 @@ async function main() {
     },
   })
 
+  // Fast Login accounts matching PublicHomePage.tsx
+  const ispatialOrg = await prisma.organization.upsert({
+    where: { id: "org-ispatial" },
+    update: {},
+    create: {
+      id: "org-ispatial",
+      name: "Ispatial Techno",
+      industry: "AI & Enterprise Software",
+      plan: "ENTERPRISE",
+      seatsTotal: 100,
+      region: "ap-south-1",
+      status: "ACTIVE",
+    },
+  })
+
+  const sriCharanUser = await prisma.user.upsert({
+    where: { email: "sri.charan@email.com" },
+    update: {},
+    create: {
+      email: "sri.charan@email.com",
+      passwordHash,
+      fullName: "Sri Charan",
+      role: "CANDIDATE",
+    },
+  })
+
+  await prisma.candidateProfile.upsert({
+    where: { userId: sriCharanUser.id },
+    update: {},
+    create: {
+      userId: sriCharanUser.id,
+      headline: "Full-Stack AI Engineer · React, Node.js & Cloud",
+      city: "Hyderabad",
+      noticePeriod: "15 days",
+      currentCtc: "18L",
+      expectedCtc: "26L",
+      summary: "Full-stack engineer building AI-powered recruitment and developer platforms.",
+      skills: ["TypeScript", "React", "Node.js", "PostgreSQL", "Docker", "Azure"],
+    },
+  })
+
+  await prisma.user.upsert({
+    where: { email: "enterprise@ispatialtech.com" },
+    update: {},
+    create: {
+      email: "enterprise@ispatialtech.com",
+      passwordHash,
+      fullName: "Ispatial Techno",
+      role: "COMPANY_ADMIN",
+      organizationId: ispatialOrg.id,
+    },
+  })
+
+  await prisma.user.upsert({
+    where: { email: "ist@talentnetwork.ai" },
+    update: {},
+    create: {
+      email: "ist@talentnetwork.ai",
+      passwordHash,
+      fullName: "IST Admin",
+      role: "SUPER_ADMIN",
+    },
+  })
+
+  await syncSeats(ispatialOrg.id)
   await syncSeats(nexora.id)
 
   const priyaProfile = await prisma.candidateProfile.upsert({
