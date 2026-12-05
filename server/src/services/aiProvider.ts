@@ -179,13 +179,15 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
 
 // Model IDs retire regularly; override any of these from the environment
 // instead of editing code when a provider deprecates a model.
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// Defaults are real, currently-served model ids; the previous placeholders
+// (gpt-6-luna, gemini-3.8-flash, claude-haiku-5-5) 404'd on every call.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
 const OPENROUTER_GEMINI_MODEL =
-  process.env.OPENROUTER_GEMINI_MODEL || "google/gemini-3.8-flash";
-const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
+  process.env.OPENROUTER_GEMINI_MODEL || "google/gemini-2.0-flash-001";
+const OPENAI_MODEL = process.env.OPENAI_MODEL || "gpt-4o-mini";
 const OPENROUTER_OPENAI_MODEL =
-  process.env.OPENROUTER_OPENAI_MODEL || "google/gpt-6-luna";
-const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-haiku-5-5";
+  process.env.OPENROUTER_OPENAI_MODEL || "openai/gpt-4o-mini";
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || "claude-3-5-haiku-latest";
 
 const MAX_OUTPUT_TOKENS = Number.parseInt(
   process.env.AI_MAX_OUTPUT_TOKENS ?? "2048",
@@ -357,7 +359,11 @@ export async function callAIProvider(
             model: apiKey.startsWith("sk-or-")
               ? OPENROUTER_OPENAI_MODEL
               : OPENAI_MODEL,
-            max_tokens: maxTokens,
+            // Current OpenAI chat models reject the legacy `max_tokens`
+            // parameter; OpenRouter still expects it.
+            ...(apiKey.startsWith("sk-or-")
+              ? { max_tokens: maxTokens }
+              : { max_completion_tokens: maxTokens }),
             messages: [
               { role: "system", content: systemInstruction },
               { role: "user", content: prompt },

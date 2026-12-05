@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { getToken } from "../lib/authToken"
 import {
   Brain,
   Check,
@@ -159,7 +160,7 @@ export function EmployerComparePage() {
   const [notice, setNotice] = useState("")
 
   const fetchComparisonData = async () => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) {
       setLoading(false)
       setError("Sign in as an employer to compare live applicants.")

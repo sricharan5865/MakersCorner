@@ -25,18 +25,157 @@ function isIpv4Private(host: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 192 && b === 0) return true;
+  if (a >= 224) return true; // multicast + reserved + broadcast
   return false;
 }
 
+/**
+ * Rewrites the non-canonical IPv4 spellings `URL` accepts as a hostname
+ * (decimal `2130706433`, hex `0x7f000001`, octal-ish `0177.0.0.1`, and the
+ * short forms `127.1` / `10.1.2`) into a canonical dotted quad, or returns
+ * null when the host is not an IPv4 literal at all.
+ */
+function normalizeLooseIpv4(host: string): string | null {
+  const raw = host.trim().toLowerCase().replace(/\.$/, "");
+  if (!raw) return null;
+
+  const parsePart = (part: string): number | null => {
+    if (/^0x[0-9a-f]+$/.test(part)) return Number.parseInt(part.slice(2), 16);
+    if (/^\d+$/.test(part)) {
+      // A leading zero in inet_aton means octal; accept it as such.
+      if (/^0[0-7]+$/.test(part)) return Number.parseInt(part, 8);
+      return Number.parseInt(part, 10);
+    }
+    return null;
+  };
+
+  if (!raw.includes(".")) {
+    const single = parsePart(raw);
+    if (single === null || !Number.isFinite(single) || single < 0 || single > 0xffffffff) {
+      return null;
+    }
+    const unsigned = single >>> 0;
+    return [
+      (unsigned >>> 24) & 0xff,
+      (unsigned >>> 16) & 0xff,
+      (unsigned >>> 8) & 0xff,
+      unsigned & 0xff,
+    ].join(".");
+  }
+
+  const parts = raw.split(".");
+  if (parts.length > 4) return null;
+
+  const numbers = parts.map(parsePart);
+  if (numbers.some((n) => n === null || !Number.isFinite(n) || n < 0)) return null;
+  const values = numbers as number[];
+
+  // inet_aton: the final part fills the remaining bytes (`127.1` = 127.0.0.1).
+  const last = values[values.length - 1];
+  const head = values.slice(0, -1);
+  if (head.some((n) => n > 255)) return null;
+  const remainingBytes = 4 - head.length;
+  if (last >= 256 ** remainingBytes) return null;
+
+  const bytes = [...head];
+  for (let i = remainingBytes - 1; i >= 0; i -= 1) {
+    bytes.push(Math.floor(last / 256 ** i) % 256);
+  }
+  return bytes.join(".");
+}
+
+function isPrivateIpv4Literal(host: string): boolean {
+  const canonical = normalizeLooseIpv4(host);
+  return canonical !== null && isIpv4Private(canonical);
+}
+
+/** Expands an IPv6 literal into its eight 16-bit groups, or null if malformed. */
+function ipv6Groups(host: string): number[] | null {
+  const value = host.replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
+  if (!value.includes(":")) return null;
+  if (value.split("::").length > 2) return null;
+
+  const toGroups = (part: string): string[] | null => {
+    if (!part) return [];
+    const pieces = part.split(":");
+    const out: string[] = [];
+    for (let i = 0; i < pieces.length; i += 1) {
+      const piece = pieces[i];
+      if (piece.includes(".")) {
+        if (i !== pieces.length - 1) return null;
+        const v4 = piece.split(".").map(Number);
+        if (
+          v4.length !== 4 ||
+          v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+        ) {
+          return null;
+        }
+        out.push(((v4[0] << 8) | v4[1]).toString(16));
+        out.push(((v4[2] << 8) | v4[3]).toString(16));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(piece)) return null;
+        out.push(piece);
+      }
+    }
+    return out;
+  };
+
+  const hasCompression = value.includes("::");
+  const [leftRaw, rightRaw] = value.split("::");
+  const left = toGroups(leftRaw ?? "");
+  const right = toGroups(rightRaw ?? "");
+  if (!left || !right) return null;
+
+  const fill = 8 - left.length - right.length;
+  if (hasCompression ? fill < 1 : fill !== 0) return null;
+
+  const groups = [
+    ...left,
+    ...Array.from({ length: hasCompression ? fill : 0 }, () => "0"),
+    ...right,
+  ];
+  if (groups.length !== 8) return null;
+  return groups.map((group) => Number.parseInt(group, 16));
+}
+
 function isIpv6Private(host: string): boolean {
-  const normalized = host.replace(/^\[|\]$/g, "").toLowerCase();
-  return (
-    normalized === "::1" ||
-    normalized === "::" ||
-    normalized.startsWith("fc") ||
-    normalized.startsWith("fd") ||
-    normalized.startsWith("fe80")
-  );
+  const groups = ipv6Groups(host);
+  if (!groups) return false;
+
+  // :: and ::1
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] <= 1) return true;
+
+  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses.
+  if (groups.slice(0, 5).every((g) => g === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
+    const v4 = [
+      groups[6] >> 8,
+      groups[6] & 0xff,
+      groups[7] >> 8,
+      groups[7] & 0xff,
+    ].join(".");
+    if (isIpv4Private(v4)) return true;
+  }
+
+  // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address.
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
+    const v4 = [
+      groups[6] >> 8,
+      groups[6] & 0xff,
+      groups[7] >> 8,
+      groups[7] & 0xff,
+    ].join(".");
+    if (isIpv4Private(v4)) return true;
+  }
+
+  // fd00::/8 (unique local), fe80::/10 and fec0::/10 (link/site local).
+  const first = groups[0];
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xffc0) === 0xfec0) return true;
+
+  return false;
 }
 
 export class UnsafeUrlError extends Error {
@@ -49,6 +188,77 @@ export class UnsafeUrlError extends Error {
 export interface ParsedServiceUrl {
   url: string;
   allowPrivate: boolean;
+}
+
+export function isPrivateHostname(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return (
+    PRIVATE_HOSTNAMES.has(normalized) ||
+    normalized.endsWith(".local") ||
+    normalized.endsWith(".internal") ||
+    normalized.endsWith(".localhost") ||
+    isPrivateIpv4Literal(normalized) ||
+    isIpv6Private(normalized)
+  );
+}
+
+/**
+ * Validates a bare hostname (no scheme), as used by the IMAP/SMTP settings.
+ * Returns the trimmed host or throws, since these values are dialled by the
+ * server and would otherwise be a blind SSRF primitive.
+ */
+export function assertSafeHostname(raw: string, label: string): string {
+  const value = raw.trim();
+  if (!value) return "";
+  if (/[\s/\\?#@]/.test(value)) {
+    throw new UnsafeUrlError(`${label} must be a plain hostname without a path or credentials`);
+  }
+
+  const allowPrivate =
+    (process.env.IMAP_ALLOW_PRIVATE ?? process.env.OLLAMA_ALLOW_PRIVATE) === "1";
+  if (allowPrivate) return value.toLowerCase();
+
+  const isBracketed = value.startsWith("[") && value.endsWith("]");
+  const host = isBracketed ? value.slice(1, -1) : value;
+  const isIpv6 = host.includes(":");
+
+  if (isIpv6) {
+    if (!ipv6Groups(host)) throw new UnsafeUrlError(`${label} must be a valid IPv6 address`);
+    if (isIpv6Private(host)) {
+      throw new UnsafeUrlError(
+        `${label} must not point at a private, loopback, or link-local address.`,
+      );
+    }
+    return `[${host.toLowerCase()}]`;
+  }
+
+  if (isPrivateHostname(host)) {
+    throw new UnsafeUrlError(
+      `${label} must not point at a private, loopback, or link-local address.`,
+    );
+  }
+
+  // Reject anything that is not a syntactically valid DNS name.
+  const labels = host.split(".");
+  const looksLikeIp = /^\d+$/.test(labels[0] ?? "");
+  if (looksLikeIp) {
+    if (!normalizeLooseIpv4(host)) {
+      throw new UnsafeUrlError(`${label} must be a valid hostname or IP address`);
+    }
+    return host.toLowerCase();
+  }
+  if (
+    labels.length < 2 ||
+    labels.some(
+      (label) =>
+        label.length === 0 ||
+        label.length > 63 ||
+        !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i.test(label),
+    )
+  ) {
+    throw new UnsafeUrlError(`${label} must be a valid DNS hostname`);
+  }
+  return host.toLowerCase();
 }
 
 export function assertSafeServiceUrl(
@@ -80,15 +290,15 @@ export function assertSafeServiceUrl(
     return { url: parsed.toString().replace(/\/+$/, ""), allowPrivate };
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   const isPrivate =
     PRIVATE_HOSTNAMES.has(host) ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    isIpv4Private(host) ||
-    isIpv6Private(host) ||
+    host.endsWith(".localhost") ||
     host === "0.0.0.0" ||
-    host === "169.254.169.254";
+    isPrivateIpv4Literal(host) ||
+    isIpv6Private(host);
 
   if (isPrivate) {
     throw new UnsafeUrlError(

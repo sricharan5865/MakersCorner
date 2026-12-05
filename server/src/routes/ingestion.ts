@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
+import bcrypt from "bcryptjs";
 import { Prisma, type UserRole } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../lib/prisma";
@@ -409,13 +410,14 @@ router.post("/resolve-duplicate", async (req: Request, res: Response) => {
       const newUser = await tx.user.create({
         data: {
           email: aliasEmail,
-          passwordHash: crypto.randomBytes(32).toString("hex"),
+          // A valid bcrypt hash, and no organization: candidates are platform
+          // users, not tenant staff.
+          passwordHash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10),
           fullName:
             sourceProfile?.user?.fullName ||
             log.fileName?.slice(0, 80) ||
             "Sourced Candidate",
           role: "CANDIDATE",
-          organizationId: log.organizationId ?? scope.organizationId,
         },
       });
 

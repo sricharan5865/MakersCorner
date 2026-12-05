@@ -42,7 +42,14 @@ export async function indexCandidateResume(params: {
     if (slice) chunks.push({ section: `resume_part_${Math.floor(i / chunkSize) + 1}`, text: slice });
   }
 
-  await prisma.resumeChunk.deleteMany({ where: { candidateId: params.candidateId } });
+  // Only replace the chunks of the resume being indexed. Deleting every chunk
+  // for the candidate destroyed the searchable text of their other resumes.
+  await prisma.resumeChunk.deleteMany({
+    where: {
+      candidateId: params.candidateId,
+      resumeId: params.resumeId ?? null,
+    },
+  });
 
   for (const ch of chunks) {
     const embedding = await embedText(ch.text, settings);

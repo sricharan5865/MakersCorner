@@ -85,6 +85,9 @@ model Organization {
   messageThreads   MessageThread[]
   offers           Offer[]
   algorithmConfigs AlgorithmConfig[]
+  whatsAppConfig    WhatsAppConfig?
+  whatsAppContacts  WhatsAppContact[]
+  whatsAppTemplates WhatsAppTemplate[]
 }
 
 model User {
@@ -580,4 +583,73 @@ model OutreachRecipient {
 
   @@index([campaignId])
   @@index([candidateEmail])
+}
+
+model WhatsAppConfig {
+  id                 String       @id @default(cuid())
+  organizationId     String       @unique
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  phoneNumberId      String       @default("")
+  wabaId             String       @default("")
+  accessToken        String       @default("")
+  webhookVerifyToken String       @default("")
+  displayPhone       String       @default("")
+  mode               String       @default("MOCK")
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+}
+
+model WhatsAppContact {
+  id            String            @id @default(cuid())
+  organizationId String
+  organization  Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  fullName      String
+  phone         String
+  email         String            @default("")
+  stage         String            @default("New")
+  tags          String[]
+  notes         String            @default("")
+  optedIn       Boolean           @default(true)
+  lastMessageAt DateTime?
+  unreadCount   Int               @default(0)
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+  messages      WhatsAppMessage[]
+
+  @@unique([organizationId, phone])
+  @@index([organizationId, stage])
+  @@index([organizationId, lastMessageAt])
+}
+
+model WhatsAppMessage {
+  id           String          @id @default(cuid())
+  organizationId String
+  contactId    String
+  contact      WhatsAppContact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  direction    String
+  messageType  String          @default("TEXT")
+  body         String
+  templateName String?
+  waMessageId  String?
+  status       String          @default("SENT")
+  senderName   String          @default("")
+  createdAt    DateTime        @default(now())
+
+  @@index([contactId, createdAt])
+  @@index([organizationId, createdAt])
+}
+
+model WhatsAppTemplate {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  category       String       @default("UTILITY")
+  language       String       @default("en")
+  bodyText       String
+  status         String       @default("APPROVED")
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@unique([organizationId, name])
 }

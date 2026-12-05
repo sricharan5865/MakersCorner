@@ -11,6 +11,7 @@ import {
   parseResumeWithAI,
   type ResolvedAISettings,
 } from "./aiProvider";
+import bcrypt from "bcryptjs";
 import { indexCandidateResume } from "./ragSearch";
 import { extractTextFromFile } from "./resumeParser";
 
@@ -112,10 +113,12 @@ async function processResumeAttachment(params: {
     (await prisma.user.create({
       data: {
         email: normalizedEmail,
-        passwordHash: crypto.randomBytes(32).toString("hex"),
+        // Must be a real bcrypt hash: bcrypt.compare throws/false on arbitrary
+        // hex, and candidates are never given an organization (that invariant
+        // is what role-based scoping relies on).
+        passwordHash: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10),
         fullName: (fromName || normalizedEmail.split("@")[0] || "Sourced Candidate").slice(0, 120),
         role: "CANDIDATE",
-        organizationId: organizationId ?? null,
       },
     }));
 

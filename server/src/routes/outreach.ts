@@ -86,6 +86,38 @@ interface CandidateMatchItem {
   matchScore: number | null;
 }
 
+/**
+ * Candidates are a platform-wide pool, but a tenant may only reach the ones it
+ * already has a relationship with: candidates it sourced (their user record is
+ * attached to the org), applicants to its jobs, its interview candidates and
+ * its offer recipients. Without this filter any recruiter could enumerate and
+ * email every candidate on the platform by id.
+ */
+function tenantCandidateScope(orgId: string | null, role: string) {
+  if (role === "SUPER_ADMIN") return null;
+  if (!orgId) return { id: { in: [] as string[] } };
+  return {
+    OR: [
+      { user: { organizationId: orgId } },
+      { applications: { some: { job: { organizationId: orgId } } } },
+      { interviews: { some: { organizationId: orgId } } },
+      { offers: { some: { organizationId: orgId } } },
+    ],
+  };
+}
+
+const AUTO_REPLY_PATTERN =
+  /^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounce|notifications?)@/i;
+
+function isAutoReplySender(email: string, subject: string): boolean {
+  if (AUTO_REPLY_PATTERN.test(email.trim())) return true;
+  return /^(undeliverable|delivery status notification|auto(matic)?[- ]reply|out of office)/i.test(
+    subject.trim(),
+  );
+}
+
+const MAX_CAMPAIGN_RECIPIENTS = 500;
+
 interface FindMatchingCandidatesParams {
   organizationId: string | null;
   userRole: string;
@@ -137,18 +169,37 @@ async function findMatchingCandidates(
     ]);
   }
 
+  const scope = tenantCandidateScope(params.organizationId, params.userRole);
   const profiles = await prisma.candidateProfile.findMany({
     where: {
-      ...(params.candidateIds && params.candidateIds.length > 0
-        ? { id: { in: params.candidateIds } }
-        : {}),
-      user: { isActive: true },
+      AND: [
+        { user: { isActive: true } },
+        ...(scope ? [scope] : []),
+        ...(params.candidateIds && params.candidateIds.length > 0
+          ? [{ id: { in: params.candidateIds } }]
+          : []),
+      ],
     },
     include: {
       user: { select: { fullName: true, email: true } },
     },
     orderBy: { createdAt: "desc" },
+    take: MAX_CAMPAIGN_RECIPIENTS,
   });
+
+  // Explicit ids are a preview/selection API: fail loudly instead of silently
+  // dropping the ids that belong to another tenant.
+  if (params.candidateIds && params.candidateIds.length > 0) {
+    const visible = new Set(profiles.map((profile) => profile.id));
+    const blocked = params.candidateIds.filter((id) => !visible.has(id));
+    if (blocked.length > 0) {
+      return {
+        candidates: [],
+        errorStatus: 403,
+        errorMessage: "One or more candidates are not available to your organization",
+      };
+    }
+  }
 
   const scored: CandidateMatchItem[] = profiles.map((cand) => {
     const matchScore = job
@@ -238,6 +289,94 @@ async function findMatchingCandidates(
   };
 }
 
+async function deliverCampaign(params: {
+  campaignId: string;
+  orgId: string;
+  jobId: string | null;
+  jobTitle: string;
+  subject: string;
+  body: string;
+  candidates: CandidateMatchItem[];
+  actorId: string | null;
+}): Promise<void> {
+  const clientOrigin = process.env.CLIENT_ORIGIN?.split(",")[0]?.trim() || "";
+  const applyLink = params.jobId ? `${clientOrigin}/apply/${params.jobId}` : "";
+
+  let sentCount = 0;
+  let failedCount = 0;
+
+  for (const candidate of params.candidates) {
+    const personalizedSubject = params.subject
+      .trim()
+      .replace(/\{\{candidateName\}\}/g, candidate.fullName)
+      .replace(/\{\{jobTitle\}\}/g, params.jobTitle);
+
+    const personalizedBodyBase = params.body
+      .trim()
+      .replace(/\{\{candidateName\}\}/g, candidate.fullName)
+      .replace(/\{\{jobTitle\}\}/g, params.jobTitle);
+
+    const footerLines = [
+      "",
+      "---",
+      ...(applyLink ? [`Apply directly for this role: ${applyLink}`] : []),
+      'You are receiving this because your profile is in our talent network. Reply "unsubscribe" and we will not contact you again.',
+      `Campaign Ref: [MC-REF:${params.campaignId}]`,
+    ];
+
+    // Consent: never mail a candidate who opted out of an earlier campaign.
+    const optedOut = await prisma.outreachRecipient.findFirst({
+      where: { candidateId: candidate.id, status: "UNSUBSCRIBED" },
+      select: { id: true },
+    });
+    if (optedOut) continue;
+
+    const sendResult = await sendDirectEmail({
+      organizationId: params.orgId,
+      candidateId: candidate.id,
+      toEmail: candidate.email,
+      subject: personalizedSubject,
+      body: `${personalizedBodyBase}\n${footerLines.join("\n")}`,
+      templateKey: "outreach_campaign",
+    });
+
+    if (sendResult.ok) sentCount += 1;
+    else failedCount += 1;
+
+    await prisma.outreachRecipient.create({
+      data: {
+        campaignId: params.campaignId,
+        candidateId: candidate.id,
+        candidateName: candidate.fullName,
+        candidateEmail: candidate.email,
+        status: sendResult.ok ? "SENT" : "FAILED",
+        error: sendResult.ok ? null : sendResult.error || "Failed to send email",
+      },
+    });
+  }
+
+  await prisma.outreachCampaign.update({
+    where: { id: params.campaignId },
+    data: { sentCount, failedCount },
+  });
+
+  await prisma.auditLog.create({
+    data: {
+      actorId: params.actorId,
+      action: "OUTREACH_CAMPAIGN_CREATED",
+      targetType: "OutreachCampaign",
+      targetId: params.campaignId,
+      metadata: {
+        organizationId: params.orgId,
+        jobId: params.jobId,
+        totalRecipients: params.candidates.length,
+        sentCount,
+        failedCount,
+      },
+    },
+  });
+}
+
 // POST /api/outreach/preview-candidates
 router.post("/preview-candidates", async (req: Request, res: Response) => {
   const parsed = previewCandidatesSchema.safeParse(req.body ?? {});
@@ -296,9 +435,11 @@ router.get("/campaigns", async (req: Request, res: Response) => {
       include: {
         recipients: {
           orderBy: { sentAt: "desc" },
+          take: 200,
         },
       },
       orderBy: { createdAt: "desc" },
+      take: 200,
     });
 
     const totalSent = campaigns.reduce((sum, c) => sum + c.sentCount, 0);
@@ -381,90 +522,28 @@ router.post("/campaigns", async (req: Request, res: Response) => {
       },
     });
 
-    let sentCount = 0;
-    let failedCount = 0;
-    const clientOrigin = process.env.CLIENT_ORIGIN?.split(",")[0]?.trim() || "";
-    const applyPath = data.jobId ? `/apply/${data.jobId}` : "";
-    const applyLink = applyPath ? `${clientOrigin}${applyPath}` : "";
-
-    for (const candidate of candidates) {
-      const personalizedSubject = data.subject
-        .trim()
-        .replace(/\{\{candidateName\}\}/g, candidate.fullName)
-        .replace(/\{\{jobTitle\}\}/g, matchResult.jobTitle || "");
-
-      const personalizedBodyBase = data.body
-        .trim()
-        .replace(/\{\{candidateName\}\}/g, candidate.fullName)
-        .replace(/\{\{jobTitle\}\}/g, matchResult.jobTitle || "");
-
-      const footerLines = [
-        "",
-        "---",
-        ...(applyLink ? [`Apply directly for this role: ${applyLink}`] : []),
-        `Campaign Ref: [MC-REF:${campaign.id}]`,
-      ];
-
-      const fullBody = `${personalizedBodyBase}\n${footerLines.join("\n")}`;
-
-      const sendResult = await sendDirectEmail({
-        organizationId: orgId,
-        candidateId: candidate.id,
-        toEmail: candidate.email,
-        subject: personalizedSubject,
-        body: fullBody,
-        templateKey: "outreach_campaign",
-      });
-
-      const status = sendResult.ok ? "SENT" : "FAILED";
-      if (sendResult.ok) {
-        sentCount += 1;
-      } else {
-        failedCount += 1;
-      }
-
-      await prisma.outreachRecipient.create({
-        data: {
-          campaignId: campaign.id,
-          candidateId: candidate.id,
-          candidateName: candidate.fullName,
-          candidateEmail: candidate.email,
-          status,
-          error: sendResult.ok ? null : sendResult.error || "Failed to send email",
-        },
-      });
-    }
-
-    const updatedCampaign = await prisma.outreachCampaign.update({
-      where: { id: campaign.id },
-      data: { sentCount, failedCount },
-      include: {
-        recipients: {
-          orderBy: { sentAt: "desc" },
-        },
-      },
-    });
-
     const actorId = await resolveActorId(req.user);
-    await prisma.auditLog.create({
-      data: {
-        actorId,
-        action: "OUTREACH_CAMPAIGN_CREATED",
-        targetType: "OutreachCampaign",
-        targetId: campaign.id,
-        metadata: {
-          organizationId: orgId,
-          name: updatedCampaign.name,
-          targetSegment: updatedCampaign.targetSegment,
-          jobId: updatedCampaign.jobId,
-          totalRecipients: candidates.length,
-          sentCount,
-          failedCount,
-        },
-      },
+
+    // Sending is queued: a large segment must not hold the HTTP request until
+    // every SMTP round-trip completes (the client would time out and retry).
+    void deliverCampaign({
+      campaignId: campaign.id,
+      orgId,
+      jobId: data.jobId ?? null,
+      jobTitle: matchResult.jobTitle || "",
+      subject: data.subject,
+      body: data.body,
+      candidates: candidates.slice(0, MAX_CAMPAIGN_RECIPIENTS),
+      actorId,
+    }).catch((deliveryError) => {
+      console.error("[outreach/deliver-campaign] delivery failed", deliveryError);
     });
 
-    res.status(201).json({ campaign: updatedCampaign });
+    res.status(202).json({
+      campaign,
+      queued: candidates.length,
+      message: "Campaign created. Emails are being sent in the background.",
+    });
   } catch (err) {
     handleRouteError(res, err, "outreach/create-campaign");
   }
@@ -501,13 +580,9 @@ router.post("/campaigns/:id/sync-replies", async (req: Request, res: Response) =
     }
 
     const sourcedEmails = await prisma.sourcedEmail.findMany({
-      where: {
-        OR: [
-          { organizationId: campaign.organizationId },
-          { organizationId: null },
-        ],
-      },
+      where: { organizationId: campaign.organizationId },
       orderBy: { receivedAt: "desc" },
+      take: 2000,
     });
 
     const emailBySender = new Map<string, (typeof sourcedEmails)[number]>();
@@ -521,6 +596,9 @@ router.post("/campaigns/:id/sync-replies", async (req: Request, res: Response) =
     let newlySynced = 0;
     for (const recipient of campaign.recipients) {
       const matched = emailBySender.get(recipient.candidateEmail.trim().toLowerCase());
+      if (matched && isAutoReplySender(matched.fromEmail, matched.subject)) {
+        continue;
+      }
       if (matched && recipient.status !== "REPLIED") {
         await prisma.outreachRecipient.update({
           where: { id: recipient.id },

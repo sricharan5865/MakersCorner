@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useSearchParams } from "react-router"
 import { useAppState, type ManagedCandidate } from "../context/AppStateContext"
+import { getToken } from "../lib/authToken"
 import {
   Bell,
   Bookmark,
@@ -170,7 +171,7 @@ export function AdvancedSearchPage() {
   }, [sourceCandidates])
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     let active = true
     setTagsLoading(true)
@@ -228,7 +229,7 @@ export function AdvancedSearchPage() {
     const q = (questionOverride ?? ragQuestion).trim()
     if (!q) return
     if (questionOverride) setRagQuestion(questionOverride)
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) {
       setRagError("Please sign in to query candidate intelligence.")
       return
@@ -382,6 +383,55 @@ export function AdvancedSearchPage() {
   // Action Modals & Drawers
   const [selectedCand, setSelectedCand] = useState<SearchCandidate | null>(null)
   const [nviteModalCand, setNviteModalCand] = useState<SearchCandidate | null>(null)
+  const [nviteSubject, setNviteSubject] = useState("")
+  const [nviteBody, setNviteBody] = useState("")
+  const [nviteChannel, setNviteChannel] = useState<"ALL" | "IN_APP" | "EMAIL" | "WHATSAPP">("ALL")
+  const [nviteSending, setNviteSending] = useState(false)
+
+  const openNviteModal = (cand: SearchCandidate) => {
+    setNviteModalCand(cand)
+    setNviteChannel("ALL")
+    setNviteSubject(`Opportunity: ${cand.role}${cand.location ? ` (${cand.location})` : ""}`)
+    setNviteBody(
+      `Hi ${cand.name.split(" ")[0]}, we noticed your strong work in ${cand.skills.slice(0, 2).join(" & ") || cand.role}${cand.currentCompany ? ` at ${cand.currentCompany}` : ""}. We have an open ${cand.role} role${cand.location ? ` in ${cand.location}` : ""} matching your expectations${cand.expectedSalary ? ` (${cand.expectedSalary})` : ""}. Would you be open to an exploratory 15-min chat?`,
+    )
+  }
+
+  const handleSendNvite = async () => {
+    if (!nviteModalCand || nviteSending) return
+    if (!nviteSubject.trim() || !nviteBody.trim()) return
+    setNviteSending(true)
+    try {
+      const token = getToken()
+      const res = await fetch("/api/messages/nvite", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          candidateId: nviteModalCand.id,
+          subject: nviteSubject.trim(),
+          body: nviteBody.trim(),
+          channel: nviteChannel,
+          requestType: "NVITE",
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setToast(payload.error || "Unable to send NVite")
+        return
+      }
+      const name = nviteModalCand.name
+      setNviteModalCand(null)
+      setToast(`NVite invitation sent to ${name} (In-App${payload.delivery?.email === "sent" ? " + Email" : ""}${String(payload.delivery?.whatsapp || "").startsWith("sent") ? " + WhatsApp" : ""})!`)
+    } catch {
+      setToast("Network error while sending NVite")
+    } finally {
+      setNviteSending(false)
+    }
+  }
   const [addToModalCand, setAddToModalCand] = useState<SearchCandidate | null>(null)
   const [addToTarget, setAddToTarget] = useState("Star SDE-3 & Leads")
   const [reminderModalCand, setReminderModalCand] = useState<SearchCandidate | null>(null)
@@ -1720,7 +1770,7 @@ export function AdvancedSearchPage() {
                       </Button>
                       <Button
                         className="h-8 text-xs px-3 bg-blue-600 hover:bg-blue-700 text-white"
-                        onClick={() => setNviteModalCand(cand)}
+                        onClick={() => openNviteModal(cand)}
                       >
                         <Send size={13} /> Send NVite
                       </Button>
@@ -1952,14 +2002,8 @@ export function AdvancedSearchPage() {
               <Button variant="secondary" onClick={() => setNviteModalCand(null)}>
                 Cancel
               </Button>
-              <Button
-                onClick={() => {
-                  const name = nviteModalCand.name
-                  setNviteModalCand(null)
-                  setToast(`NVite invitation dispatched to ${name} via WhatsApp & Email!`)
-                }}
-              >
-                <Send size={14} /> Send NVite Invitation
+              <Button disabled={nviteSending || !nviteSubject.trim() || !nviteBody.trim()} onClick={handleSendNvite}>
+                <Send size={14} /> {nviteSending ? "Sending…" : "Send NVite Invitation"}
               </Button>
             </>
           }
@@ -1976,34 +2020,40 @@ export function AdvancedSearchPage() {
             <div>
               <span className="font-bold text-gray-800 block mb-1.5">Communication Channels</span>
               <div className="flex gap-2 flex-wrap">
-                <Badge tone="green">WhatsApp Business API</Badge>
-                <Badge tone="blue">Executive Email</Badge>
-                <Badge tone="purple">MakersCorner In-App</Badge>
+                {([
+                  { id: "ALL", label: "All (In-App + Email + WhatsApp)" },
+                  { id: "IN_APP", label: "In-App Only" },
+                  { id: "EMAIL", label: "In-App + Email" },
+                  { id: "WHATSAPP", label: "In-App + WhatsApp" },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setNviteChannel(opt.id)}
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
+                      nviteChannel === opt.id
+                        ? "bg-blue-600 text-white border-blue-600"
+                        : "bg-white text-gray-700 border-gray-200 hover:bg-gray-50"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
             <div>
-              <span className="font-bold text-gray-800 block mb-1">Candidate Response Actions</span>
-              <div className="flex gap-2">
-                <div className="p-2 border border-emerald-300 bg-emerald-50 text-emerald-800 rounded font-semibold text-xs flex-1 text-center">
-                  ✅ Yes, I am interested
-                </div>
-                <div className="p-2 border border-gray-300 bg-gray-50 text-gray-600 rounded font-semibold text-xs flex-1 text-center">
-                  ❌ No, I don't require it
-                </div>
-              </div>
+              <span className="font-bold text-gray-800 block mb-1">Subject</span>
+              <Input value={nviteSubject} onChange={(e) => setNviteSubject(e.target.value)} />
             </div>
 
             <div>
-              <span className="font-bold text-gray-800 block mb-1">Personalized NVite Preview</span>
-              <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl font-sans text-xs leading-relaxed space-y-2 text-gray-800">
-                <p>
-                  "Hi {nviteModalCand.name.split(" ")[0]}, we noticed your strong work in {nviteModalCand.skills.slice(0, 2).join(" & ")}{nviteModalCand.currentCompany ? ` at ${nviteModalCand.currentCompany}` : ""}. We have an open {nviteModalCand.role} role{nviteModalCand.location ? ` in ${nviteModalCand.location}` : ""} with compensation matching your expectations ({nviteModalCand.expectedSalary})."
-                </p>
-                <p>
-                  "Would you be open to an exploratory 15-min chat with our Engineering Leadership?"
-                </p>
-              </div>
+              <span className="font-bold text-gray-800 block mb-1">NVite Message</span>
+              <textarea
+                value={nviteBody}
+                onChange={(e) => setNviteBody(e.target.value)}
+                className="w-full text-xs p-2.5 bg-gray-50 border border-gray-200 rounded-lg h-24 outline-none focus:ring-1 focus:ring-blue-500"
+              />
             </div>
           </div>
         </Modal>
@@ -2024,7 +2074,7 @@ export function AdvancedSearchPage() {
                 onClick={() => {
                   const c = selectedCand
                   setSelectedCand(null)
-                  setNviteModalCand(c)
+                  openNviteModal(c)
                 }}
               >
                 <Send size={14} /> Send NVite

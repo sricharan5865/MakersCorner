@@ -31,6 +31,15 @@ const updateStageSchema = z.object({
   stage: z.enum(ALLOWED_STAGES),
 });
 
+class NoOpeningsError extends Error {
+  constructor() {
+    super("This requisition has no remaining openings");
+    this.name = "NoOpeningsError";
+  }
+}
+
+const HIRED_STAGES = new Set(["Hired", "Joined"]);
+
 router.get("/", requireAuth, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
@@ -330,23 +339,33 @@ router.patch(
           data: { stage: parsed.data.stage },
         });
 
-        // Filling a role consumes one opening, which closes the requisition
-        // once every seat is taken (#23).
-        if (
-          (parsed.data.stage === "Hired" || parsed.data.stage === "Joined") &&
-          existing.stage !== parsed.data.stage
-        ) {
+        // Filling a role consumes one opening; moving back out of a hired
+        // stage gives it back. An already-full requisition cannot be
+        // over-hired by flipping another candidate to Hired.
+        const wasHired = HIRED_STAGES.has(existing.stage);
+        const isHired = HIRED_STAGES.has(parsed.data.stage);
+        if (wasHired !== isHired) {
           const job = await tx.job.findUnique({
             where: { id: updated.jobId },
             select: { openings: true, title: true },
           });
-          if (job && job.openings > 0) {
-            const remaining = job.openings - 1;
+          if (job) {
+            if (isHired && job.openings <= 0) {
+              throw new NoOpeningsError();
+            }
+            const remaining = isHired
+              ? job.openings - 1
+              : job.openings + 1;
             await tx.job.update({
               where: { id: updated.jobId },
               data: {
                 openings: remaining,
-                ...(remaining === 0 ? { status: "CLOSED" } : {}),
+                // Reopen a requisition that was auto-closed when it filled up.
+                ...(isHired && remaining === 0
+                  ? { status: "CLOSED" }
+                  : !isHired && job.openings === 0
+                    ? { status: "ACTIVE" }
+                    : {}),
               },
             });
             await tx.auditLog.create({
@@ -358,7 +377,7 @@ router.patch(
                 metadata: {
                   title: job.title,
                   openings: remaining,
-                  reason: "CANDIDATE_HIRED",
+                  reason: isHired ? "CANDIDATE_HIRED" : "HIRE_REVERTED",
                   applicationId,
                   actorEmail: req.user?.email ?? null,
                 },
@@ -385,6 +404,10 @@ router.patch(
 
       res.status(200).json({ application });
     } catch (err) {
+      if (err instanceof NoOpeningsError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       handleRouteError(res, err, "applications/update-stage");
     }
   },

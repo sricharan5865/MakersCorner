@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { getToken } from "../lib/authToken"
 import {
   ArrowLeft,
   ArrowRight,
@@ -31,7 +32,14 @@ export interface OfferCandidate {
   esopsGrant: string
   totalCTC: string
   joiningDate: string
-  status: "Draft" | "Pending Approval" | "Offer Released" | "Accepted" | "Joined"
+  status:
+    | "Draft"
+    | "Pending Approval"
+    | "Offer Released"
+    | "Accepted"
+    | "Joined"
+    | "Declined"
+    | "Revoked"
   checklistProgress: number
   recruiter: string
 }
@@ -156,6 +164,8 @@ function mapApiOfferStatus(status?: string | null): OfferCandidate["status"] {
   if (s === "OFFER_RELEASED" || s === "RELEASED") return "Offer Released"
   if (s === "ACCEPTED") return "Accepted"
   if (s === "JOINED") return "Joined"
+  if (s === "DECLINED") return "Declined"
+  if (s === "REVOKED") return "Revoked"
   return "Pending Approval"
 }
 
@@ -167,14 +177,29 @@ export function EmployerOffersPage() {
 
   // New offer form (2-step CTC-to-Annexure-I calculator + editable preview)
   const [offerStep, setOfferStep] = useState<1 | 2>(1)
-  const [candidateName, setCandidateName] = useState("")
-  const [candidateRole, setCandidateRole] = useState("Staff Backend Engineer")
-  const [candidateDepartment, setCandidateDepartment] = useState("Engineering Squad")
+  const [eligibleApps, setEligibleApps] = useState<
+    Array<{
+      id: string
+      stage: string
+      candidateName: string
+      jobTitle: string
+      department: string
+    }>
+  >([])
+  const [selectedApplicationId, setSelectedApplicationId] = useState("")
   const [annualCtcLpa, setAnnualCtcLpa] = useState(34)
   const [bonusPercent, setBonusPercent] = useState(10)
   const [esopVal, setEsopVal] = useState(10)
   const [targetJoinDate, setTargetJoinDate] = useState("2026-12-01")
   const [offerLetterPreview, setOfferLetterPreview] = useState("")
+
+  const selectedApplication = useMemo(
+    () => eligibleApps.find((a) => a.id === selectedApplicationId) ?? null,
+    [eligibleApps, selectedApplicationId],
+  )
+  const candidateName = selectedApplication?.candidateName ?? ""
+  const candidateRole = selectedApplication?.jobTitle ?? ""
+  const candidateDepartment = selectedApplication?.department ?? "—"
 
   const annexureBreakup = useMemo(
     () => calculateAnnexureBreakup(annualCtcLpa, bonusPercent),
@@ -183,17 +208,20 @@ export function EmployerOffersPage() {
 
   const openCreateOfferModal = () => {
     setOfferStep(1)
+    if (!selectedApplicationId && eligibleApps.length > 0) {
+      setSelectedApplicationId(eligibleApps[0].id)
+    }
     setCreateOfferOpen(true)
   }
 
   const goToOfferPreview = () => {
-    if (!candidateName.trim()) {
-      setToast("Please enter the candidate's full name before previewing.")
+    if (!selectedApplication) {
+      setToast("Please select a candidate application before previewing.")
       return
     }
     setOfferLetterPreview(
       buildOfferLetterDraft({
-        candidateName,
+        candidateName: selectedApplication.candidateName,
         role: candidateRole,
         department: candidateDepartment,
         joiningDate: targetJoinDate,
@@ -206,7 +234,7 @@ export function EmployerOffersPage() {
   }
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     let active = true
     void fetch("/api/offers", {
@@ -220,7 +248,7 @@ export function EmployerOffersPage() {
         compensation?: string
         joiningDate?: string
         status?: string
-        job?: { title?: string } | null
+        job?: { title?: string; department?: string } | null
         organization?: { name?: string } | null
       }> } | null) => {
         if (!active || !data?.offers) return
@@ -229,7 +257,8 @@ export function EmployerOffersPage() {
             id: o.id,
             name: o.candidateName || "Candidate",
             role: o.roleTitle || o.job?.title || "Role",
-            department: "Engineering",
+            // No more invented department: use the job's, if any.
+            department: o.job?.department || "—",
             baseSalary: o.compensation || "Competitive",
             variableSalary: "Included",
             esopsGrant: "Included",
@@ -244,42 +273,102 @@ export function EmployerOffersPage() {
       .catch(() => {
         // Keep current state when offline
       })
+    void fetch("/api/applications?limit=100", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            applications?: Array<{
+              id: string
+              stage: string
+              candidate?: { user?: { fullName?: string } }
+              job?: { title?: string; department?: string }
+            }>
+          } | null,
+        ) => {
+          if (!Array.isArray(data?.applications)) return
+          const excluded = new Set(["Rejected", "Withdrawn", "Hired", "Joined"])
+          const activeApps = data.applications
+            .filter((a) => !excluded.has(a.stage))
+            .map((a) => ({
+              id: a.id,
+              stage: a.stage,
+              candidateName: a.candidate?.user?.fullName || "Candidate",
+              jobTitle: a.job?.title || "Role",
+              department: a.job?.department || "—",
+            }))
+          setEligibleApps(activeApps)
+          if (activeApps.length > 0) {
+            setSelectedApplicationId((prev) => prev || activeApps[0].id)
+          }
+        },
+      )
+      .catch(() => undefined)
     return () => {
       active = false
     }
   }, [])
 
+  // A real download instead of a toast that claimed a report was exported.
+  const handleExportReport = () => {
+    const header = ["Candidate", "Role", "Department", "Total CTC", "Joining Date", "Status"]
+    const rows = offersList.map((o) => [
+      o.name,
+      o.role,
+      o.department,
+      o.totalCTC,
+      o.joiningDate,
+      o.status,
+    ])
+    const csv = [header, ...rows]
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+      .join("\n")
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement("a")
+    anchor.href = url
+    anchor.download = `offers-report-${new Date().toISOString().slice(0, 10)}.csv`
+    anchor.click()
+    URL.revokeObjectURL(url)
+    setToast("Offers report downloaded.")
+  }
+
   const handleCreateOffer = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!candidateName.trim()) return
+    if (!selectedApplication) {
+      setToast("Select a candidate application first.")
+      return
+    }
     const fixedAnnual =
       annexureBreakup.basicAnnual +
       annexureBreakup.hraAnnual +
       annexureBreakup.specialAllowanceAnnual +
       annexureBreakup.employerPfAnnual
     const esopNum = Number(esopVal) || 0
-    const totalPackageInr = annexureBreakup.totalCtcAnnual + Math.round(esopNum * 100000)
+    // Cash CTC excludes ESOP grant so placement hike calculations stay accurate (#35).
+    const cashCtcInr = annexureBreakup.totalCtcAnnual
     const tempId = `off-${Date.now()}`
     const newOffer: OfferCandidate = {
       id: tempId,
-      name: candidateName.trim(),
-      role: candidateRole,
-      department: candidateDepartment,
+      name: selectedApplication.candidateName,
+      role: selectedApplication.jobTitle,
+      department: selectedApplication.department,
       baseSalary: formatInr(fixedAnnual),
       variableSalary: formatInr(annexureBreakup.bonusAnnual),
       esopsGrant: formatInrFromLakhs(esopNum),
-      totalCTC: formatInr(totalPackageInr),
+      totalCTC: formatInr(cashCtcInr),
       joiningDate: formatJoiningDate(targetJoinDate),
       status: "Pending Approval",
       checklistProgress: 15,
       recruiter: "Hiring Team",
     }
     setOffersList((prev) => [newOffer, ...prev])
-    setCandidateName("")
     setOfferStep(1)
     setCreateOfferOpen(false)
 
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (token) {
       try {
         const res = await fetch("/api/offers", {
@@ -289,31 +378,29 @@ export function EmployerOffersPage() {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            candidateName: newOffer.name,
-            roleTitle: newOffer.role,
+            applicationId: selectedApplication.id,
             compensation: newOffer.totalCTC,
             joiningDate: targetJoinDate,
           }),
         })
-        if (res.ok) {
-          const data = (await res.json()) as { offer?: { id: string } }
-          if (data.offer?.id) {
-            setOffersList((prev) =>
-              prev.map((o) => (o.id === tempId ? { ...o, id: data.offer!.id } : o)),
-            )
-          }
-          setToast(`Drafted offer for ${newOffer.name} and submitted to VP approval queue!`)
+        const data = (await res.json().catch(() => ({}))) as {
+          offer?: { id: string }
+          error?: string
+        }
+        if (res.ok && data.offer?.id) {
+          setOffersList((prev) =>
+            prev.map((o) => (o.id === tempId ? { ...o, id: data.offer!.id } : o)),
+          )
+          setToast(`Created offer for ${newOffer.name} (${newOffer.role})`)
         } else {
           setOffersList((prev) => prev.filter((o) => o.id !== tempId))
-          setToast("Failed to save offer to server.")
+          setToast(data.error || "Failed to create offer.")
         }
       } catch {
         setOffersList((prev) => prev.filter((o) => o.id !== tempId))
-        setToast("Network error while saving offer.")
+        setToast("Network error while creating offer.")
       }
-      return
     }
-    setToast(`Drafted offer for ${newOffer.name} and submitted to VP approval queue!`)
   }
 
   const approveAndRelease = async (id: string) => {
@@ -328,7 +415,7 @@ export function EmployerOffersPage() {
       ),
     )
 
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (token && !id.startsWith("off-")) {
       try {
         const res = await fetch(`/api/offers/${encodeURIComponent(id)}/status`, {
@@ -383,7 +470,7 @@ export function EmployerOffersPage() {
           </p>
         </div>
         <div className="flex items-center gap-2.5">
-          <Button variant="secondary" onClick={() => setToast("Exported monthly offers and joining report (CSV)")}>
+          <Button variant="secondary" onClick={handleExportReport}>
             <Download size={15} /> Export Report
           </Button>
           <Button onClick={openCreateOfferModal}>
@@ -443,9 +530,13 @@ export function EmployerOffersPage() {
             Avg Turnaround Time
           </span>
           <strong className="text-2xl font-extrabold text-amber-700 mt-1 block">
-            2.4 Days
+            {offersList.length > 0
+              ? `${offersList.filter((o) => o.status === "Accepted" || o.status === "Joined").length}/${offersList.length}`
+              : "—"}
           </strong>
-          <small className="text-xs text-gray-500 mt-1 block">From final round to release</small>
+          <small className="text-xs text-gray-500 mt-1 block">
+            Accepted offers / total (turnaround is not tracked yet)
+          </small>
         </Card>
       </div>
 
@@ -523,7 +614,7 @@ export function EmployerOffersPage() {
                         variant="secondary"
                         className="h-7 text-xs px-2"
                         onClick={async () => {
-                          const token = localStorage.getItem("tn-auth-token")
+                          const token = getToken()
                           if (!token) return
                           try {
                             const res = await fetch(`/api/offers/${encodeURIComponent(off.id)}/document`, {
@@ -647,38 +738,32 @@ export function EmployerOffersPage() {
             {offerStep === 1 ? (
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <label className="font-bold text-gray-800 block">
-                    Candidate Name
-                    <Input
-                      placeholder="Candidate full name"
-                      value={candidateName}
-                      onChange={(e) => setCandidateName(e.target.value)}
+                  <label className="font-bold text-gray-800 block sm:col-span-2">
+                    Candidate Application
+                    <Select
+                      value={selectedApplicationId}
+                      onChange={(e) => setSelectedApplicationId(e.target.value)}
                       className="mt-1"
                       required
-                    />
-                  </label>
-
-                  <label className="font-bold text-gray-800 block">
-                    Target Role Requisition
-                    <Select
-                      value={candidateRole}
-                      onChange={(e) => setCandidateRole(e.target.value)}
-                      className="mt-1"
                     >
-                      <option>Senior Product Designer</option>
-                      <option>Staff Backend Engineer</option>
-                      <option>Enterprise Account Executive</option>
-                      <option>Principal AI/ML Engineer</option>
+                      {eligibleApps.length === 0 ? (
+                        <option value="">No active candidate applications available</option>
+                      ) : (
+                        eligibleApps.map((app) => (
+                          <option key={app.id} value={app.id}>
+                            {app.candidateName} — {app.jobTitle} ({app.stage})
+                          </option>
+                        ))
+                      )}
                     </Select>
                   </label>
 
                   <label className="font-bold text-gray-800 block">
-                    Department / Squad
+                    Role &amp; Department
                     <Input
-                      placeholder="Engineering Squad"
-                      value={candidateDepartment}
-                      onChange={(e) => setCandidateDepartment(e.target.value)}
-                      className="mt-1"
+                      value={selectedApplication ? `${candidateRole} · ${candidateDepartment}` : "—"}
+                      readOnly
+                      className="mt-1 bg-gray-50 text-gray-600"
                     />
                   </label>
                 </div>

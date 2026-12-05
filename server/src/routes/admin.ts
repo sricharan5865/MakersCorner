@@ -1,9 +1,12 @@
 import { Router } from "express"
+import type { UserRole } from "@prisma/client"
 import bcrypt from "bcryptjs"
 import { z } from "zod"
 import { prisma } from "../lib/prisma"
 import { requireAuth, requireRole } from "../middleware/auth"
+import { EMPLOYER_ROLES } from "../lib/roles"
 import { handleRouteError } from "../lib/routeHelpers"
+import { assertSafeServiceUrl, UnsafeUrlError } from "../lib/urlSafety"
 import { scoreCandidateForJob } from "../services/intelligenceEngine"
 
 const router = Router()
@@ -243,20 +246,33 @@ router.delete("/organizations/:id", requireAuth, requireRole("SUPER_ADMIN"), asy
       return
     }
 
+    // Soft delete: a hard delete cascaded through users, jobs, applications
+    // and offers, destroying hiring history with no way back.
     await prisma.$transaction(async (tx) => {
-      await tx.organization.delete({ where: { id: orgId } })
+      await tx.organization.update({
+        where: { id: orgId },
+        data: { status: "SUSPENDED" },
+      })
+      await tx.user.updateMany({
+        where: { organizationId: orgId },
+        data: { isActive: false },
+      })
+      await tx.job.updateMany({
+        where: { organizationId: orgId, status: "ACTIVE" },
+        data: { status: "PAUSED" },
+      })
       await tx.auditLog.create({
         data: {
           actorId: req.user!.id,
           action: "ORGANIZATION_DELETED",
           targetType: "Organization",
           targetId: orgId,
-          metadata: { orgName: existing.name },
+          metadata: { orgName: existing.name, mode: "SOFT_DELETE", status: "SUSPENDED" },
         },
       })
     })
 
-    res.json({ ok: true, id: orgId })
+    res.json({ ok: true, id: orgId, suspended: true })
   } catch (err) {
     handleRouteError(res, err, "admin/delete-organization")
   }
@@ -266,9 +282,27 @@ router.post("/organizations/:id/credits", requireAuth, requireRole("SUPER_ADMIN"
   try {
     const parsed = z.object({ addCredits: z.number().int().positive().default(5000) }).safeParse(req.body)
     if (!parsed.success) return res.status(400).json({ error: "Invalid credits payload" })
-    const org = await prisma.organization.update({
-      where: { id: String(req.params.id) },
-      data: { creditsCap: { increment: parsed.data.addCredits } },
+    const orgId = String(req.params.id)
+    const org = await prisma.$transaction(async (tx) => {
+      const updated = await tx.organization.update({
+        where: { id: orgId },
+        data: { creditsCap: { increment: parsed.data.addCredits } },
+      })
+      // Quota changes must be auditable.
+      await tx.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "ORGANIZATION_CREDITS_ADDED",
+          targetType: "Organization",
+          targetId: orgId,
+          metadata: {
+            addCredits: parsed.data.addCredits,
+            creditsCap: updated.creditsCap,
+            actorEmail: req.user!.email,
+          },
+        },
+      })
+      return updated
     })
     res.json({ organization: org })
   } catch (err) {
@@ -387,7 +421,7 @@ router.get("/audit-logs", requireAuth, requireRole("SUPER_ADMIN"), async (req, r
   }
 })
 
-router.get("/analytics", requireAuth, async (req, res) => {
+router.get("/analytics", requireAuth, requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[])), async (req, res) => {
   try {
     const isSuperAdmin = req.user!.role === "SUPER_ADMIN"
     const orgId = req.user!.organizationId
@@ -453,10 +487,26 @@ router.get("/analytics", requireAuth, async (req, res) => {
         select: { id: true, status: true },
       }),
       prisma.interview.count({ where: interviewWhere }),
-      prisma.resumeVersion.count({ where: { createdAt: { gte: since } } }),
-      prisma.candidateProfile.count(),
+      prisma.resumeVersion.count({
+        where: {
+          createdAt: { gte: since },
+          ...(isSuperAdmin
+            ? {}
+            : { candidate: { applications: { some: { job: { organizationId: orgId! } } } } }),
+        },
+      }),
+      prisma.candidateProfile.count(
+        isSuperAdmin
+          ? undefined
+          : { where: { applications: { some: { job: { organizationId: orgId! } } } } },
+      ),
       isSuperAdmin ? prisma.organization.count() : Promise.resolve(1),
-      prisma.sourcedEmail.count({ where: { createdAt: { gte: since } } }),
+      prisma.sourcedEmail.count({
+        where: {
+          createdAt: { gte: since },
+          ...(isSuperAdmin ? {} : { organizationId: orgId! }),
+        },
+      }),
       prisma.algorithmConfig.findFirst({
         where: isSuperAdmin ? { organizationId: null } : { organizationId: orgId! },
       }),
@@ -527,9 +577,9 @@ router.get("/analytics", requireAuth, async (req, res) => {
       { stage: "Applied", count: applications.length },
       { stage: "AI Screened", count: scoredApps.length },
       { stage: "Shortlisted", count: stageCount(["shortlisted", "screening", "assessment"]) },
-      { stage: "Interviewed", count: Math.max(interviewsCount, stageCount(["interview", "interviewed"])) },
-      { stage: "Offer Released", count: Math.max(offers.length, stageCount(["offer", "offer released"])) },
-      { stage: "Joined", count: Math.max(acceptedOffers, hiredApps.length) },
+      { stage: "Interviewed", count: interviewsCount },
+      { stage: "Offer Released", count: offers.length },
+      { stage: "Joined", count: hiredApps.length },
     ]
 
     const jobLocationById = new Map<string, string>()
@@ -716,6 +766,16 @@ router.put("/integrations/:id", requireAuth, requireRole("SUPER_ADMIN"), async (
       return res.status(400).json({ error: parsed.error.issues[0]?.message ?? "Invalid integration payload" })
     }
 
+    let safeWebhookUrl: string
+    try {
+      safeWebhookUrl = assertSafeServiceUrl(parsed.data.webhookUrl, { label: "Webhook URL" }).url
+    } catch (err) {
+      if (err instanceof UnsafeUrlError) {
+        return res.status(400).json({ error: err.message })
+      }
+      throw err
+    }
+
     const rawKey = parsed.data.apiKey?.trim() ?? ""
     const hasCredentials = rawKey.length >= 6 || Boolean(existing.apiKeyHint)
     if (parsed.data.connect !== false && !hasCredentials) {
@@ -730,7 +790,7 @@ router.put("/integrations/:id", requireAuth, requireRole("SUPER_ADMIN"), async (
     const updated = await prisma.platformIntegration.update({
       where: { id: existing.id },
       data: {
-        webhookUrl: parsed.data.webhookUrl,
+        webhookUrl: safeWebhookUrl,
         apiKeyHint: nextHint,
         syncCadence: parsed.data.syncCadence,
         status: shouldConnect ? "Connected" : existing.status,
@@ -790,14 +850,36 @@ router.post("/integrations/sync", requireAuth, requireRole("SUPER_ADMIN"), async
       where: { status: "Connected" },
     })
     if (connected.length === 0) {
-      return res.json({ synced: 0, message: "No integrations are currently connected." })
+      return res.json({ synced: 0, failed: 0, message: "No integrations are currently configured." })
     }
 
     const now = new Date()
-    await prisma.platformIntegration.updateMany({
-      where: { status: "Connected" },
-      data: { lastSyncAt: now },
-    })
+    let synced = 0
+    let failed = 0
+    for (const item of connected) {
+      if (!item.webhookUrl) {
+        failed += 1
+        continue
+      }
+      try {
+        const safe = assertSafeServiceUrl(item.webhookUrl, { label: "Webhook URL" })
+        const probe = await fetch(safe.url, {
+          method: "HEAD",
+          signal: AbortSignal.timeout(3000),
+        })
+        if (probe.status < 500) {
+          await prisma.platformIntegration.update({
+            where: { id: item.id },
+            data: { lastSyncAt: now },
+          })
+          synced += 1
+        } else {
+          failed += 1
+        }
+      } catch {
+        failed += 1
+      }
+    }
 
     await prisma.auditLog.create({
       data: {
@@ -805,20 +887,25 @@ router.post("/integrations/sync", requireAuth, requireRole("SUPER_ADMIN"), async
         action: "INTEGRATIONS_SYNCED",
         targetType: "PlatformIntegration",
         targetId: "global",
-        metadata: { syncedCount: connected.length },
+        metadata: { syncedCount: synced, failedCount: failed },
       },
     })
 
     res.json({
-      synced: connected.length,
-      message: `Synchronized ${connected.length} connected integration${connected.length === 1 ? "" : "s"}.`,
+      synced,
+      failed,
+      lastSyncAt: now.toISOString(),
+      message:
+        failed > 0
+          ? `Verified ${synced} webhook(s); ${failed} unreachable.`
+          : `Verified ${synced} integration webhook(s).`,
     })
   } catch (err) {
     handleRouteError(res, err, "admin/sync-integrations")
   }
 })
 
-router.get("/agent-runs", requireAuth, async (req, res) => {
+router.get("/agent-runs", requireAuth, requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[])), async (req, res) => {
   try {
     const days = Math.min(90, Math.max(1, Number.parseInt(String(req.query.days ?? "7"), 10) || 7))
     const since = new Date(Date.now() - days * 86_400_000)

@@ -1,3 +1,4 @@
+import { normalizeSkill as normalizeSharedSkill } from "../lib/matching";
 import { callAIProvider, type ResolvedAISettings } from "./aiProvider";
 import { cosineSimilarity } from "./embeddingService";
 
@@ -112,7 +113,12 @@ const TRANSFERABLE_SKILLS: Record<string, string[]> = {
 export function normalizeSkill(raw: string): string {
   const cleaned = raw.trim().toLowerCase().replace(/\s+/g, " ");
   if (!cleaned) return "";
-  return SKILL_SYNONYMS[cleaned] ?? cleaned;
+  // One canonical form for the whole backend. This engine and lib/matching
+  // normalized the same skills differently, so identical candidates scored
+  // differently depending on which code path produced the match.
+  const canonical = normalizeSharedSkill(raw);
+  if (!canonical) return "";
+  return SKILL_SYNONYMS[canonical] ?? canonical;
 }
 
 export function normalizeSkills(skills: string[] | null | undefined): string[] {

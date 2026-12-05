@@ -24,6 +24,18 @@ const TEAM_ROLES = [
   "COMPANY_ADMIN",
 ] as const;
 
+const COMMON_WEAK_PASSWORDS = new Set([
+  "123456",
+  "12345678",
+  "123456789",
+  "password",
+  "password123",
+  "qwerty123",
+  "admin123",
+  "welcome1",
+  "letmein1",
+]);
+
 const createTeamMemberSchema = z.object({
   fullName: z.string().trim().min(1, "Full name is required").max(120),
   email: z.string().trim().email("Valid work email is required").max(254),
@@ -31,7 +43,10 @@ const createTeamMemberSchema = z.object({
     .string()
     .min(8, "Password must be at least 8 characters")
     .refine((pw) => Buffer.byteLength(pw, "utf8") <= 72, {
-      message: "Password is too long (max 72 bytes)",
+      message: "Password is too long (max 72 bytes; non-ASCII characters count as multiple bytes)",
+    })
+    .refine((pw) => !COMMON_WEAK_PASSWORDS.has(pw.toLowerCase()), {
+      message: "Please choose a stronger, less common password",
     }),
   role: z.enum(TEAM_ROLES),
   organizationId: z.string().optional(),
@@ -69,10 +84,25 @@ router.get(
             createdAt: true,
           },
           orderBy: { createdAt: "desc" },
+          take: 500,
         }),
       ]);
 
-      res.status(200).json({ organization, members });
+      // Member emails are personal data: only org admins see them in full.
+      const canSeeEmails =
+        isSuperAdmin || req.user!.role === "COMPANY_ADMIN";
+      const safeMembers = canSeeEmails
+        ? members
+        : members.map((member) => {
+            if (member.id === req.user!.id) return member;
+            const [local, domain] = member.email.split("@");
+            return {
+              ...member,
+              email: domain ? `${local.slice(0, 2)}***@${domain}` : "***",
+            };
+          });
+
+      res.status(200).json({ organization, members: safeMembers });
     } catch (err) {
       handleRouteError(res, err, "team/list");
     }
@@ -100,6 +130,14 @@ router.post(
 
     if (!orgId) {
       res.status(403).json({ error: "Enterprise organization membership is required" });
+      return;
+    }
+
+    // A COMPANY_ADMIN must not be able to mint an equal-or-higher account.
+    if (!isSuperAdmin && roleRank(data.role) >= roleRank(req.user!.role)) {
+      res.status(403).json({
+        error: "You cannot create a team member with a role at or above your own",
+      });
       return;
     }
 
@@ -307,6 +345,197 @@ router.patch(
         return;
       }
       handleRouteError(res, err, "team/update-status");
+    }
+  },
+);
+
+// PATCH /api/team/:id/role — demote or promote a member. There was no way to
+// correct a mis-hired admin short of deactivating them.
+router.patch(
+  "/:id/role",
+  requireAuth,
+  requireRole("COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const parsed = z.object({ role: z.enum(TEAM_ROLES) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: `Role must be one of: ${TEAM_ROLES.join(", ")}`,
+      });
+      return;
+    }
+
+    const memberId = String(req.params.id);
+    if (memberId === req.user!.id) {
+      res.status(400).json({ error: "You cannot change your own role" });
+      return;
+    }
+
+    try {
+      const target = await prisma.user.findUnique({
+        where: { id: memberId },
+        select: { id: true, organizationId: true, role: true, email: true },
+      });
+
+      if (!target || !target.organizationId) {
+        res.status(404).json({ error: "Team member not found" });
+        return;
+      }
+
+      const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+      if (!isSuperAdmin && target.organizationId !== req.user!.organizationId) {
+        res.status(403).json({ error: "You do not have permission to manage this team member" });
+        return;
+      }
+      if (
+        !isSuperAdmin &&
+        (roleRank(target.role) >= roleRank(req.user!.role) ||
+          roleRank(parsed.data.role) >= roleRank(req.user!.role))
+      ) {
+        res.status(403).json({
+          error:
+            "You cannot change the role of a member with equal or higher privileges.",
+        });
+        return;
+      }
+
+      const member = await prisma.$transaction(async (tx) => {
+        const updated = await tx.user.update({
+          where: { id: memberId },
+          data: {
+            role: parsed.data.role,
+            // Force re-authentication so old tokens cannot keep old powers.
+            tokenVersion: { increment: 1 },
+          },
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+            role: true,
+            isActive: true,
+            createdAt: true,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            actorId: req.user!.id,
+            action: "TEAM_ROLE_CHANGED",
+            targetType: "User",
+            targetId: updated.id,
+            metadata: {
+              organizationId: target.organizationId,
+              email: updated.email,
+              previousRole: target.role,
+              role: updated.role,
+            },
+          },
+        });
+
+        return updated;
+      });
+
+      res.status(200).json({ member });
+    } catch (err) {
+      handleRouteError(res, err, "team/update-role");
+    }
+  },
+);
+
+router.delete(
+  "/:id",
+  requireAuth,
+  requireRole("COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const memberId = String(req.params.id);
+    if (memberId === req.user!.id) {
+      res.status(400).json({ error: "Cannot remove your own account" });
+      return;
+    }
+
+    try {
+      const target = await prisma.user.findUnique({
+        where: { id: memberId },
+        select: {
+          id: true,
+          organizationId: true,
+          email: true,
+          role: true,
+          isActive: true,
+        },
+      });
+      if (!target || !target.organizationId) {
+        res.status(404).json({ error: "Team member not found" });
+        return;
+      }
+
+      const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+      if (!isSuperAdmin && target.organizationId !== req.user!.organizationId) {
+        res.status(403).json({ error: "You do not have permission to manage this team member" });
+        return;
+      }
+      if (!isSuperAdmin && roleRank(target.role) >= roleRank(req.user!.role)) {
+        res.status(403).json({
+          error: "You cannot remove a member with equal or higher privileges.",
+        });
+        return;
+      }
+
+      const targetOrgId = target.organizationId;
+
+      if (target.role === "COMPANY_ADMIN" && target.isActive) {
+        const activeAdmins = await prisma.user.count({
+          where: {
+            organizationId: targetOrgId,
+            role: "COMPANY_ADMIN",
+            isActive: true,
+          },
+        });
+        if (activeAdmins <= 1) {
+          res.status(400).json({
+            error: "Cannot remove the last active Company Admin in this organization.",
+          });
+          return;
+        }
+      }
+
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
+
+        await tx.user.delete({ where: { id: memberId } });
+
+        const activeSeats = await tx.user.count({
+          where: { organizationId: targetOrgId, isActive: true },
+        });
+        await tx.organization.update({
+          where: { id: targetOrgId },
+          data: { seatsUsed: activeSeats },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            actorId: req.user!.id,
+            action: "TEAM_MEMBER_REMOVED",
+            targetType: "User",
+            targetId: memberId,
+            metadata: {
+              organizationId: targetOrgId,
+              email: target.email,
+              role: target.role,
+            },
+          },
+        });
+      });
+
+      res.status(200).json({ removed: true, id: memberId });
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "P2003" || code === "P2014") {
+        res.status(409).json({
+          error: "This member owns historical records and cannot be deleted; suspend them instead.",
+        });
+        return;
+      }
+      handleRouteError(res, err, "team/delete");
     }
   },
 );

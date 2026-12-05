@@ -3,9 +3,15 @@ import { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import prisma from "../lib/prisma";
+import { handleRouteError } from "../lib/routeHelpers";
 import {
+  clearSessionCookie,
+  extractRequestToken,
+  getBearerClaims,
   getJwtSecret,
   requireAuth,
+  revokeToken,
+  setSessionCookie,
   signAuthToken,
   type AuthUserPayload,
 } from "../middleware/auth";
@@ -76,10 +82,21 @@ const loginAccountLimiter = createRateLimiter({
   max: 10,
   skipSuccessfulRequests: true,
   message: "Too many failed login attempts for this account. Please try again later.",
+  // Keyed by IP + account: keying on the email alone let anyone lock a known
+  // user out with ten bad attempts from anywhere (account-lockout DoS).
   keyGenerator: (req) => {
-    const rawEmail = typeof req.body?.email === "string" ? req.body.email.toLowerCase().trim() : "unknown";
-    return `auth:login:acct:${rawEmail || "unknown"}`;
+    const rawEmail =
+      typeof req.body?.email === "string" ? req.body.email.toLowerCase().trim() : "unknown";
+    return `auth:login:acct:${getClientIp(req)}:${rawEmail || "unknown"}`;
   },
+});
+
+const changePasswordLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  message: "Too many password attempts. Please try again later.",
+  keyGenerator: (req) => `auth:password:${req.user?.id ?? getClientIp(req)}`,
 });
 
 function setNoStore(res: Response): void {
@@ -298,6 +315,7 @@ router.post("/register", registerRateLimiter, async (req: Request, res: Response
       organizationId: createdUser.organizationId,
       tokenVersion: createdUser.tokenVersion,
     });
+    setSessionCookie(res, req, token);
     res.status(201).json({ token, user: userPayload });
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
@@ -451,6 +469,7 @@ router.post("/login", loginIpLimiter, loginAccountLimiter, async (req: Request, 
         userAgent,
       },
     });
+    setSessionCookie(res, req, token);
     res.status(200).json({ token, user: userPayload });
   } catch (err) {
     console.error("[auth/login] Error:", err);
@@ -461,17 +480,25 @@ router.post("/login", loginIpLimiter, loginAccountLimiter, async (req: Request, 
 router.post("/logout", requireAuth, async (req: Request, res: Response) => {
   setNoStore(res);
   const current = req.user!;
+  const allDevices = req.body?.allDevices === true;
   try {
-    await prisma.user.update({
-      where: { id: current.id },
-      data: { tokenVersion: { increment: 1 } },
-    });
+    if (allDevices) {
+      await prisma.user.update({
+        where: { id: current.id },
+        data: { tokenVersion: { increment: 1 } },
+      });
+    } else {
+      // Revoke only this session so other devices stay signed in.
+      const claims = getBearerClaims(req);
+      revokeToken(claims?.jti, claims?.exp);
+    }
     writeLoginAuditAsync({
       actorId: current.id,
       action: "USER_LOGOUT",
       targetId: current.id,
       metadata: { email: current.email, ip: getClientIp(req) },
     });
+    clearSessionCookie(res, req);
     res.status(200).json({ ok: true });
   } catch (err) {
     console.error("[auth/logout] Error:", err);
@@ -479,7 +506,11 @@ router.post("/logout", requireAuth, async (req: Request, res: Response) => {
   }
 });
 
-router.post("/change-password", requireAuth, async (req: Request, res: Response) => {
+router.post(
+  "/change-password",
+  requireAuth,
+  changePasswordLimiter,
+  async (req: Request, res: Response) => {
   setNoStore(res);
   const parsed = changePasswordSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -528,6 +559,7 @@ router.post("/change-password", requireAuth, async (req: Request, res: Response)
       targetId: updated.id,
       metadata: { email: updated.email, ip: getClientIp(req) },
     });
+    setSessionCookie(res, req, newToken);
     res.status(200).json({ token: newToken });
   } catch (err) {
     console.error("[auth/change-password] Error:", err);
@@ -537,17 +569,28 @@ router.post("/change-password", requireAuth, async (req: Request, res: Response)
 
 router.get("/me", requireAuth, async (req: Request, res: Response) => {
   setNoStore(res);
-  const current = req.user!;
-  res.status(200).json({
-    user: {
-      id: current.id,
-      email: current.email,
-      fullName: current.fullName,
-      role: current.role,
-      organizationId: current.organizationId ?? null,
-      organizationName: current.organizationName ?? null,
-    },
-  });
+  try {
+    const current = req.user!;
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length).trim()
+      : undefined;
+    res.status(200).json({
+      token: bearerToken && !bearerToken.startsWith("demo-local-") ? bearerToken : undefined,
+      user: {
+        id: current.id,
+        email: current.email,
+        fullName: current.fullName,
+        role: current.role,
+        organizationId: current.organizationId ?? null,
+        organizationName: current.organizationName ?? null,
+      },
+    });
+  } catch (err) {
+    // Express 4 does not catch rejected async handlers: without this the
+    // request would hang instead of returning an error.
+    handleRouteError(res, err, "auth/me");
+  }
 });
 
 export default router;

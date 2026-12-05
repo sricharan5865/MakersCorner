@@ -11,11 +11,19 @@ import {
 } from "../lib/routeHelpers";
 import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth } from "../middleware/auth";
+import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
 import { extractTextFromFile } from "../services/resumeParser";
 import { getEffectiveAISettings, parseResumeWithAI } from "../services/aiProvider";
 import { indexCandidateResume } from "../services/ragSearch";
 
 const router = Router();
+
+const resumeUploadLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: "Too many resume uploads. Please try again later.",
+  keyGenerator: (req) => `resumes:upload:${req.user?.id ?? getClientIp(req)}`,
+});
 
 const uploadsDir = path.resolve(__dirname, "../../uploads");
 fs.mkdirSync(uploadsDir, { recursive: true });
@@ -155,7 +163,11 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
         take: 100,
       });
-      res.status(200).json({ resumes });
+      // Extracted resume text is private candidate data; list views only need
+      // metadata.
+      res.status(200).json({
+        resumes: resumes.map(({ extractedText: _text, ...rest }) => rest),
+      });
       return;
     }
 
@@ -178,7 +190,9 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
         take: 100,
       });
-      res.status(200).json({ resumes });
+      res.status(200).json({
+        resumes: resumes.map(({ extractedText: _text, ...rest }) => rest),
+      });
       return;
     }
 
@@ -191,6 +205,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
 router.post(
   "/upload",
   requireAuth,
+  resumeUploadLimiter,
   handleResumeUpload,
   async (req: Request, res: Response) => {
     if (req.user!.role !== "CANDIDATE") {
@@ -210,6 +225,11 @@ router.post(
     if (!title) {
       await safeUnlink(req.file?.path);
       res.status(400).json({ error: "Resume title is required" });
+      return;
+    }
+    if (title.length > 160) {
+      await safeUnlink(req.file?.path);
+      res.status(400).json({ error: "Resume title is too long (max 160 characters)" });
       return;
     }
 
@@ -255,7 +275,13 @@ router.post(
         }
       }
 
-      const parsedScore = Number(body.atsScore);
+      // Number("") is 0, which used to overwrite a real AI score with zero.
+      const rawScore = body.atsScore;
+      const hasExplicitScore =
+        rawScore !== undefined &&
+        rawScore !== null &&
+        String(rawScore).trim() !== "";
+      const parsedScore = hasExplicitScore ? Number(rawScore) : Number.NaN;
       const extractedText = await extractTextFromFile(file.path, fileName);
       const settings = await getEffectiveAISettings(req.user!.organizationId);
       const aiParsed = await parseResumeWithAI(
@@ -403,6 +429,7 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
     }
 
     const downloadName = path.basename(resume.fileName || "resume.pdf").replace(/["\r\n]/g, "_");
+    res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("Content-Disposition", `attachment; filename="${downloadName}"`);
     res.sendFile(diskPath);
   } catch (err) {
@@ -500,11 +527,13 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
     const linkedApplications = await prisma.application.count({
       where: { resumeId },
     });
-    if (linkedApplications > 0 && req.user!.role !== "SUPER_ADMIN") {
+    // Nobody, including a platform admin, may detach a resume from the hiring
+    // record it is attached to.
+    if (linkedApplications > 0) {
       res.status(409).json({
         error: `This resume is attached to ${linkedApplications} application${
           linkedApplications === 1 ? "" : "s"
-        } and cannot be deleted. Set another resume as default, or ask a platform admin to remove it.`,
+        } in hiring history and cannot be deleted. Set another resume as default instead.`,
       });
       return;
     }

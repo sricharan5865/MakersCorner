@@ -45,11 +45,22 @@ export class OrganizationRequiredError extends Error {
   }
 }
 
+export class ForbiddenError extends Error {
+  constructor(message = "Forbidden") {
+    super(message);
+    this.name = "ForbiddenError";
+  }
+}
+
 export function handleRouteError(
   res: Response,
   err: unknown,
   context: string,
 ): void {
+  if (err instanceof ForbiddenError) {
+    res.status(403).json({ error: err.message });
+    return;
+  }
   if (err instanceof OrganizationRequiredError) {
     res.status(400).json({ error: err.message });
     return;

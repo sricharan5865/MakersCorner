@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { useAuth } from "../context/AuthContext"
+import { getToken } from "../lib/authToken"
 
 import {
   Bar,
@@ -37,7 +38,7 @@ export function AdminUsersPage() {
   >([])
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     let active = true
     void fetch("/api/admin/users", {
@@ -74,7 +75,7 @@ export function AdminUsersPage() {
     const target = usersList.find((u) => u.id === id)
     if (!target) return
     const nextActive = target.status !== "Active"
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (token) {
       try {
         const res = await fetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
@@ -290,7 +291,7 @@ export function AdminAuditLogsPage() {
   const [logs, setLogs] = useState<Array<{ id: string; actor: string; action: string; tenant: string; time: string; ip: string }>>([])
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     void fetch("/api/admin/audit-logs", {
       headers: { Authorization: `Bearer ${token}` },
@@ -606,7 +607,7 @@ export function AdminIntegrationsPage() {
                     </div>
                   </div>
                   <Badge tone={item.status === "Connected" ? "green" : "neutral"}>
-                    {item.status}
+                    {item.status === "Connected" ? "Webhook Configured" : item.status}
                   </Badge>
                 </div>
 
@@ -756,6 +757,7 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
   const [toast, setToast] = useState("")
   const [analytics, setAnalytics] = useState<AnalyticsResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState("")
 
   useEffect(() => {
     if (!token) {
@@ -764,6 +766,7 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
     }
     let active = true
     setLoading(true)
+    setLoadError("")
     const tfParam =
       timeframe === "Year to Date (FY26)"
         ? "year"
@@ -776,11 +779,14 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
         const res = await fetch(`/api/admin/analytics?timeframe=${tfParam}`, {
           headers: { Authorization: `Bearer ${token}` },
         })
-        if (!res.ok) return
+        if (!res.ok) {
+          if (active) setLoadError("Could not load analytics from server.")
+          return
+        }
         const data = (await res.json()) as AnalyticsResponse
         if (active) setAnalytics(data)
       } catch {
-        // ignore network error
+        if (active) setLoadError("Network error while loading analytics.")
       } finally {
         if (active) setLoading(false)
       }
@@ -854,6 +860,12 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
           </Button>
         </div>
       </div>
+
+      {loadError && (
+        <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+          {loadError}
+        </div>
+      )}
 
       {/* Top 4 KPI Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">

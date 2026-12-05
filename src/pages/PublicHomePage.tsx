@@ -6,7 +6,6 @@ import {
   ArrowRight,
   Award,
   BarChart3,
-  Bookmark,
   Briefcase,
   Building2,
   Check,
@@ -259,10 +258,9 @@ export function PublicHomePage() {
     [jobsList],
   )
   const latestPosting = jobsList[0]?.age ?? "—"
-  const [searchQuery, setSearchQuery] = useState("")
+  const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") ?? "")
   const [selectedExp, setSelectedExp] = useState("All Experience Levels")
   const [selectedLocation, setSelectedLocation] = useState("All Locations")
-  const [savedJobs, setSavedJobs] = useState<Record<string, boolean>>({})
   const [hoveredNav, setHoveredNav] = useState<"jobs" | "companies" | "services" | "employers" | null>(null)
 
   // Auth Drawer State
@@ -322,6 +320,11 @@ export function PublicHomePage() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [authDrawerOpen, closeAuthDrawer])
 
+  const urlQ = searchParams.get("q") ?? ""
+  useEffect(() => {
+    setSearchQuery(urlQ)
+  }, [urlQ])
+
   const filteredJobs = publicJobsList.filter((job) => {
     const q = searchQuery.toLowerCase().trim()
     const matchesQuery = !q || (
@@ -331,7 +334,8 @@ export function PublicHomePage() {
       job.location.toLowerCase().includes(q) ||
       job.workMode.toLowerCase().includes(q) ||
       job.department.toLowerCase().includes(q) ||
-      job.salary.toLowerCase().includes(q)
+      job.salary.toLowerCase().includes(q) ||
+      job.exp.toLowerCase().includes(q)
     )
 
     const matchesLocation =
@@ -366,18 +370,12 @@ export function PublicHomePage() {
     el?.scrollIntoView({ behavior: "smooth" })
   }
 
-  const toggleBookmark = (id: string) => {
-    const next = !savedJobs[id]
-    setSavedJobs((prev) => ({ ...prev, [id]: next }))
-    setToast(next ? "Opportunity saved to your Candidate Vault!" : "Opportunity removed from saved list.")
-  }
-
   const handleApplyClick = (job: PublicJobItem) => {
-    if (isAuthenticated && user) {
+    if (isAuthenticated && user && user.role !== "CANDIDATE") {
       navigate(getDashboardPathForRole(user.role))
       return
     }
-    openLoginDrawer(job)
+    navigate(`/apply/${job.id}`)
   }
 
   const performLogin = async (email: string, password: string) => {
@@ -487,7 +485,12 @@ export function PublicHomePage() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setSearchQuery(item.replace(" jobs", ""))
+                                  if (item === "Remote jobs" || item === "Work from home jobs") {
+                                    setSearchQuery("")
+                                    setSelectedLocation("Remote")
+                                  } else {
+                                    setSearchQuery(item.replace(" jobs", ""))
+                                  }
                                   setHoveredNav(null)
                                   document.getElementById("jobs-section")?.scrollIntoView({ behavior: "smooth" })
                                   setToast(`Searching for: ${item}`)
@@ -512,7 +515,12 @@ export function PublicHomePage() {
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setSearchQuery(item.replace(" jobs", ""))
+                                  if (item === "Remote jobs" || item === "Work from home jobs") {
+                                    setSearchQuery("")
+                                    setSelectedLocation("Remote")
+                                  } else {
+                                    setSearchQuery(item.replace(" jobs", ""))
+                                  }
                                   setHoveredNav(null)
                                   document.getElementById("jobs-section")?.scrollIntoView({ behavior: "smooth" })
                                   setToast(`Searching for: ${item}`)
@@ -910,7 +918,22 @@ export function PublicHomePage() {
 
           {/* Unified Floating Search Card with Luminous Elevation */}
           <div className="pt-3">
-            <div className="bg-white/95 backdrop-blur-md rounded-2xl shadow-[0_14px_44px_-8px_rgba(37,99,235,0.12),0_2px_8px_rgba(15,23,42,0.04)] border border-blue-100/90 hover:border-blue-300 transition-all p-2 sm:p-2.5 flex flex-col md:flex-row items-stretch md:items-center gap-2 md:gap-0 divide-y md:divide-y-0 md:divide-x divide-slate-100 text-left">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                const next = new URLSearchParams(searchParams)
+                if (searchQuery.trim()) {
+                  next.set("q", searchQuery.trim())
+                } else {
+                  next.delete("q")
+                }
+                setSearchParams(next, { replace: true })
+                const el = document.getElementById("jobs-section")
+                el?.scrollIntoView({ behavior: "smooth" })
+                setToast(`Showing matching opportunities (${filteredJobs.length} available)`)
+              }}
+              className="bg-white/95 backdrop-blur-md rounded-2xl shadow-[0_14px_44px_-8px_rgba(37,99,235,0.12),0_2px_8px_rgba(15,23,42,0.04)] border border-blue-100/90 hover:border-blue-300 transition-all p-2 sm:p-2.5 flex flex-col md:flex-row items-stretch md:items-center gap-2 md:gap-0 divide-y md:divide-y-0 md:divide-x divide-slate-100 text-left"
+            >
               {/* Field 1: Role or Keyword */}
               <div className="flex-1 px-4 py-2 sm:py-1">
                 <label htmlFor="search-role-input" className="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">
@@ -1002,19 +1025,14 @@ export function PublicHomePage() {
               {/* Search Button */}
               <div className="p-1">
                 <button
-                  type="button"
-                  onClick={() => {
-                    const el = document.getElementById("jobs-section")
-                    el?.scrollIntoView({ behavior: "smooth" })
-                    setToast(`Showing matching opportunities (${filteredJobs.length} available)`)
-                  }}
+                  type="submit"
                   className="w-full md:w-auto px-7 py-3.5 bg-gradient-to-r from-blue-600 via-indigo-600 to-violet-600 hover:from-blue-700 hover:via-indigo-700 hover:to-violet-700 text-white font-semibold text-sm rounded-xl flex items-center justify-center gap-2 transition-all shadow-md shadow-indigo-500/25 hover:shadow-indigo-500/40 transform hover:-translate-y-0.5 cursor-pointer"
                 >
                   <span>Search</span>
                   <ArrowRight size={16} />
                 </button>
               </div>
-            </div>
+            </form>
 
           </div>
         </section>
@@ -1243,18 +1261,6 @@ export function PublicHomePage() {
                       </span>
                     </div>
                     <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleBookmark(job.id)}
-                        className={`p-2 rounded-xl border transition cursor-pointer ${
-                          savedJobs[job.id]
-                            ? "bg-blue-50 border-blue-300 text-blue-600"
-                            : "bg-slate-50 border-slate-200 text-slate-500 hover:text-slate-900"
-                        }`}
-                        title="Save Job"
-                      >
-                        <Bookmark size={15} className={savedJobs[job.id] ? "fill-blue-600" : ""} />
-                      </button>
                       <button
                         type="button"
                         onClick={() => handleApplyClick(job)}
@@ -1577,49 +1583,34 @@ export function PublicHomePage() {
                     </div>
                   </form>
 
-                  <div className="mt-5 pt-4 border-t border-slate-100 space-y-2.5">
-                    <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                      <span>Fast Logins</span>
-                      <span>1-Click Access</span>
+                  {import.meta.env.DEV && (
+                    <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 text-center">
+                        Quick Login (Seeded Dev Accounts)
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {[
+                          { label: "iSpatial (Employer)", email: "enterprise@ispatialtech.com" },
+                          { label: "Sri Charan (Candidate)", email: "sri.charan@email.com" },
+                          { label: "IST (Admin)", email: "ist@talentnetwork.ai" },
+                        ].map((acct) => (
+                          <button
+                            key={acct.email}
+                            type="button"
+                            disabled={loggingIn}
+                            onClick={() => {
+                              setLoginEmail(acct.email)
+                              setLoginPassword("Demo@1234")
+                              void performLogin(acct.email, "Demo@1234")
+                            }}
+                            className="px-2 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-xs font-semibold text-slate-700 hover:text-blue-700 transition cursor-pointer disabled:opacity-60"
+                          >
+                            {acct.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      {[
-                        {
-                          label: "Sri Charan",
-                          role: "Candidate",
-                          email: "sri.charan@email.com",
-                          tone: "border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-emerald-900",
-                        },
-                        {
-                          label: "Ispatial Techno",
-                          role: "Enterprise",
-                          email: "enterprise@ispatialtech.com",
-                          tone: "border-blue-200 bg-blue-50/70 hover:bg-blue-100 text-blue-900",
-                        },
-                        {
-                          label: "IST",
-                          role: "Platform Admin",
-                          email: "ist@talentnetwork.ai",
-                          tone: "border-purple-200 bg-purple-50/70 hover:bg-purple-100 text-purple-900",
-                        },
-                      ].map((acc) => (
-                        <button
-                          key={acc.email}
-                          type="button"
-                          disabled={loggingIn}
-                          onClick={() => {
-                            setLoginEmail(acc.email)
-                            setLoginPassword("Demo@1234")
-                            void performLogin(acc.email, "Demo@1234")
-                          }}
-                          className={`px-2.5 py-2 rounded-xl border text-left transition cursor-pointer disabled:opacity-50 ${acc.tone}`}
-                        >
-                          <div className="text-xs font-bold truncate">{acc.label}</div>
-                          <div className="text-[10px] opacity-80 truncate">{acc.role}</div>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  )}
 
                   <div className="mt-6 pt-4 border-t border-slate-100 text-center text-xs text-slate-500 space-y-2">
                     <div>New to MakersCorner?</div>

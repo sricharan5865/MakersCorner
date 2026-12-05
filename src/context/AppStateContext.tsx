@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react"
 import { useAuth } from "./AuthContext"
+import { getToken as getAuthToken } from "../lib/authToken"
 
 export interface ResumeVersion {
   id: string
@@ -78,7 +79,18 @@ export interface CandidateApplication {
   companyInitials: string
   location: string
   salary: string
-  stage: "Applied" | "Under review" | "Screening" | "Shortlisted" | "Interview" | "Offer"
+  stage:
+    | "Applied"
+    | "Under review"
+    | "Screening"
+    | "Assessment"
+    | "Shortlisted"
+    | "Interview"
+    | "Offer"
+    | "Hired"
+    | "Joined"
+    | "Rejected"
+    | "Withdrawn"
   appliedDate: string
   updatedText: string
   updatedAgo: string
@@ -101,17 +113,6 @@ export interface CandidateSelfProfile {
 }
 
 const STORAGE_KEY = "tn-app-state-v1"
-const AUTH_TOKEN_KEY = "tn-auth-token"
-
-function getAuthToken(): string | null {
-  try {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY)
-    if (!token || token.startsWith("demo-local-")) return null
-    return token
-  } catch {
-    return null
-  }
-}
 
 interface ApiResult<T> {
   data: T | null
@@ -128,6 +129,7 @@ async function apiRequest<T>(
   try {
     const res = await fetch(path, {
       ...options,
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
@@ -264,12 +266,19 @@ function mapJobType(type?: string | null): ManagedJob["type"] {
 }
 
 function mapApplicationStage(stage?: string | null): CandidateApplication["stage"] {
-  const s = (stage || "APPLIED").toUpperCase()
+  const s = (stage || "APPLIED").trim().toUpperCase().replace(/[\s-]+/g, "_")
   if (s === "UNDER_REVIEW") return "Under review"
   if (s === "SCREENING") return "Screening"
+  if (s === "ASSESSMENT") return "Assessment"
   if (s === "SHORTLISTED") return "Shortlisted"
-  if (s === "INTERVIEW") return "Interview"
-  if (s === "OFFER") return "Offer"
+  if (s === "INTERVIEW" || s === "INTERVIEW_ROUND_1" || s === "INTERVIEW_ROUND_2" || s === "FINAL_ROUND") {
+    return "Interview"
+  }
+  if (s === "OFFER" || s === "OFFER_EXTENDED" || s === "OFFER_RELEASED") return "Offer"
+  if (s === "HIRED") return "Hired"
+  if (s === "JOINED") return "Joined"
+  if (s === "REJECTED") return "Rejected"
+  if (s === "WITHDRAWN") return "Withdrawn"
   return "Applied"
 }
 
@@ -510,6 +519,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const profileRef = useRef(candidateProfile)
   profileRef.current = candidateProfile
   const profileSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Fields edited during the debounce window accumulate here; the previous
+  // code sent only the latest patch, silently dropping earlier edits.
+  const pendingProfilePatch = useRef<Record<string, unknown>>({})
 
   useEffect(() => {
     if (!user?.id) return
@@ -800,6 +812,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return created
   }
 
+  // The UI labels some stages differently from the API enum; sending the UI
+  // label was rejected as an unknown stage.
+  const STAGE_TO_API: Record<string, string> = {
+    Applied: "Applied",
+    "Under review": "Under review",
+    Screening: "Under review",
+    Shortlisted: "Shortlisted",
+    Interview: "Interview",
+    Offer: "Offer Released",
+  }
+
   const updateCandidateStage = (id: string, stage: string) => {
     const previous = candidatesRef.current.find((c) => c.id === id)?.stage
     setCandidatesList((prev) =>
@@ -809,7 +832,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (!id.startsWith("cand-")) {
       void apiRequest(`/api/candidates/${encodeURIComponent(id)}/stage`, {
         method: "PATCH",
-        body: JSON.stringify({ stage }),
+        body: JSON.stringify({ stage: STAGE_TO_API[stage] ?? stage }),
       }).then((res) => {
         if (res.error && previous !== undefined) {
           setSyncError(`Failed to update stage: ${res.error}`)
@@ -1006,12 +1029,16 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const previous = profileRef.current
     setCandidateProfile((prev) => ({ ...prev, ...patch }))
 
+    pendingProfilePatch.current = { ...pendingProfilePatch.current, ...payload }
+
     // Debounce keystroke-level saves so a typing burst is one request.
     if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current)
     profileSaveTimer.current = setTimeout(() => {
+      const merged = pendingProfilePatch.current
+      pendingProfilePatch.current = {}
       void apiRequest("/api/candidates/me", {
         method: "PATCH",
-        body: JSON.stringify(payload),
+        body: JSON.stringify(merged),
       }).then((res) => {
         if (res.error) {
           // Previously the UI kept showing the unsaved value while only
@@ -1020,7 +1047,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           setCandidateProfile((current) => ({
             ...current,
             ...Object.fromEntries(
-              Object.keys(payload).map((key) => [
+              Object.keys(merged).map((key) => [
                 key,
                 previous[key as keyof CandidateSelfProfile],
               ]),

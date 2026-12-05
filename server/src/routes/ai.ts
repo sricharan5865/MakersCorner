@@ -82,10 +82,10 @@ router.get("/status", requireAuth, async (req, res) => {
       (settings.activeProvider === "openai" && Boolean(settings.openaiApiKey)) ||
       (settings.activeProvider === "claude" && Boolean(settings.claudeApiKey)) ||
       (settings.activeProvider === "ollama" && Boolean(settings.ollamaUrl))
+    // Do not expose the internal Ollama endpoint to every authenticated user.
     res.json({
       configured: hasKey,
       provider: settings.activeProvider,
-      ollamaUrl: settings.activeProvider === "ollama" ? settings.ollamaUrl : undefined,
     })
   } catch {
     res.status(500).json({ error: "Could not read AI settings." })

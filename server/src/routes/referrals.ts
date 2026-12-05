@@ -105,6 +105,7 @@ router.get(
           ...(jobId ? { jobId } : {}),
         },
         orderBy: { createdAt: "desc" },
+        take: 500,
       });
 
       res.status(200).json({ referrals });
@@ -136,6 +137,9 @@ router.get(
       const referrals = await prisma.referral.findMany({
         where: orgId ? { organizationId: orgId } : {},
         orderBy: { createdAt: "desc" },
+        // Bounded: analytics aggregates the results in memory, so an uncapped
+        // read makes this an easy memory/DoS amplifier on a large table.
+        take: 5000,
       });
 
       const statusBreakdown: Record<string, number> = {};

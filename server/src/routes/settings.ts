@@ -3,7 +3,7 @@ import { z } from "zod";
 import prisma from "../lib/prisma";
 import { handleRouteError } from "../lib/routeHelpers";
 import { encryptSecret } from "../lib/secrets";
-import { assertSafeServiceUrl, UnsafeUrlError } from "../lib/urlSafety";
+import { assertSafeHostname, assertSafeServiceUrl, UnsafeUrlError } from "../lib/urlSafety";
 import { requireAuth, requireRole } from "../middleware/auth";
 import {
   callAIProvider,
@@ -33,6 +33,12 @@ const updateSettingsSchema = z.object({
   smtpUser: z.string().max(200).optional(),
   smtpPass: z.string().max(300).optional(),
   smtpFrom: z.string().max(200).optional(),
+  // Explicit revocation: an empty secret field now means "leave unchanged", so
+  // clearing a credential has to be an intentional, named action.
+  clearSecrets: z
+    .array(z.enum(["geminiApiKey", "openaiApiKey", "claudeApiKey", "imapPass", "smtpPass"]))
+    .max(5)
+    .optional(),
 });
 
 function resolveSettingsOrgId(
@@ -114,35 +120,56 @@ router.put(
         normalizedOllamaUrl = safe.url;
       }
 
-      // An explicitly empty key now clears the stored credential. Previously
-      // an empty value was ignored, so a leaked key could never be revoked (#8).
-      const secretPayload = {
-        ...(data.geminiApiKey !== undefined
-          ? { geminiApiKey: encryptSecret(data.geminiApiKey.trim()) }
-          : {}),
-        ...(data.openaiApiKey !== undefined
-          ? { openaiApiKey: encryptSecret(data.openaiApiKey.trim()) }
-          : {}),
-        ...(data.claudeApiKey !== undefined
-          ? { claudeApiKey: encryptSecret(data.claudeApiKey.trim()) }
-          : {}),
-        ...(data.imapPass !== undefined
-          ? { imapPass: encryptSecret(data.imapPass.trim()) }
-          : {}),
-        ...(data.smtpPass !== undefined
-          ? { smtpPass: encryptSecret(data.smtpPass.trim()) }
-          : {}),
+      // Never dial an unvalidated host: these values are used by server-side
+      // IMAP/SMTP clients, so they are a blind SSRF primitive.
+      const normalizedImapHost =
+        data.imapHost !== undefined && data.imapHost.trim()
+          ? assertSafeHostname(data.imapHost, "IMAP host")
+          : data.imapHost?.trim();
+      const normalizedSmtpHost =
+        data.smtpHost !== undefined && data.smtpHost.trim()
+          ? assertSafeHostname(data.smtpHost, "SMTP host")
+          : data.smtpHost?.trim();
+
+      // A partially-filled form must not erase stored credentials: only
+      // non-empty values are written, and removal is opt-in via clearSecrets.
+      type SecretKey =
+        | "geminiApiKey"
+        | "openaiApiKey"
+        | "claudeApiKey"
+        | "imapPass"
+        | "smtpPass";
+      const cleared = new Set<SecretKey>(data.clearSecrets ?? []);
+      const secretValue = (key: SecretKey): string | undefined => {
+        if (cleared.has(key)) return encryptSecret("");
+        const raw = data[key];
+        if (typeof raw !== "string") return undefined;
+        const trimmed = raw.trim();
+        if (!trimmed) return undefined;
+        return encryptSecret(trimmed);
       };
+
+      const secretPayload: Record<string, string> = {};
+      for (const key of [
+        "geminiApiKey",
+        "openaiApiKey",
+        "claudeApiKey",
+        "imapPass",
+        "smtpPass",
+      ] as const) {
+        const encrypted = secretValue(key);
+        if (encrypted !== undefined) secretPayload[key] = encrypted;
+      }
 
       const payload = {
         ...(data.activeProvider ? { activeProvider: data.activeProvider } : {}),
         ...(normalizedOllamaUrl !== undefined ? { ollamaUrl: normalizedOllamaUrl } : {}),
         ...(data.ollamaModel !== undefined ? { ollamaModel: data.ollamaModel.trim() } : {}),
         ...secretPayload,
-        ...(data.imapHost !== undefined ? { imapHost: data.imapHost.trim() } : {}),
+        ...(normalizedImapHost !== undefined ? { imapHost: normalizedImapHost } : {}),
         ...(data.imapPort !== undefined ? { imapPort: data.imapPort } : {}),
         ...(data.imapUser !== undefined ? { imapUser: data.imapUser.trim() } : {}),
-        ...(data.smtpHost !== undefined ? { smtpHost: data.smtpHost.trim() } : {}),
+        ...(normalizedSmtpHost !== undefined ? { smtpHost: normalizedSmtpHost } : {}),
         ...(data.smtpPort !== undefined ? { smtpPort: data.smtpPort } : {}),
         ...(data.smtpSecure !== undefined ? { smtpSecure: data.smtpSecure } : {}),
         ...(data.smtpUser !== undefined ? { smtpUser: data.smtpUser.trim() } : {}),
@@ -261,6 +288,48 @@ router.post(
       res.status(200).json(result);
     } catch (err) {
       handleRouteError(res, err, "settings/imap-sync");
+    }
+  },
+);
+
+const organizationProfileSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  industry: z.string().trim().min(1).max(80).optional(),
+  organizationId: z.string().optional(),
+});
+
+// The settings page used to show a "Save Changes" toast without ever calling
+// the API. Organization name/industry are the only profile fields the schema
+// actually stores.
+router.put(
+  "/organization",
+  requireAuth,
+  requireRole("COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const parsed = organizationProfileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid organization payload" });
+      return;
+    }
+
+    const orgId = resolveSettingsOrgId(req.user!, parsed.data.organizationId);
+    if (!orgId) {
+      res.status(403).json({ error: "Organization membership is required" });
+      return;
+    }
+
+    try {
+      const organization = await prisma.organization.update({
+        where: { id: orgId },
+        data: {
+          name: parsed.data.name,
+          ...(parsed.data.industry ? { industry: parsed.data.industry } : {}),
+        },
+        select: { id: true, name: true, industry: true },
+      });
+      res.status(200).json({ organization });
+    } catch (err) {
+      handleRouteError(res, err, "settings/update-organization");
     }
   },
 );

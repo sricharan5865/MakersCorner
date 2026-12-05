@@ -51,6 +51,7 @@ export function RegisterPage({
   const [submitting, setSubmitting] = useState(false)
 
   const REGISTER_DRAFT_KEY = "mc_register_draft"
+  const REGISTER_DRAFT_TTL_MS = 24 * 60 * 60 * 1000
   const draftRestoredRef = useRef(false)
 
   useEffect(() => {
@@ -61,6 +62,10 @@ export function RegisterPage({
       if (!raw) return
       const draft = JSON.parse(raw) as Record<string, unknown>
       if (!draft || typeof draft !== "object") return
+      if (typeof draft.savedAt === "number" && Date.now() - draft.savedAt > REGISTER_DRAFT_TTL_MS) {
+        localStorage.removeItem(REGISTER_DRAFT_KEY)
+        return
+      }
       if (typeof draft.fullName === "string") setFullName(draft.fullName)
       if (typeof draft.email === "string") setEmail(draft.email)
       if (typeof draft.phone === "string") setPhone(draft.phone)
@@ -94,6 +99,7 @@ export function RegisterPage({
       localStorage.setItem(
         REGISTER_DRAFT_KEY,
         JSON.stringify({
+          savedAt: Date.now(),
           fullName,
           email,
           phone,
@@ -113,10 +119,17 @@ export function RegisterPage({
     if (next === portal) return
     setError("")
     setPendingNotice("")
+    setFullName("")
     setEmail("")
+    setPhone("")
     setPassword("")
     setConfirmPassword("")
     setOrganizationName("")
+    setWorkStatus("experienced")
+    setNoticePeriod("Immediate")
+    setCity("Bengaluru")
+    setHeadline("")
+    setSkillsText("")
     setPortal(next)
   }
 
@@ -154,11 +167,14 @@ export function RegisterPage({
 
     const cleanPhone = phone.replace(/\D/g, "")
     if (portal === "employer") {
-      setError("Enterprise accounts can only be provisioned by a Platform Admin.")
-      return
+      if (!organizationName.trim()) {
+        setError("Company name is required.")
+        return
+      }
     } else {
-      if (cleanPhone.length !== 10) {
-        setError("Enter a valid 10-digit mobile number.")
+      // Accept international numbers: +91 98765 43210 is 12 digits.
+      if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+        setError("Enter a valid mobile number (10-15 digits, including country code).")
         return
       }
       if (!city.trim()) {
@@ -182,13 +198,16 @@ export function RegisterPage({
         email: email.trim(),
         password,
         fullName: fullName.trim(),
-        portal: "candidate",
-        phone: cleanPhone,
+        portal,
+        phone: cleanPhone || undefined,
         workStatus,
         noticePeriod,
-        city: city.trim(),
-        headline: headline.trim() || (workStatus === "fresher" ? "Fresher · Open to opportunities" : undefined),
+        city: city.trim() || undefined,
+        headline: headline.trim() || undefined,
         skills: parsedSkills,
+        ...(portal === "employer"
+          ? { organizationName: organizationName.trim() }
+          : {}),
       })
 
       try {
@@ -205,7 +224,7 @@ export function RegisterPage({
         return
       }
 
-      navigate("/candidate")
+      navigate(portal === "employer" ? "/employer" : "/candidate")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to create account.")
     } finally {
@@ -223,7 +242,7 @@ export function RegisterPage({
               <Sparkles size={16} className="fill-white" />
             </div>
             <span className="font-extrabold text-xl tracking-tight text-slate-900">
-              Talent<span className="text-blue-600">Network</span>
+              Makers<span className="text-blue-600">Corner</span>
             </span>
           </Link>
 

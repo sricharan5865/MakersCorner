@@ -1,5 +1,12 @@
 import { Suspense, lazy, type ReactNode } from "react"
-import { Link, Navigate, Outlet, createBrowserRouter } from "react-router"
+import {
+  Link,
+  Navigate,
+  Outlet,
+  createBrowserRouter,
+  isRouteErrorResponse,
+  useRouteError,
+} from "react-router"
 import AppShell from "./shells"
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext"
 import { RegisterPage, SimpleAuthPage } from "../pages/AuthPages"
@@ -24,6 +31,7 @@ const InterviewsPage = lazy(() => import("../pages/EmployerPages").then((m) => (
 const CandidateDashboard = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateDashboard })))
 const MarketplacePage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.MarketplacePage })))
 const CandidateApplicationsPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateApplicationsPage })))
+const CandidateMessagesPage = lazy(() => import("../pages/CandidateMessagesPage").then((m) => ({ default: m.CandidateMessagesPage })))
 const CandidateProfileSelfPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateProfileSelfPage })))
 const CandidateOffersPage = lazy(() => import("../pages/CandidatePages").then((m) => ({ default: m.CandidateOffersPage })))
 
@@ -46,6 +54,7 @@ const EmployerPlacementsPage = lazy(() => import("../pages/EmployerPlacementsPag
 const EmployerComparePage = lazy(() => import("../pages/EmployerComparePage").then((m) => ({ default: m.EmployerComparePage })))
 const EmployerAutomationsPage = lazy(() => import("../pages/EmployerAutomationsPage").then((m) => ({ default: m.EmployerAutomationsPage })))
 const EmployerSettingsPage = lazy(() => import("../pages/EmployerSettingsPage").then((m) => ({ default: m.EmployerSettingsPage })))
+const WhatsAppCrmPage = lazy(() => import("../pages/WhatsAppCrmPage").then((m) => ({ default: m.WhatsAppCrmPage })))
 const AdminAuditLogsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminAuditLogsPage })))
 const AdminIntegrationsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminIntegrationsPage })))
 const AdminSecurityPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminSecurityPage })))
@@ -126,8 +135,47 @@ function ProtectedRoute({
   return <>{children}</>
 }
 
+/**
+ * Route-level error boundary. Without one, any render error dropped the user
+ * on React Router's default developer screen.
+ */
+function RouteErrorPage() {
+  const error = useRouteError()
+  const message = isRouteErrorResponse(error)
+    ? `${error.status} ${error.statusText}`
+    : error instanceof Error
+      ? error.message
+      : "Something went wrong"
+
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA] px-6">
+      <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-8 text-center">
+        <h1 className="text-lg font-bold text-slate-900 mb-2">
+          This page could not be displayed
+        </h1>
+        <p className="text-sm text-slate-600 mb-6 break-words">{message}</p>
+        <div className="flex items-center justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-semibold"
+          >
+            Reload
+          </button>
+          <Link
+            to="/"
+            className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-semibold text-slate-700 no-underline"
+          >
+            Go home
+          </Link>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export const router = createBrowserRouter([
-  { path: "/", element: <PublicHomePage /> },
+  { path: "/", element: <PublicHomePage />, errorElement: <RouteErrorPage /> },
   { path: "/jobs/:id", element: <LazyRoute><PublicJobPage /></LazyRoute> },
   { path: "/apply/:jobId", element: <LazyRoute><PublicApplyPage /></LazyRoute> },
   { path: "/status", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
@@ -172,6 +220,7 @@ export const router = createBrowserRouter([
   },
   {
     path: "/employer",
+    errorElement: <RouteErrorPage />,
     element: (
       <ProtectedRoute allowedRoles={EMPLOYER_ROLES} redirectTo="/?login=1">
         <AppShell portal="employer">
@@ -189,6 +238,7 @@ export const router = createBrowserRouter([
       { path: "matching", element: <LazyRoute><MatchingPage /></LazyRoute> },
       { path: "pipeline", element: <LazyRoute><PipelinePage /></LazyRoute> },
       { path: "outreach", element: <LazyRoute><OutreachCampaignPage /></LazyRoute> },
+      { path: "whatsapp", element: <LazyRoute><WhatsAppCrmPage /></LazyRoute> },
       { path: "communication", element: <LazyRoute><CommunicationPage /></LazyRoute> },
       { path: "interviews", element: <LazyRoute><InterviewsPage /></LazyRoute> },
       { path: "calendar", element: <LazyRoute><InterviewsPage /></LazyRoute> },
@@ -224,6 +274,7 @@ export const router = createBrowserRouter([
       { path: "companies", element: <LazyRoute><CompanyIntelligencePage /></LazyRoute> },
       { path: "application-studio", element: <LazyRoute><ApplicationStudioPage /></LazyRoute> },
       { path: "applications", element: <LazyRoute><CandidateApplicationsPage /></LazyRoute> },
+      { path: "messages", element: <LazyRoute><CandidateMessagesPage /></LazyRoute> },
       { path: "offers", element: <LazyRoute><CandidateOffersPage /></LazyRoute> },
       { path: "profile", element: <LazyRoute><CandidateProfileSelfPage /></LazyRoute> },
       { path: "resume", element: <LazyRoute><CandidateResumeVaultPage /></LazyRoute> },

@@ -195,21 +195,59 @@ export function EmployerSettingsPage() {
   }, [token])
 
   const [orgName, setOrgName] = useState(user?.organizationName?.trim() || "")
+  const [savingOrg, setSavingOrg] = useState(false)
+
+  // Persist the organization name for real; the old button only raised a toast.
+  const handleSaveOrganization = async () => {
+    if (!orgName.trim()) {
+      setToast("Registered legal name cannot be empty.")
+      return
+    }
+    if (!token) {
+      setToast("You need to sign in again to save settings.")
+      return
+    }
+    setSavingOrg(true)
+    try {
+      const res = await fetch("/api/settings/organization", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ name: orgName.trim() }),
+      })
+      const body = (await res.json().catch(() => ({}))) as {
+        organization?: { name: string }
+        error?: string
+      }
+      if (!res.ok || !body.organization) {
+        setToast(body.error || "Failed to save organization settings.")
+        return
+      }
+      setOrgName(body.organization.name)
+      setToast("Organization name saved. Other profile fields are display-only until the profile API stores them.")
+    } catch {
+      setToast("Network error while saving organization settings.")
+    } finally {
+      setSavingOrg(false)
+    }
+  }
   const [orgGstin, setOrgGstin] = useState("")
   const [orgDomain, setOrgDomain] = useState(user?.email?.split("@")[1] || "")
   const [orgHeadquarters, setOrgHeadquarters] = useState("")
 
-  const teamMemberRole =
-    user?.role === "HIRING_MANAGER"
-      ? "Hiring Manager"
-      : user?.role === "INTERVIEWER"
-        ? "Interviewer"
-        : user?.role === "COMPANY_ADMIN"
-          ? "Company Administrator"
-          : user?.role === "SUPER_ADMIN"
-            ? "Platform Admin"
-            : "Recruiter"
+  const teamMemberRole = user?.role ?? "RECRUITER"
+  const roleLabelMap: Record<string, string> = {
+    RECRUITER: "Recruiter",
+    HIRING_MANAGER: "Hiring Manager",
+    INTERVIEWER: "Interviewer",
+    COMPANY_ADMIN: "Company Admin",
+    SUPER_ADMIN: "Platform Admin",
+  }
+  const canManageTeam = user?.role === "COMPANY_ADMIN" || user?.role === "SUPER_ADMIN"
 
+  const [orgPlan, setOrgPlan] = useState<string | null>(null)
   const [teamMembers, setTeamMembers] = useState(
     user
       ? [
@@ -227,7 +265,10 @@ export function EmployerSettingsPage() {
   const [inviteName, setInviteName] = useState("")
   const [inviteEmail, setInviteEmail] = useState("")
   const [invitePassword, setInvitePassword] = useState("")
+  const [inviteError, setInviteError] = useState("")
   const [inviteRole, setInviteRole] = useState<"RECRUITER" | "HIRING_MANAGER" | "INTERVIEWER" | "COMPANY_ADMIN">("RECRUITER")
+  const [removeTarget, setRemoveTarget] = useState<{ id: string; name: string; email: string } | null>(null)
+  const [removeConfirmEmail, setRemoveConfirmEmail] = useState("")
 
   useEffect(() => {
     if (!token) return
@@ -235,7 +276,11 @@ export function EmployerSettingsPage() {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { members?: Array<{ id: string; fullName: string; email: string; role: string; isActive: boolean }> } | null) => {
+      .then((data: {
+        organization?: { plan?: string } | null
+        members?: Array<{ id: string; fullName: string; email: string; role: string; isActive: boolean }>
+      } | null) => {
+        if (data?.organization?.plan) setOrgPlan(data.organization.plan)
         if (!Array.isArray(data?.members)) return
         setTeamMembers(
           data.members.map((m) => ({
@@ -250,9 +295,117 @@ export function EmployerSettingsPage() {
       .catch(() => undefined)
   }, [token])
 
+  const handleRoleChange = async (memberId: string, nextRole: string) => {
+    if (!token) return
+    const prevMembers = teamMembers
+    setTeamMembers((prev) =>
+      prev.map((m) => (m.id === memberId ? { ...m, role: nextRole } : m)),
+    )
+    try {
+      const res = await fetch(`/api/team/${memberId}/role`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ role: nextRole }),
+      })
+      const body = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        setTeamMembers(prevMembers)
+        setToast(body.error || "Failed to update member role.")
+        return
+      }
+      setToast(`Updated role to ${roleLabelMap[nextRole] ?? nextRole}.`)
+    } catch {
+      setTeamMembers(prevMembers)
+      setToast("Network error while updating member role.")
+    }
+  }
+
+  const handleToggleStatus = async (memberId: string, currentlyActive: boolean) => {
+    if (!token) return
+    const nextActive = !currentlyActive
+    const prevMembers = teamMembers
+    setTeamMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId ? { ...m, status: nextActive ? "Active" : "Suspended" } : m,
+      ),
+    )
+    try {
+      const res = await fetch(`/api/team/${memberId}/status`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ isActive: nextActive }),
+      })
+      const body = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        setTeamMembers(prevMembers)
+        setToast(body.error || "Failed to update member status.")
+        return
+      }
+      setToast(nextActive ? "Team member reactivated." : "Team member suspended and sessions revoked.")
+    } catch {
+      setTeamMembers(prevMembers)
+      setToast("Network error while updating member status.")
+    }
+  }
+
+  const handleRemoveMember = async () => {
+    if (!removeTarget || !token) return
+    if (removeConfirmEmail.trim().toLowerCase() !== removeTarget.email.toLowerCase()) {
+      setToast("Typed email does not match the member's email.")
+      return
+    }
+    try {
+      const res = await fetch(`/api/team/${removeTarget.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const body = (await res.json().catch(() => ({}))) as { error?: string }
+      if (!res.ok) {
+        setToast(body.error || "Failed to remove team member.")
+        return
+      }
+      setTeamMembers((prev) => prev.filter((m) => m.id !== removeTarget.id))
+      setToast(`Removed ${removeTarget.name} from the team.`)
+      setRemoveTarget(null)
+      setRemoveConfirmEmail("")
+    } catch {
+      setToast("Network error while removing team member.")
+    }
+  }
+
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault()
+    setInviteError("")
     if (!inviteName.trim() || !inviteEmail.trim() || !invitePassword || !token) return
+    if (invitePassword.length < 8) {
+      setInviteError("Password must be at least 8 characters.")
+      return
+    }
+    if (new TextEncoder().encode(invitePassword).length > 72) {
+      setInviteError("Password is too long (max 72 bytes; non-ASCII characters count as multiple bytes).")
+      return
+    }
+    const weakPasswords = new Set([
+      "123456",
+      "12345678",
+      "123456789",
+      "password",
+      "password123",
+      "qwerty123",
+      "admin123",
+      "welcome1",
+      "letmein1",
+    ])
+    if (weakPasswords.has(invitePassword.toLowerCase())) {
+      setInviteError("Please choose a stronger, less common password.")
+      return
+    }
     try {
       const res = await fetch("/api/team", {
         method: "POST",
@@ -272,7 +425,9 @@ export function EmployerSettingsPage() {
         error?: string
       }
       if (!res.ok || !body.member) {
-        setToast(body.error || "Failed to create team member.")
+        const errMsg = body.error || "Failed to create team member."
+        setInviteError(errMsg)
+        setToast(errMsg)
         return
       }
       setTeamMembers((prev) => [
@@ -288,9 +443,11 @@ export function EmployerSettingsPage() {
       setInviteName("")
       setInviteEmail("")
       setInvitePassword("")
+      setInviteError("")
       setInviteModalOpen(false)
-      setToast(`Created employee ${body.member.fullName} (${body.member.role}).`)
+      setToast(`Created employee ${body.member.fullName} (${roleLabelMap[body.member.role] ?? body.member.role}).`)
     } catch {
+      setInviteError("Network error while creating team member.")
       setToast("Network error while creating team member.")
     }
   }
@@ -302,8 +459,8 @@ export function EmployerSettingsPage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">Organization Settings</span>
-            <Badge tone="green">GSTIN Verified</Badge>
-            <Badge tone="blue">Enterprise Tier</Badge>
+            {orgGstin.trim() && <Badge tone="green">GSTIN Provided</Badge>}
+            {orgPlan && <Badge tone="blue">{orgPlan} Plan</Badge>}
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
             Company Profile & Team Permissions
@@ -316,7 +473,7 @@ export function EmployerSettingsPage() {
           <Button variant="secondary" onClick={() => navigate("/employer/billing")}>
             Manage Billing & GST
           </Button>
-          <Button onClick={() => setToast("Saved organization settings to master registry!")}>
+          <Button onClick={() => void handleSaveOrganization()} disabled={savingOrg}>
             <Check size={15} /> Save Changes
           </Button>
         </div>
@@ -380,18 +537,57 @@ export function EmployerSettingsPage() {
         </div>
 
         <div className="divide-y divide-gray-100 text-xs">
-          {teamMembers.map((m) => (
-            <div key={m.id} className="py-3 flex items-center justify-between">
-              <div>
-                <strong className="text-gray-900 block text-sm">{m.name}</strong>
-                <span className="text-gray-500">{m.email}</span>
+          {teamMembers.map((m) => {
+            const isSelf = m.id === user?.id
+            const isActive = m.status === "Active"
+            return (
+              <div key={m.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <strong className="text-gray-900 block text-sm">
+                    {m.name} {isSelf && <span className="text-xs font-normal text-gray-500">(You)</span>}
+                  </strong>
+                  <span className="text-gray-500">{m.email}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {canManageTeam && !isSelf ? (
+                    <Select
+                      aria-label={`Role for ${m.name}`}
+                      value={m.role}
+                      onChange={(e) => void handleRoleChange(m.id, e.target.value)}
+                      className="w-40 text-xs"
+                    >
+                      <option value="RECRUITER">Recruiter</option>
+                      <option value="HIRING_MANAGER">Hiring Manager</option>
+                      <option value="INTERVIEWER">Interviewer</option>
+                      <option value="COMPANY_ADMIN">Company Admin</option>
+                    </Select>
+                  ) : (
+                    <Badge tone="blue">{roleLabelMap[m.role] ?? m.role}</Badge>
+                  )}
+                  <Badge tone={isActive ? "green" : "red"}>{m.status}</Badge>
+                  {canManageTeam && !isSelf && (
+                    <>
+                      <Button
+                        variant="secondary"
+                        onClick={() => void handleToggleStatus(m.id, isActive)}
+                      >
+                        {isActive ? "Suspend" : "Reactivate"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        onClick={() => {
+                          setRemoveTarget({ id: m.id, name: m.name, email: m.email })
+                          setRemoveConfirmEmail("")
+                        }}
+                      >
+                        Remove
+                      </Button>
+                    </>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-3">
-                <Badge tone="blue">{m.role}</Badge>
-                <Badge tone="green">{m.status}</Badge>
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       </Card>
 
@@ -1110,6 +1306,11 @@ export function EmployerSettingsPage() {
           }
         >
           <form id="invite-team-form" onSubmit={(e) => void handleInvite(e)} className="space-y-3 text-xs text-gray-700">
+            {inviteError && (
+              <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 font-medium">
+                {inviteError}
+              </div>
+            )}
             <label className="font-bold text-gray-800 block">
               Employee Full Name
               <Input
@@ -1138,13 +1339,16 @@ export function EmployerSettingsPage() {
               Initial Password
               <Input
                 type="password"
-                placeholder="Minimum 6 characters"
+                placeholder="Min 8 chars, max 72 bytes, non-common"
                 value={invitePassword}
                 onChange={(e) => setInvitePassword(e.target.value)}
                 className="mt-1"
                 required
-                minLength={6}
+                minLength={8}
               />
+              <span className="block text-[11px] font-normal text-gray-500 mt-1">
+                At least 8 characters (72 UTF-8 bytes max). Avoid common passwords like password123.
+              </span>
             </label>
 
             <label className="font-bold text-gray-800 block">
@@ -1161,6 +1365,50 @@ export function EmployerSettingsPage() {
               </Select>
             </label>
           </form>
+        </Modal>
+      )}
+
+      {/* REMOVE MEMBER CONFIRM MODAL */}
+      {removeTarget && (
+        <Modal
+          open={Boolean(removeTarget)}
+          onClose={() => {
+            setRemoveTarget(null)
+            setRemoveConfirmEmail("")
+          }}
+          title="Remove Team Member"
+          footer={
+            <>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setRemoveTarget(null)
+                  setRemoveConfirmEmail("")
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={() => void handleRemoveMember()}
+                disabled={removeConfirmEmail.trim().toLowerCase() !== removeTarget.email.toLowerCase()}
+              >
+                Confirm Removal
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-3 text-xs text-gray-700">
+            <p>
+              To permanently remove <strong>{removeTarget.name}</strong>, type their email address{" "}
+              <code className="font-mono text-gray-900">{removeTarget.email}</code> below:
+            </p>
+            <Input
+              type="email"
+              placeholder={removeTarget.email}
+              value={removeConfirmEmail}
+              onChange={(e) => setRemoveConfirmEmail(e.target.value)}
+            />
+          </div>
         </Modal>
       )}
 

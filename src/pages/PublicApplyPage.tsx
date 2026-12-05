@@ -14,6 +14,7 @@ import {
   Tag,
 } from "lucide-react"
 import { Badge, Button, Card, Input, Select } from "../components/ui"
+import { useAuth } from "../context/AuthContext"
 
 export interface CustomFieldDef {
   id?: string
@@ -118,6 +119,7 @@ export function PublicApplyPage() {
   const { jobId } = useParams<{ jobId: string }>()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const { user } = useAuth()
 
   const [job, setJob] = useState<PublicJobDetail | null>(null)
   const [loading, setLoading] = useState(true)
@@ -137,8 +139,26 @@ export function PublicApplyPage() {
   const [submitted, setSubmitted] = useState<ApplySuccessPayload | null>(null)
   const [copied, setCopied] = useState(false)
 
-  const draftKey = jobId ? `mc_apply_draft_${jobId}` : ""
+  const draftKey = jobId ? `mc_apply_draft_${user?.id ?? "anon"}_${jobId}` : ""
   const restoredKeyRef = useRef<string | null>(null)
+
+  const handleDiscardDraft = () => {
+    if (draftKey) {
+      try {
+        localStorage.removeItem(draftKey)
+      } catch {
+        // ignore
+      }
+    }
+    setFullName("")
+    setEmail("")
+    setPhone("")
+    setCity("")
+    setSkillsInput("")
+    setCoverNote("")
+    setCustomAnswers({})
+    if (!searchParams.get("ref")) setReferralCode("")
+  }
 
   useEffect(() => {
     const refParam = searchParams.get("ref")
@@ -690,9 +710,14 @@ export function PublicApplyPage() {
                   <p className="text-xs text-slate-500">
                     By applying, you agree to share your details with {companyName}.
                   </p>
-                  <Button type="submit" disabled={submitting}>
-                    {submitting ? "Submitting Application..." : "Submit Guest Application"}
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button type="button" variant="ghost" onClick={handleDiscardDraft} disabled={submitting}>
+                      Discard draft
+                    </Button>
+                    <Button type="submit" disabled={submitting}>
+                      {submitting ? "Submitting Application..." : "Submit Guest Application"}
+                    </Button>
+                  </div>
                 </div>
               </form>
             </Card>

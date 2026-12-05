@@ -224,9 +224,14 @@ export async function getOrgEmailTemplates(
     orderBy: { key: "asc" },
   });
 
-  if (existing.length === 0) {
+  // Backfill any missing default. Seeding only when the org had zero templates
+  // meant creating one custom template permanently removed offer/shortlist.
+  const missing = DEFAULT_EMAIL_TEMPLATES.filter(
+    (tpl) => !existing.some((row) => row.key === tpl.key),
+  );
+  if (missing.length > 0) {
     await prisma.emailTemplate.createMany({
-      data: DEFAULT_EMAIL_TEMPLATES.map((tpl) => ({
+      data: missing.map((tpl) => ({
         organizationId,
         key: tpl.key,
         name: tpl.name,
@@ -395,8 +400,25 @@ export async function sendTemplatedEmail(params: {
     return { ok: false, logId: log.id, error };
   }
 
-  const rawSubject = params.subjectOverride?.trim() || template!.subject;
-  const rawBody = params.bodyOverride?.trim() || template!.body;
+  // A missing template plus no overrides used to dereference undefined.
+  if (!template && (!params.subjectOverride?.trim() || !params.bodyOverride?.trim())) {
+    const error = `Email template "${params.templateKey}" was not found`;
+    const log = await prisma.emailLog.create({
+      data: {
+        organizationId: params.organizationId,
+        candidateId: params.candidateId ?? null,
+        toEmail: params.toEmail,
+        subject: params.subjectOverride?.trim() || "(missing template)",
+        templateKey: params.templateKey,
+        status: "FAILED",
+        error,
+      },
+    });
+    return { ok: false, logId: log.id, error };
+  }
+
+  const rawSubject = params.subjectOverride?.trim() || template?.subject || "";
+  const rawBody = params.bodyOverride?.trim() || template?.body || "";
 
   const subject = interpolateTemplate(rawSubject, params.variables);
   const body = interpolateTemplate(rawBody, params.variables);

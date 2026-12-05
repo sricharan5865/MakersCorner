@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { getToken } from "../lib/authToken"
 import {
   Award,
   BarChart3,
@@ -128,7 +129,7 @@ export function EmployerPlacementsPage() {
   const [refreshTick, setRefreshTick] = useState(0)
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) {
       setLoading(false)
       return

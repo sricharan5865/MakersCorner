@@ -44,6 +44,49 @@ const sendOfferEmailSchema = z.object({
   body: z.string().max(15000).optional(),
 });
 
+const ALLOWED_TEMPLATE_EDITOR_ROLES = ["COMPANY_ADMIN", "SUPER_ADMIN"] as const;
+
+/**
+ * The mail endpoint is not an open relay: a recipient must be someone the org
+ * already has a relationship with (staff, applicant, interview candidate,
+ * offer recipient or a candidate it sourced).
+ */
+async function isKnownRecipient(orgId: string, email: string): Promise<boolean> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+
+  const staff = await prisma.user.findFirst({
+    where: { email: { equals: normalized, mode: "insensitive" }, organizationId: orgId },
+    select: { id: true },
+  });
+  if (staff) return true;
+
+  const candidateUser = await prisma.user.findFirst({
+    where: { email: { equals: normalized, mode: "insensitive" } },
+    select: { candidateProfile: { select: { id: true } } },
+  });
+  const candidateId = candidateUser?.candidateProfile?.id;
+  if (!candidateId) return false;
+
+  return candidateBelongsToOrg(candidateId, orgId);
+}
+
+async function candidateBelongsToOrg(candidateId: string, orgId: string): Promise<boolean> {
+  const relationship = await prisma.candidateProfile.findFirst({
+    where: {
+      id: candidateId,
+      OR: [
+        { applications: { some: { job: { organizationId: orgId } } } },
+        { interviews: { some: { organizationId: orgId } } },
+        { offers: { some: { organizationId: orgId } } },
+        { user: { organizationId: orgId } },
+      ],
+    },
+    select: { id: true },
+  });
+  return Boolean(relationship);
+}
+
 function resolveScopedOrgId(
   user: { role: string; organizationId?: string | null },
   requestedOrgId?: string,
@@ -82,7 +125,7 @@ router.get(
 router.put(
   "/templates/:key",
   requireAuth,
-  requireRole(...ALLOWED_EMAIL_ROLES),
+  requireRole(...ALLOWED_TEMPLATE_EDITOR_ROLES),
   async (req: Request, res: Response) => {
     const parsed = updateTemplateSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -180,19 +223,41 @@ router.post(
         select: { name: true },
       });
 
+      // Resolve the real recipient. A candidateId is authoritative, so a
+      // caller cannot pair someone else's profile with an arbitrary address.
       let candidateName: string | undefined;
+      let toEmail = data.toEmail.trim();
+
       if (data.candidateId) {
         const candidate = await prisma.candidateProfile.findUnique({
           where: { id: data.candidateId },
-          include: { user: { select: { fullName: true } } },
+          include: { user: { select: { fullName: true, email: true } } },
         });
-        candidateName = candidate?.user?.fullName;
+        if (!candidate) {
+          res.status(404).json({ error: "Candidate not found" });
+          return;
+        }
+        if (!(await candidateBelongsToOrg(candidate.id, orgId))) {
+          res.status(403).json({
+            error: "This candidate is not part of your organization's pipeline",
+          });
+          return;
+        }
+        candidateName = candidate.user.fullName;
+        toEmail = candidate.user.email;
+      } else if (!(await isKnownRecipient(orgId, toEmail))) {
+        res.status(403).json({
+          ok: false,
+          error:
+            "Recipient is not a candidate or team member of your organization. Add them to a job or candidate pool first.",
+        });
+        return;
       }
 
       const result = data.templateKey
         ? await sendTemplatedEmail({
             organizationId: orgId,
-            toEmail: data.toEmail,
+            toEmail,
             templateKey: data.templateKey,
             candidateId: data.candidateId ?? null,
             subjectOverride: data.subject,
@@ -206,7 +271,7 @@ router.post(
         : await sendDirectEmail({
             organizationId: orgId,
             candidateId: data.candidateId ?? null,
-            toEmail: data.toEmail,
+            toEmail,
             subject: data.subject!.trim(),
             body: data.body!.trim(),
           });
@@ -265,8 +330,17 @@ router.post(
         return;
       }
 
-      const toEmail =
-        parsed.data.toEmail?.trim() || offer.candidate?.user?.email || "";
+      const candidateEmail = offer.candidate?.user?.email?.trim() || "";
+      const requestedTo = parsed.data.toEmail?.trim().toLowerCase() || "";
+      if (requestedTo && requestedTo !== candidateEmail.toLowerCase()) {
+        res.status(400).json({
+          ok: false,
+          error: "Offer letters can only be sent to the candidate on the offer",
+        });
+        return;
+      }
+
+      const toEmail = candidateEmail;
       if (!toEmail) {
         res.status(400).json({
           ok: false,

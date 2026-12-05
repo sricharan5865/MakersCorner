@@ -2,6 +2,26 @@
 
 React + Vite + Tailwind CSS project running inside Figma Make.
 
+## Persistent memory
+
+Read `PROJECT_MEMORY.md` before starting any work in this repository. It records the project
+architecture, conventions, and a session log of what previous agent sessions did. When you finish
+a task, append a new entry to the "Session Log" section there (date, goal, files touched,
+verification). Never rewrite or delete older entries.
+
+- **Never remove the Quick Login buttons** in `src/pages/PublicHomePage.tsx` (`import.meta.env.DEV`),
+  and keep the seeded quick-login accounts as:
+  - Organization / Employer (`iSpatial Techno Solution`): `enterprise@ispatialtech.com`
+  - Candidate (`Sri Charan`): `sri.charan@email.com`
+  - Admin (`IST`): `ist@talentnetwork.ai`
+
+## Verification
+
+Run `bash scripts/verify.sh` (or `npm run verify`) to typecheck the frontend and the
+`server/` workspace. Add `--build` / use `npm run verify:build` to also run the production
+Vite build. On Windows without a POSIX shell in PATH, run `scripts\verify.cmd` instead.
+See `VERIFY.md` for the executor setup.
+
 ## Development Server
 
 A Vite development server is **already running** on `$PORT` (default 8443). You don't need to start it manually.

@@ -30,10 +30,10 @@ const ALLOWED_OFFER_TRANSITIONS: Record<string, Set<string>> = {
 };
 
 const createOfferSchema = z.object({
-  candidateName: z.string().min(1, "Candidate name is required").max(120),
+  applicationId: z.string().min(1, "Application is required"),
+  candidateName: z.string().min(1).max(120).optional(),
   candidateId: z.string().optional(),
-  applicationId: z.string().optional(),
-  roleTitle: z.string().min(1, "Role title is required").max(160),
+  roleTitle: z.string().min(1).max(160).optional(),
   compensation: z.string().min(1, "Compensation is required").max(120),
   joiningDate: z.string().min(1, "Joining date is required").max(60),
   jobId: z.string().optional(),
@@ -81,7 +81,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
       prisma.offer.findMany({
         where: whereClause,
         include: {
-          job: { select: { id: true, title: true } },
+          job: { select: { id: true, title: true, department: true } },
           organization: { select: { id: true, name: true } },
         },
         orderBy: { createdAt: "desc" },
@@ -131,58 +131,51 @@ router.post(
       let validCandidateId: string | null = null;
       let validApplicationId: string | null = null;
 
-      if (data.applicationId) {
-        const app = await prisma.application.findUnique({
-          where: { id: data.applicationId },
-          select: {
-            id: true,
-            jobId: true,
-            candidateId: true,
-            job: { select: { organizationId: true } },
+      // A joining date must be a real, future date: it used to be free text.
+      const joining = new Date(data.joiningDate.trim());
+      if (Number.isNaN(joining.getTime())) {
+        res.status(400).json({ error: "joiningDate must be a valid date (YYYY-MM-DD)" });
+        return;
+      }
+      if (joining.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+        res.status(400).json({ error: "joiningDate cannot be in the past" });
+        return;
+      }
+
+      const app = await prisma.application.findUnique({
+        where: { id: data.applicationId },
+        select: {
+          id: true,
+          jobId: true,
+          candidateId: true,
+          candidate: {
+            select: {
+              id: true,
+              user: { select: { fullName: true } },
+            },
           },
-        });
-        if (!app) {
-          res.status(404).json({ error: "Application not found" });
-          return;
-        }
-        if (!isSuperAdmin && app.job.organizationId !== organizationId) {
-          res.status(403).json({ error: "You do not have permission to create an offer for this application" });
-          return;
-        }
-        validApplicationId = app.id;
-        validJobId = app.jobId;
-        validCandidateId = app.candidateId;
+          job: {
+            select: {
+              id: true,
+              title: true,
+              organizationId: true,
+            },
+          },
+        },
+      });
+      if (!app || (!isSuperAdmin && app.job.organizationId !== organizationId)) {
+        res.status(404).json({ error: "Application not found" });
+        return;
       }
-
-      if (data.candidateId && !validCandidateId) {
-        const cand = await prisma.candidateProfile.findUnique({
-          where: { id: data.candidateId },
-          select: { id: true },
-        });
-        if (!cand) {
-          res.status(404).json({ error: "Candidate profile not found" });
-          return;
-        }
-        validCandidateId = cand.id;
-      }
-
-      if (data.jobId && !validJobId) {
-        const job = await prisma.job.findUnique({
-          where: { id: data.jobId },
-          select: { id: true, organizationId: true },
-        });
-        if (!job) {
-          res.status(404).json({ error: "Target job not found" });
-          return;
-        }
-        if (!isSuperAdmin && job.organizationId !== organizationId) {
-          res.status(403).json({
-            error: "You do not have permission to create an offer for this job",
-          });
-          return;
-        }
-        validJobId = job.id;
-      }
+      validApplicationId = app.id;
+      validJobId = app.jobId;
+      validCandidateId = app.candidateId;
+      const resolvedCandidateName =
+        app.candidate?.user?.fullName?.trim() ||
+        data.candidateName?.trim() ||
+        "Candidate";
+      const resolvedRoleTitle =
+        app.job.title?.trim() || data.roleTitle?.trim() || "Role";
 
       const offer = await prisma.$transaction(async (tx) => {
         const created = await tx.offer.create({
@@ -191,10 +184,10 @@ router.post(
             jobId: validJobId,
             candidateId: validCandidateId,
             applicationId: validApplicationId,
-            candidateName: data.candidateName.trim(),
-            roleTitle: data.roleTitle.trim(),
+            candidateName: resolvedCandidateName,
+            roleTitle: resolvedRoleTitle,
             compensation: data.compensation.trim(),
-            joiningDate: data.joiningDate.trim(),
+            joiningDate: joining.toISOString().slice(0, 10),
             // Offers always start pending approval; a client could previously
             // create one already "Accepted" (#65).
             status: "Pending Approval",
@@ -278,6 +271,15 @@ router.patch(
         return;
       }
 
+      // Accept/decline is the candidate's decision; an employer recording it
+      // would be impersonating them.
+      if (!isCandidate && (nextStatus === "Accepted" || nextStatus === "Declined")) {
+        res.status(403).json({
+          error: "Only the candidate can accept or decline an offer",
+        });
+        return;
+      }
+
       if (existing.status !== nextStatus) {
         // A missing transition entry must deny, not allow every move (#66).
         const allowed = ALLOWED_OFFER_TRANSITIONS[existing.status];
@@ -302,7 +304,7 @@ router.patch(
         });
 
         // Keep the linked application's pipeline stage in sync, otherwise an
-        // accepted offer leaves the candidate stranded in an earlier stage (#67).
+        // accepted offer leaves the candidate stranded in an earlier stage.
         if (updated.applicationId && existing.status !== updated.status) {
           const nextStage =
             updated.status === "Offer Released"
@@ -311,12 +313,57 @@ router.patch(
                 ? "Hired"
                 : updated.status === "Declined"
                   ? "Rejected"
-                  : null;
+                  : updated.status === "Revoked"
+                    ? "Shortlisted"
+                    : null;
           if (nextStage) {
-            await tx.application.update({
+            const app = await tx.application.update({
               where: { id: updated.applicationId },
               data: { stage: nextStage },
             });
+
+            // Accepting an offer is a hire: consume a requisition seat.
+            // Revoking a previously accepted offer gives it back.
+            const becameHired =
+              updated.status === "Accepted" && existing.status !== "Accepted";
+            const wasHired = existing.status === "Accepted";
+            if (becameHired || (wasHired && updated.status !== "Accepted")) {
+              const job = await tx.job.findUnique({
+                where: { id: app.jobId },
+                select: { openings: true, title: true },
+              });
+              if (job) {
+                const openings = becameHired
+                  ? Math.max(0, job.openings - 1)
+                  : job.openings + 1;
+                await tx.job.update({
+                  where: { id: app.jobId },
+                  data: {
+                    openings,
+                    ...(becameHired && openings === 0
+                      ? { status: "CLOSED" }
+                      : !becameHired && job.openings === 0
+                        ? { status: "ACTIVE" }
+                        : {}),
+                  },
+                });
+                await tx.auditLog.create({
+                  data: {
+                    actorId,
+                    action: "JOB_OPENINGS_UPDATED",
+                    targetType: "Job",
+                    targetId: app.jobId,
+                    metadata: {
+                      title: job.title,
+                      openings,
+                      reason: becameHired ? "OFFER_ACCEPTED" : "OFFER_REVOKED",
+                      offerId: updated.id,
+                      actorEmail: req.user?.email ?? null,
+                    },
+                  },
+                });
+              }
+            }
           }
         }
 
@@ -360,6 +407,11 @@ router.get("/:id/document", requireAuth, async (req: Request, res: Response) => 
       const candidateId = await resolveCandidateProfileId(user);
       if (!candidateId || offer.candidateId !== candidateId) {
         res.status(403).json({ error: "You do not have permission to download this offer letter" });
+        return;
+      }
+      // A pending, internally-reviewed letter is not a released offer.
+      if (offer.status === "Pending Approval") {
+        res.status(404).json({ error: "Offer letter is not available yet" });
         return;
       }
     } else if (

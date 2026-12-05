@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
 import { Link, useSearchParams } from "react-router"
+import { getToken } from "../lib/authToken"
 import {
   ArrowLeft,
   Award,
@@ -145,7 +146,7 @@ export function EmployerReferralsPage() {
   }, [])
 
   useEffect(() => {
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) {
       setLoading(false)
       return
@@ -288,7 +289,7 @@ export function EmployerReferralsPage() {
   const handleSaveEdit = async (e: FormEvent) => {
     e.preventDefault()
     if (!editing) return
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     setSavingEdit(true)
     try {
@@ -320,7 +321,7 @@ export function EmployerReferralsPage() {
 
   const handleCreateReferral = async (e: FormEvent) => {
     e.preventDefault()
-    const token = localStorage.getItem("tn-auth-token")
+    const token = getToken()
     if (!token) return
     setCreating(true)
     try {

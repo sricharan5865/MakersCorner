@@ -29,7 +29,18 @@ import ingestionRouter from "./routes/ingestion";
 import publicPortalRouter from "./routes/publicPortal";
 import referralsRouter from "./routes/referrals";
 import outreachRouter from "./routes/outreach";
+import whatsappRouter from "./routes/whatsapp";
 import prisma from "./lib/prisma";
+import { SESSION_COOKIE_NAME } from "./middleware/auth";
+import { createRateLimiter } from "./middleware/rateLimit";
+
+declare global {
+  namespace Express {
+    interface Request {
+      rawBody?: Buffer;
+    }
+  }
+}
 
 const app = express();
 
@@ -58,6 +69,7 @@ if (isProduction && allowedOrigins.length === 0) {
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
@@ -82,16 +94,63 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json({ limit: "2mb" }));
+app.use(
+  express.json({
+    limit: "2mb",
+    verify: (req, _res, buf) => {
+      (req as Request).rawBody = buf;
+    },
+  }),
+);
 
-// Request logging (#48)
+// Defense-in-depth CSRF protection for cookie-authenticated state-changing requests.
+// Requests using an explicit Authorization Bearer header are immune to CSRF.
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  if (!STATE_CHANGING_METHODS.has(req.method)) {
+    next();
+    return;
+  }
+  const hasBearer = Boolean(req.headers.authorization?.startsWith("Bearer "));
+  const hasSessionCookie = Boolean(req.headers.cookie?.includes(`${SESSION_COOKIE_NAME}=`));
+  if (hasBearer || !hasSessionCookie) {
+    next();
+    return;
+  }
+
+  const originHeader = req.get("origin");
+  const refererHeader = req.get("referer");
+  let sourceOrigin: string | null = originHeader ?? null;
+  if (!sourceOrigin && refererHeader) {
+    try {
+      sourceOrigin = new URL(refererHeader).origin;
+    } catch {
+      sourceOrigin = null;
+    }
+  }
+
+  if (sourceOrigin) {
+    const hostHeader = req.get("host");
+    const sameHostOrigin = hostHeader ? `${req.protocol}://${hostHeader}` : null;
+    const isAllowed =
+      allowedOrigins.includes(sourceOrigin) ||
+      (sameHostOrigin !== null && sourceOrigin === sameHostOrigin);
+    if (!isAllowed) {
+      res.status(403).json({ error: "Cross-site request blocked" });
+      return;
+    }
+  }
+  next();
+});
+
+// Request logging (#48) — log req.path (without query string) so query tokens are never logged.
 app.use((req: Request, res: Response, next: NextFunction) => {
   const start = Date.now();
   res.on("finish", () => {
     const durationMs = Date.now() - start;
     if (process.env.NODE_ENV !== "test") {
       console.log(
-        `[http] ${req.method} ${req.originalUrl} ${res.statusCode} ${durationMs}ms`,
+        `[http] ${req.method} ${req.path} ${res.statusCode} ${durationMs}ms`,
       );
     }
   });
@@ -101,6 +160,17 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // Resume files are intentionally NOT served statically. Uploaded files are
 // private candidate data: they are only reachable through the authenticated,
 // authorization-checked GET /api/resumes/:id/download endpoint (#1).
+
+// Baseline guard for every API route. The expensive/abusable endpoints (login,
+// registration, AI, public apply, slot booking) have their own tighter limits;
+// this backstop covers the remaining mutating handlers that had none (#81-#101).
+const apiLimiter = createRateLimiter({
+  windowMs: 60_000,
+  max: Number.parseInt(process.env.API_RATE_LIMIT_PER_MINUTE ?? "300", 10) || 300,
+  message: "Too many requests. Please slow down and try again shortly.",
+});
+
+app.use("/api", apiLimiter);
 
 app.use("/api/auth", authRouter);
 app.use("/api/jobs", jobsRouter);
@@ -122,6 +192,7 @@ app.use("/api/ingestion", ingestionRouter);
 app.use("/api/public", publicPortalRouter);
 app.use("/api/referrals", referralsRouter);
 app.use("/api/outreach", outreachRouter);
+app.use("/api/whatsapp", whatsappRouter);
 
 app.get("/api/health", async (req, res) => {
   if (req.query.db === "1") {

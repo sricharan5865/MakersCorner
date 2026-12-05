@@ -1,9 +1,21 @@
 import { useEffect } from "react"
 import { RouterProvider } from "react-router"
 import { router } from "./routes"
-import { AuthProvider } from "../context/AuthContext"
+import { AuthProvider, useAuth } from "../context/AuthContext"
 import { AppStateProvider } from "../context/AppStateContext"
 import { InterviewCalendarProvider } from "../context/InterviewCalendarContext"
+
+function PortalScopedProviders() {
+  const { user } = useAuth()
+  const scopeKey = user ? `${user.id}:${user.role}` : "anon"
+  return (
+    <AppStateProvider key={`app-${scopeKey}`}>
+      <InterviewCalendarProvider key={`cal-${scopeKey}`}>
+        <RouterProvider router={router} />
+      </InterviewCalendarProvider>
+    </AppStateProvider>
+  )
+}
 
 export default function App() {
   useEffect(() => {
@@ -12,11 +24,7 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <AppStateProvider>
-        <InterviewCalendarProvider>
-          <RouterProvider router={router} />
-        </InterviewCalendarProvider>
-      </AppStateProvider>
+      <PortalScopedProviders />
     </AuthProvider>
   )
 }

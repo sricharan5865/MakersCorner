@@ -223,8 +223,8 @@ const submitFeedbackSchema = z.object({
 });
 
 class SlotConflictError extends Error {
-  constructor() {
-    super("This time slot has already been booked");
+  constructor(message = "This time slot has already been booked") {
+    super(message);
     this.name = "SlotConflictError";
   }
 }
@@ -302,8 +302,13 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
     let interviewWhere: Record<string, unknown> = {};
     let availabilityWhere: Record<string, unknown> = {};
 
+    // Hoisted so the availability query below can filter the candidate's own
+    // booked slots.
+    let candidateIdForSlots: string | null = null;
+
     if (isCandidate) {
       const candidateId = await resolveCandidateProfileId(user);
+      candidateIdForSlots = candidateId;
       const candidateOrConditions: Array<Record<string, unknown>> = [
         { application: { candidate: { userId: user.id } } },
       ];
@@ -347,6 +352,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
           slot: { select: { id: true, availabilityId: true } },
         },
         orderBy: { scheduledAt: "asc" },
+        take: 500,
       }),
       prisma.interviewerAvailability.findMany({
         where: availabilityWhere,
@@ -354,6 +360,18 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
           organization: { select: { id: true, name: true } },
           interviewer: { select: { id: true, role: true } },
           slots: {
+            // Candidates only see bookable slots (and their own booking);
+            // every other candidate's name used to be exposed here.
+            ...(isCandidate && candidateIdForSlots
+              ? {
+                  where: {
+                    OR: [
+                      { status: SlotStatus.AVAILABLE },
+                      { bookedByCandidateId: candidateIdForSlots },
+                    ],
+                  },
+                }
+              : {}),
             orderBy: { startTime: "asc" },
           },
         },
@@ -538,21 +556,26 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
       }
 
       const avail = existingSlot.availability;
-      if (req.user?.role === "CANDIDATE") {
-        if (!candidateProfileId) {
-          throw new SlotNotFoundError();
-        }
-        const hasApp = await tx.application.findFirst({
-          where: {
-            candidateId: candidateProfileId,
-            job: { organizationId: avail.organizationId },
-          },
-          select: { id: true },
-        });
-        if (!hasApp) {
-          throw new PastSlotError("You can only book interview slots for organizations you have applied to");
-        }
+      if (!candidateProfileId) {
+        throw new SlotNotFoundError();
       }
+
+      // Booking must attach to the candidate's application, otherwise the
+      // interview never appears in that pipeline.
+      const bookedApplication = await tx.application.findFirst({
+        where: {
+          candidateId: candidateProfileId,
+          job: { organizationId: avail.organizationId },
+        },
+        select: { id: true, stage: true },
+        orderBy: { updatedAt: "desc" },
+      });
+      if (!bookedApplication) {
+        throw new PastSlotError(
+          "You can only book interview slots for organizations you have applied to",
+        );
+      }
+
       const scheduledAt = buildScheduledAt(
         undefined,
         avail.date,
@@ -564,6 +587,36 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
 
       if (existingSlot.status !== SlotStatus.AVAILABLE) {
         throw new SlotConflictError();
+      }
+
+      // A candidate could previously hold two overlapping interviews with
+      // different organizations at the same time.
+      const scheduledEnd = new Date(
+        scheduledAt.getTime() + avail.slotDurationMins * 60_000,
+      );
+      const nearbyBookings = await tx.interview.findMany({
+        where: {
+          candidateId: candidateProfileId,
+          status: {
+            in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE],
+          },
+          scheduledAt: {
+            gte: new Date(scheduledAt.getTime() - 4 * 60 * 60_000),
+            lte: scheduledEnd,
+          },
+        },
+        select: { id: true, scheduledAt: true, durationMins: true },
+      });
+      const overlapsExisting = nearbyBookings.some((other) => {
+        const otherEnd = new Date(
+          other.scheduledAt.getTime() + other.durationMins * 60_000,
+        );
+        return scheduledAt < otherEnd && scheduledEnd > other.scheduledAt;
+      });
+      if (overlapsExisting) {
+        throw new SlotConflictError(
+          "You already have an interview booked during this time",
+        );
       }
 
       const updated = await tx.timeSlot.updateMany({
@@ -590,6 +643,7 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
         data: {
           organizationId: avail.organizationId,
           candidateId: candidateProfileId,
+          applicationId: bookedApplication.id,
           slotId: slot.id,
           title: `${avail.roundType} · ${avail.interviewerName}`,
           candidateName,
@@ -608,6 +662,16 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
           slot: { select: { id: true, availabilityId: true } },
         },
       });
+
+      // Move the application into the interview pipeline if it is still in an
+      // early stage; a booked interview used to leave the pipeline untouched.
+      const EARLY_STAGES = new Set(["Applied", "Under review", "Shortlisted"]);
+      if (EARLY_STAGES.has(bookedApplication.stage)) {
+        await tx.application.update({
+          where: { id: bookedApplication.id },
+          data: { stage: "Interview" },
+        });
+      }
 
       return { interview, slot };
     });
@@ -889,8 +953,47 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       return;
     }
 
+    // Re-check conflicts when a new time is proposed; a reschedule used to
+    // skip the overlap check that direct scheduling performs.
+    const proposal = parsedScheduledAt;
+    if (proposal && existing.candidateId) {
+      const proposalEnd = new Date(proposal.getTime() + 4 * 60 * 60_000);
+      const others = await prisma.interview.findMany({
+        where: {
+          id: { not: existing.id },
+          candidateId: existing.candidateId,
+          status: {
+            in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE],
+          },
+          scheduledAt: {
+            gte: new Date(proposal.getTime() - 4 * 60 * 60_000),
+            lte: proposalEnd,
+          },
+        },
+        select: { id: true, scheduledAt: true, durationMins: true },
+      });
+      const clash = others.find((other) => {
+        const otherEnd = new Date(
+          other.scheduledAt.getTime() + other.durationMins * 60_000,
+        );
+        return proposal < otherEnd && proposalEnd > other.scheduledAt;
+      });
+      if (clash) {
+        res.status(409).json({
+          error: "The candidate already has an interview at that time",
+          conflictId: clash.id,
+        });
+        return;
+      }
+    }
+
     const interview = await prisma.$transaction(async (tx) => {
       const isCancelling = mappedStatus === InterviewStatus.CANCELLED;
+      // Moving the interview to a new time releases the slot it held; the old
+      // code kept it booked forever.
+      const isRescheduling = Boolean(parsedScheduledAt && existing.slotId);
+      const shouldFreeSlot = isCancelling || isRescheduling;
+      const previousSlotId = existing.slotId;
       const updated = await tx.interview.update({
         where: { id: existing.id },
         data: {
@@ -901,16 +1004,16 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
             : {}),
           // Detach the slot before freeing it, so a released slot can never be
           // re-booked while a cancelled interview still points at it (#59).
-          ...(isCancelling && existing.slotId ? { slotId: null } : {}),
+          ...(shouldFreeSlot ? { slotId: null } : {}),
         },
         include: {
           slot: { select: { id: true, availabilityId: true } },
         },
       });
 
-      if (isCancelling && existing.slotId) {
+      if (shouldFreeSlot && previousSlotId) {
         await tx.timeSlot.update({
-          where: { id: existing.slotId },
+          where: { id: previousSlotId },
           data: {
             status: SlotStatus.AVAILABLE,
             bookedByCandidateId: null,

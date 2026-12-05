@@ -7,6 +7,12 @@ import {
   useState,
   type ReactNode,
 } from "react"
+import {
+  clearToken,
+  getToken,
+  LEGACY_TOKEN_STORAGE_KEY,
+  setToken as setMemoryToken,
+} from "../lib/authToken"
 
 export interface AuthUser {
   id: string
@@ -51,7 +57,6 @@ interface AuthContextValue {
   refreshMe: () => Promise<AuthUser | null>
 }
 
-const TOKEN_STORAGE_KEY = "tn-auth-token"
 const USER_STORAGE_KEY = "tn-auth-user"
 
 export function getDashboardPathForRole(role?: string | null): string {
@@ -66,6 +71,8 @@ function clearUserScopedCache() {
       "tn-app-state-v1-",
       "tn-interview-calendar-v1-",
       "tn-profile-ext-",
+      "mc_apply_draft_",
+      "mc_register_draft",
     ]
     for (const key of Object.keys(localStorage)) {
       if (prefixes.some((p) => key.startsWith(p))) {
@@ -78,61 +85,20 @@ function clearUserScopedCache() {
 }
 
 function clearAuthStorage() {
+  clearToken()
   try {
-    localStorage.removeItem(TOKEN_STORAGE_KEY)
     localStorage.removeItem(USER_STORAGE_KEY)
   } catch {
     // Ignore storage errors
   }
 }
 
-function parseTokenPayload(token: string): { sub?: string; exp?: number } | null {
+function readStoredUser(): AuthUser | null {
   try {
-    const parts = token.split(".")
-    if (parts.length !== 3) return null
-    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/")
-    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4)
-    return JSON.parse(atob(padded)) as {
-      sub?: string
-      exp?: number
-    }
-  } catch {
-    return null
-  }
-}
-
-// These readers are called from useState initializers. They used to mutate
-// localStorage (clearAuthStorage) mid-render, which React treats as a side
-// effect during render (#99). They now only report validity; cleanup happens
-// in a mount effect below.
-function readStoredToken(): string | null {
-  try {
-    const stored = localStorage.getItem(TOKEN_STORAGE_KEY)
-    if (!stored || stored.startsWith("demo-local-")) return null
-    const payload = parseTokenPayload(stored)
-    if (!payload) return null
-    if (typeof payload.exp === "number" && payload.exp * 1000 <= Date.now()) {
-      return null
-    }
-    return stored
-  } catch {
-    return null
-  }
-}
-
-function readStoredUser(expectedToken?: string | null): AuthUser | null {
-  try {
-    const token = expectedToken ?? readStoredToken()
-    if (!token) return null
     const raw = localStorage.getItem(USER_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as AuthUser
     if (!parsed?.id || parsed.id.startsWith("demo-")) return null
-    const tokenPayload = parseTokenPayload(token)
-    if (tokenPayload?.sub && tokenPayload.sub !== parsed.id) {
-      // Token and cached user belong to different accounts (#28)
-      return null
-    }
     return parsed
   } catch {
     return null
@@ -142,27 +108,26 @@ function readStoredUser(expectedToken?: string | null): AuthUser | null {
 const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const initialToken = readStoredToken()
-  const [token, setToken] = useState<string | null>(initialToken)
-  const [user, setUser] = useState<AuthUser | null>(() => readStoredUser(initialToken))
-  const [isLoading, setIsLoading] = useState(() => Boolean(initialToken))
+  const [token, setToken] = useState<string | null>(() => getToken())
+  const [user, setUser] = useState<AuthUser | null>(() => readStoredUser())
+  const [isLoading, setIsLoading] = useState(true)
   const [authError, setAuthError] = useState<string | null>(null)
   const currentUserIdRef = useRef<string | null>(user?.id ?? null)
   const userRef = useRef<AuthUser | null>(user)
   userRef.current = user
+  const tokenRef = useRef<string | null>(token)
+  tokenRef.current = token
 
   const clearAuthError = useCallback(() => setAuthError(null), [])
 
-  // One-time cleanup of credentials that failed validation above.
+  // Scrub any legacy localStorage JWT left from earlier builds.
   useEffect(() => {
     try {
-      const stored = localStorage.getItem(TOKEN_STORAGE_KEY)
-      if (!stored) {
-        localStorage.removeItem(USER_STORAGE_KEY)
-        return
+      if (localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY)) {
+        localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
       }
-      if (!readStoredToken() || !readStoredUser()) {
-        clearAuthStorage()
+      if (!readStoredUser()) {
+        localStorage.removeItem(USER_STORAGE_KEY)
       }
     } catch {
       // Ignore storage errors
@@ -174,11 +139,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearUserScopedCache()
     }
     currentUserIdRef.current = nextUser.id
+    setMemoryToken(nextToken)
     setToken(nextToken)
     setUser(nextUser)
     setAuthError(null)
     try {
-      localStorage.setItem(TOKEN_STORAGE_KEY, nextToken)
+      localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
       localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(nextUser))
     } catch {
       // Ignore storage quota / private mode errors
@@ -187,6 +153,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearSessionState = useCallback((errorMessage: string | null = null) => {
     currentUserIdRef.current = null
+    setMemoryToken(null)
     setToken(null)
     setUser(null)
     setAuthError(errorMessage)
@@ -194,22 +161,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearAuthStorage()
   }, [])
 
-  const logout = useCallback(() => {
-    const activeToken = token
-    clearSessionState(null)
-    if (activeToken) {
-      void fetch("/api/auth/logout", {
+  const logout = useCallback(async () => {
+    const activeToken = tokenRef.current ?? getToken()
+    // Always hit the server so the httpOnly session cookie is cleared and the
+    // token is revoked even when the in-memory token was empty.
+    try {
+      await fetch("/api/auth/logout", {
         method: "POST",
-        headers: { Authorization: `Bearer ${activeToken}` },
-      }).catch(() => undefined)
+        credentials: "include",
+        headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
+        keepalive: true,
+      })
+    } catch {
+      // Offline or server unreachable: still sign out locally.
     }
-  }, [token, clearSessionState])
+    clearSessionState(null)
+  }, [clearSessionState])
 
   const refreshMe = useCallback(async (): Promise<AuthUser | null> => {
-    if (!token) return null
+    const activeToken = tokenRef.current ?? getToken()
     try {
       const res = await fetch("/api/auth/me", {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
       })
       if (res.status === 401) {
         clearSessionState(null)
@@ -236,9 +210,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         clearSessionState(`Session verification failed (HTTP ${res.status}). Please sign in again.`)
         return null
       }
-      const data = (await res.json()) as { user?: AuthUser }
+      const data = (await res.json()) as { user?: AuthUser; token?: string }
+      const resolvedToken = data.token ?? activeToken
+      if (data.user && resolvedToken) {
+        persistSession(resolvedToken, data.user)
+        return data.user
+      }
       if (data.user) {
-        persistSession(token, data.user)
+        setUser(data.user)
         return data.user
       }
       clearSessionState("Invalid session response from server.")
@@ -247,43 +226,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setAuthError("Unable to reach authentication server right now.")
       return userRef.current
     }
-  }, [token, persistSession, clearSessionState])
+  }, [persistSession, clearSessionState])
 
   useEffect(() => {
-    if (token) {
-      setIsLoading(true)
-      void refreshMe().finally(() => setIsLoading(false))
-    } else {
-      setIsLoading(false)
-    }
-  }, [token, refreshMe])
+    setIsLoading(true)
+    void refreshMe().finally(() => setIsLoading(false))
+  }, [refreshMe])
 
-  // Cross-tab synchronization (#30)
+  // Cross-tab synchronization via non-sensitive user marker (#30)
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === TOKEN_STORAGE_KEY || event.key === USER_STORAGE_KEY) {
-        const nextToken = readStoredToken()
-        const nextUser = readStoredUser(nextToken)
-        if (!nextToken || !nextUser) {
+      if (event.key === USER_STORAGE_KEY) {
+        const nextUser = readStoredUser()
+        if (!nextUser) {
           currentUserIdRef.current = null
+          setMemoryToken(null)
           setToken(null)
           setUser(null)
         } else {
-          currentUserIdRef.current = nextUser.id
-          setToken(nextToken)
-          setUser(nextUser)
-          setAuthError(null)
+          void refreshMe()
         }
       }
     }
     window.addEventListener("storage", handleStorage)
     return () => window.removeEventListener("storage", handleStorage)
-  }, [])
+  }, [refreshMe])
 
   const login = useCallback(
     async (email: string, password: string): Promise<AuthUser> => {
       const res = await fetch("/api/auth/login", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim(), password }),
       })
@@ -315,6 +288,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (payload: RegisterPayload): Promise<RegisterResult> => {
       const res = await fetch("/api/auth/register", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ...payload,
@@ -361,12 +335,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const changePassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<void> => {
-      if (!token) throw new Error("Not authenticated")
+      const activeToken = tokenRef.current ?? getToken()
+      if (!activeToken && !userRef.current) throw new Error("Not authenticated")
       const res = await fetch("/api/auth/change-password", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
         },
         body: JSON.stringify({ currentPassword, newPassword }),
       })

@@ -87,7 +87,9 @@ export function PublicJobPage() {
         setJob(data.job)
         document.title = `${data.job.title} · ${data.job.organization.name} · MakersCorner`
 
-        const listRes = await fetch("/api/jobs?limit=50")
+        // Force the anonymous listing: otherwise a signed-in employer only
+        // sees their own postings as "similar jobs".
+        const listRes = await fetch("/api/jobs?limit=50&scope=public")
         if (!listRes.ok) return
         const listData = (await listRes.json()) as { jobs?: PublicJob[] }
         const others = (listData.jobs ?? []).filter((item) => item.id !== data.job.id)
@@ -120,9 +122,13 @@ export function PublicJobPage() {
   }
 
   const applyTarget = !isAuthenticated
-    ? "/?register=candidate"
+    ? job
+      ? `/apply/${job.id}`
+      : "/?register=candidate"
     : user?.role === "CANDIDATE"
-      ? "/candidate/jobs"
+      ? job
+        ? `/apply/${job.id}`
+        : "/candidate/jobs"
       : "/employer/jobs"
 
   return (

@@ -2,8 +2,8 @@ import crypto from "crypto";
 import { Router, type Request, type Response } from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
+import type { Prisma } from "@prisma/client";
 import prisma from "../lib/prisma";
-import { computeMatchScore } from "../lib/matching";
 import { handleRouteError, resolveActorId } from "../lib/routeHelpers";
 import { isAllowedStage, TERMINAL_STAGES } from "../lib/stages";
 import { requireAuth, requireRole } from "../middleware/auth";
@@ -12,6 +12,7 @@ import {
   generateCandidateQA,
   getEffectiveAISettings,
 } from "../services/aiProvider";
+import { scoreCandidateForJob } from "../services/intelligenceEngine";
 import { compressCandidateProfile } from "../services/ollamaOptimizer";
 import { searchCandidatesRAG, findSimilarCandidates } from "../services/ragSearch";
 
@@ -67,9 +68,18 @@ const updateStageSchema = z.object({
 });
 
 const addNoteSchema = z.object({
-  note: z.string().min(1, "Note text is required"),
+  note: z.string().min(1, "Note text is required").max(5000, "Note is too long"),
   applicationId: z.string().optional(),
 });
+
+class NoOpeningsError extends Error {
+  constructor() {
+    super("This requisition has no remaining openings");
+    this.name = "NoOpeningsError";
+  }
+}
+
+const HIRED_STAGES = new Set(["Hired", "Joined"]);
 
 function formatSelfProfile(
   user: { id: string; email: string; fullName: string },
@@ -217,7 +227,7 @@ router.patch(
             phone: data.phone?.trim() ?? "",
             workStatus: data.workStatus?.trim() ?? "",
             city: nextCity?.trim() ?? "",
-            noticePeriod: nextNotice?.trim() ?? "30 days",
+            noticePeriod: nextNotice?.trim() ?? "",
             currentCtc: data.currentCtc?.trim() ?? "",
             expectedCtc: nextExpectedCtc?.trim() ?? "",
             summary: data.summary?.trim() ?? "",
@@ -257,20 +267,38 @@ router.patch(
         });
 
         // Skills drive the match score, so stored applications must be
-        // rescored when the candidate edits them (#24).
+        // rescored when the candidate edits them. Use the same weighted
+        // scorer as the rest of the pipeline: the old skills-only score
+        // replaced the real one and left aiDecision/scoreBreakdown stale.
         if (cleanSkills !== undefined) {
           const applications = await tx.application.findMany({
             where: { candidateId: profile.id },
-            select: { id: true, job: { select: { skills: true } } },
+            include: { job: true },
           });
           for (const application of applications) {
-            const nextScore = computeMatchScore(
-              cleanSkills,
-              application.job.skills,
+            const orgConfig = await tx.algorithmConfig.findFirst({
+              where: { organizationId: application.job.organizationId },
+            });
+            const orgHistoryCount = await tx.application.count({
+              where: {
+                stage: { in: ["Hired", "Joined"] },
+                job: { organizationId: application.job.organizationId },
+              },
+            });
+            const breakdown = scoreCandidateForJob(
+              profile,
+              application.job,
+              orgConfig,
+              [],
+              orgHistoryCount,
             );
             await tx.application.update({
               where: { id: application.id },
-              data: { matchScore: nextScore },
+              data: {
+                matchScore: breakdown.score,
+                aiDecision: breakdown.aiDecision,
+                scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
+              },
             });
           }
         }
@@ -312,9 +340,18 @@ router.get(
       const where = isSuperAdmin
         ? undefined
         : {
-            applications: {
-              some: { job: { organizationId: orgId! } },
-            },
+            OR: [
+              {
+                applications: {
+                  some: { job: { organizationId: orgId! } },
+                },
+              },
+              {
+                messageThreads: {
+                  some: { organizationId: orgId! },
+                },
+              },
+            ],
           };
 
       const [candidates, total] = await Promise.all([
@@ -392,6 +429,34 @@ router.post(
           return;
         }
         if (existingUser.candidateProfile) {
+          const callerOrgId = req.user!.organizationId;
+          const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+          if (!isSuperAdmin && callerOrgId) {
+            const [hasApp, hasThread] = await Promise.all([
+              prisma.application.findFirst({
+                where: {
+                  candidateId: existingUser.candidateProfile.id,
+                  job: { organizationId: callerOrgId },
+                },
+                select: { id: true },
+              }),
+              prisma.messageThread.findUnique({
+                where: {
+                  candidateId_organizationId: {
+                    candidateId: existingUser.candidateProfile.id,
+                    organizationId: callerOrgId,
+                  },
+                },
+                select: { id: true },
+              }),
+            ]);
+            if (!hasApp && !hasThread) {
+              res.status(409).json({
+                error: "A candidate account with this email already exists",
+              });
+              return;
+            }
+          }
           res.status(200).json({ candidate: existingUser.candidateProfile });
           return;
         }
@@ -412,17 +477,15 @@ router.post(
             },
           }));
 
-        return tx.candidateProfile.create({
+        const createdProfile = await tx.candidateProfile.create({
           data: {
             userId: user.id,
-            headline:
-              data.headline?.trim() ||
-              data.role?.trim() ||
-              "Open to opportunities",
+            // Untouched fields stay empty: no invented headline, city, or
+            // notice period.
+            headline: data.headline?.trim() || data.role?.trim() || "",
             phone: data.phone?.trim() || "",
-            city: data.city?.trim() || "Bengaluru",
-            noticePeriod:
-              data.noticePeriod?.trim() || data.notice?.trim() || "30 days",
+            city: data.city?.trim() || "",
+            noticePeriod: data.noticePeriod?.trim() || data.notice?.trim() || "",
             currentCtc: data.currentCtc?.trim() || "",
             expectedCtc: data.expectedCtc?.trim() || "",
             summary: data.summary?.trim() || "",
@@ -443,9 +506,39 @@ router.post(
             user: { select: { id: true, fullName: true, email: true } },
           },
         });
+
+        // Link newly added candidate to the caller's organization talent pool
+        // so GET /api/candidates returns them immediately after creation.
+        if (req.user!.organizationId) {
+          await tx.messageThread.upsert({
+            where: {
+              candidateId_organizationId: {
+                candidateId: createdProfile.id,
+                organizationId: req.user!.organizationId,
+              },
+            },
+            update: {},
+            create: {
+              candidateId: createdProfile.id,
+              organizationId: req.user!.organizationId,
+              channel: "Talent Pool",
+            },
+          });
+        }
+
+        return createdProfile;
       });
 
-      res.status(201).json({ candidate });
+      // The account was created with a random password nobody knows yet.
+      // Return it once so the recruiter can share an invite instead of
+      // handing out an account that can never be signed into.
+      res.status(201).json({
+        candidate,
+        temporaryPassword: existingUser ? undefined : randomPassword,
+        note: existingUser
+          ? undefined
+          : "Share this one-time password with the candidate and ask them to change it after signing in.",
+      });
     } catch (err) {
       handleRouteError(res, err, "candidates/create");
     }
@@ -529,6 +622,49 @@ router.patch(
           data: { stage },
         });
 
+        // Hiring through the CRM must consume a requisition seat exactly like
+        // the pipeline endpoint does; otherwise the two paths disagree.
+        const wasHired = HIRED_STAGES.has(targetApplication.stage);
+        const isHired = HIRED_STAGES.has(stage);
+        if (wasHired !== isHired) {
+          const job = await tx.job.findUnique({
+            where: { id: record.jobId },
+            select: { openings: true, title: true },
+          });
+          if (job) {
+            if (isHired && job.openings <= 0) {
+              throw new NoOpeningsError();
+            }
+            const remaining = isHired ? job.openings - 1 : job.openings + 1;
+            await tx.job.update({
+              where: { id: record.jobId },
+              data: {
+                openings: remaining,
+                ...(isHired && remaining === 0
+                  ? { status: "CLOSED" }
+                  : !isHired && job.openings === 0
+                    ? { status: "ACTIVE" }
+                    : {}),
+              },
+            });
+            await tx.auditLog.create({
+              data: {
+                actorId,
+                action: "JOB_OPENINGS_UPDATED",
+                targetType: "Job",
+                targetId: record.jobId,
+                metadata: {
+                  title: job.title,
+                  openings: remaining,
+                  reason: isHired ? "CANDIDATE_HIRED" : "HIRE_REVERTED",
+                  applicationId: record.id,
+                  actorEmail: req.user?.email ?? null,
+                },
+              },
+            });
+          }
+        }
+
         await tx.auditLog.create({
           data: {
             actorId,
@@ -553,6 +689,10 @@ router.patch(
         updatedApplication: updated,
       });
     } catch (err) {
+      if (err instanceof NoOpeningsError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       handleRouteError(res, err, "candidates/update-stage");
     }
   },
@@ -660,7 +800,14 @@ router.post(
   requireRole("RECRUITER", "HIRING_MANAGER", "INTERVIEWER", "COMPANY_ADMIN", "SUPER_ADMIN"),
   async (req: Request, res: Response) => {
     const q = typeof req.body?.query === "string" ? req.body.query.trim() : "";
-    const limit = Number(req.body?.limit || 20);
+    if (q.length < 2) {
+      res.status(400).json({ error: "Search query is too short" });
+      return;
+    }
+    const requested = Number(req.body?.limit ?? 20);
+    const limit = Number.isFinite(requested)
+      ? Math.min(50, Math.max(1, Math.trunc(requested)))
+      : 20;
     try {
       const results = await searchCandidatesRAG({
         query: q,

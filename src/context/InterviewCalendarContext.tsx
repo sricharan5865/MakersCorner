@@ -82,17 +82,7 @@ export interface InterviewFeedback {
 }
 
 const STORAGE_KEY = "tn-interview-calendar-v1"
-const AUTH_TOKEN_KEY = "tn-auth-token"
-
-function getAuthToken(): string | null {
-  try {
-    const token = localStorage.getItem(AUTH_TOKEN_KEY)
-    if (!token || token.startsWith("demo-local-")) return null
-    return token
-  } catch {
-    return null
-  }
-}
+import { getToken as getAuthToken } from "../lib/authToken"
 
 interface ApiResult<T> {
   data: T | null
@@ -108,6 +98,7 @@ async function apiRequest<T>(
   try {
     const res = await fetch(path, {
       ...options,
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
@@ -575,7 +566,9 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     reschedulePatch,
   ) => {
     const target = events.find((e) => e.id === id)
-    if ((status === "Cancelled" || status === "Pending Reschedule") && target?.slotId) {
+    // The server only frees a slot on Cancelled. Treating a reschedule request
+    // as a release made the UI show a bookable slot the server still holds.
+    if (status === "Cancelled" && target?.slotId) {
       releaseSlot(target.slotId)
     }
     setEvents((prev) =>
@@ -611,7 +604,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     }).then((res) => {
       if (res.error && target) {
         setEvents((prev) => prev.map((e) => (e.id === id ? target : e)))
-        if ((status === "Cancelled" || status === "Pending Reschedule") && target.slotId) {
+        if (status === "Cancelled" && target.slotId) {
           void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then((sync) => {
             if (Array.isArray(sync.data?.availabilities)) {
               setAvailabilities(sync.data.availabilities.map(toAvailability))

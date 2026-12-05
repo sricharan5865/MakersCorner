@@ -8,6 +8,7 @@ import {
   resolveOrganizationId,
 } from "../lib/routeHelpers";
 import {
+  extractRequestToken,
   requireAuth,
   requireRole,
   verifyAuthToken,
@@ -34,7 +35,9 @@ const JOB_TYPE_MAP: Record<string, JobType> = {
 };
 
 const createJobSchema = z.object({
-  title: z.string().min(1, "Job title is required").max(200),
+  // Trim before the length check: `"   "` used to satisfy min(1) and store a
+  // blank title.
+  title: z.string().trim().min(1, "Job title is required").max(200),
   department: z.string().max(120).optional(),
   location: z.string().max(160).optional(),
   workMode: z.string().max(80).optional(),
@@ -116,12 +119,8 @@ const updateStatusSchema = z.object({
 });
 
 async function parseOptionalUser(req: Request): Promise<AuthUserPayload | null> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return null;
-  }
-  const token = authHeader.slice("Bearer ".length).trim();
-  if (!token || token.startsWith("demo-local-")) {
+  const token = extractRequestToken(req);
+  if (!token) {
     return null;
   }
 
@@ -177,7 +176,10 @@ async function parseOptionalUser(req: Request): Promise<AuthUserPayload | null> 
 
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const caller = await parseOptionalUser(req);
+    // `scope=public` forces the anonymous view, so public pages never inherit
+    // an employer's org-scoped listing just because a session cookie exists.
+    const publicScope = req.query.scope === "public";
+    const caller = publicScope ? null : await parseOptionalUser(req);
     const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
     const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit ?? "50"), 10) || 50));
     const skip = (page - 1) * limit;
@@ -185,6 +187,9 @@ router.get("/", async (req: Request, res: Response) => {
     let whereClause: Record<string, unknown> = {
       status: JobStatus.ACTIVE,
       organization: { status: { in: ["ACTIVE", "TRIAL"] } },
+      // A job whose deadline has passed is no longer open, even if nobody
+      // flipped its status.
+      OR: [{ applicationDeadline: null }, { applicationDeadline: { gt: new Date() } }],
     };
     if (caller?.role === "SUPER_ADMIN") {
       whereClause = {};
@@ -193,8 +198,26 @@ router.get("/", async (req: Request, res: Response) => {
       caller.role !== "CANDIDATE" &&
       caller.organizationId
     ) {
-      // Scope employer job listing to their own organization's jobs (#8)
+      // Scope employer job listing to their own organization's jobs.
       whereClause = { organizationId: caller.organizationId };
+    }
+
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (q) {
+      whereClause = {
+        AND: [
+          whereClause,
+          {
+            OR: [
+              { title: { contains: q, mode: "insensitive" } },
+              { description: { contains: q, mode: "insensitive" } },
+              { department: { contains: q, mode: "insensitive" } },
+              { location: { contains: q, mode: "insensitive" } },
+              { workMode: { contains: q, mode: "insensitive" } },
+            ],
+          },
+        ],
+      };
     }
 
     const [jobs, total] = await Promise.all([
@@ -225,7 +248,7 @@ router.get("/", async (req: Request, res: Response) => {
     );
 
     res.status(200).json({
-      jobs: jobs.map((job) => ({
+      jobs: jobs.map(({ jobEmbedding: _embedding, ...job }) => ({
         ...job,
         shortlistedCount: shortlistMap.get(job.id) ?? 0,
       })),
@@ -239,7 +262,7 @@ router.get("/", async (req: Request, res: Response) => {
 });
 
 const generateJobSchema = z.object({
-  title: z.string().min(1, "Job title or prompt is required").max(200),
+  title: z.string().trim().min(1, "Job title or prompt is required").max(200),
   department: z.string().max(120).optional(),
   experience: z.string().max(120).optional(),
   location: z.string().max(160).optional(),
@@ -304,9 +327,13 @@ router.post(
 
       const json = aiRes.text ? extractJsonObjectFromText(aiRes.text) : null;
       if (!json || typeof json.description !== "string" || !json.description.trim()) {
+        // Upstream error bodies can include account details; log them and
+        // return a stable message.
+        if (aiRes.error) {
+          console.error("[jobs/generate] Provider failure:", aiRes.error);
+        }
         res.status(503).json({
           error:
-            aiRes.error ||
             "No AI provider is configured or able to generate a job description. Connect a provider in Settings -> AI Provider.",
           attempted: aiRes.attempted ?? [],
         });
@@ -559,7 +586,27 @@ router.patch(
           });
           return;
         }
+        // PATCH used to bypass the lifecycle guard that /status enforces.
+        if (!canTransitionJob(existing.status, candidateStatus)) {
+          res.status(400).json({
+            error: `A job in ${existing.status} cannot move to ${candidateStatus}.`,
+          });
+          return;
+        }
         mappedStatus = candidateStatus;
+      }
+
+      // Openings cannot drop below the people already hired for the role.
+      if (data.openings !== undefined) {
+        const hiredCount = await prisma.application.count({
+          where: { jobId: existing.id, stage: { in: ["Hired", "Joined"] } },
+        });
+        if (data.openings < Math.max(1, hiredCount)) {
+          res.status(400).json({
+            error: `Openings cannot be lower than the ${hiredCount} candidate(s) already hired`,
+          });
+          return;
+        }
       }
 
       const salaryText =
@@ -592,6 +639,11 @@ router.patch(
           const d = new Date(data.applicationDeadline);
           if (Number.isNaN(d.getTime())) {
             res.status(400).json({ error: "Invalid applicationDeadline date" });
+            return;
+          }
+          // Creating a job required a future deadline; updating it did not.
+          if (d.getTime() <= Date.now()) {
+            res.status(400).json({ error: "applicationDeadline must be a future date" });
             return;
           }
           deadlineDate = d;
@@ -824,7 +876,9 @@ router.get("/:id", async (req: Request, res: Response) => {
       name: job.organization.name,
       industry: job.organization.industry,
     };
-    res.status(200).json({ job: { ...job, organization } });
+    // Embeddings are internal ranking data and must not be shipped to clients.
+    const { jobEmbedding: _embedding, ...publicJob } = job;
+    res.status(200).json({ job: { ...publicJob, organization } });
   } catch (err) {
     handleRouteError(res, err, "jobs/detail");
   }

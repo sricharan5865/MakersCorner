@@ -266,6 +266,9 @@ router.get("/rank-candidates/:jobId", async (req, res) => {
       getOrgHistoryCount(job.organizationId),
       prisma.application.findMany({
         where: { jobId: job.id },
+        // Ranking loads resumes and embeddings per candidate in memory.
+        // Unbounded, one popular job is enough to exhaust the process.
+        take: 500,
         include: {
           candidate: {
             include: {

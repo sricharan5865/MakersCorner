@@ -20,6 +20,102 @@ interface JwtTokenClaims {
   orgId?: string | null;
   ver: number;
   jti: string;
+  iat?: number;
+  exp?: number;
+}
+
+/**
+ * Per-session revocation. `tokenVersion` can only invalidate every device at
+ * once, so signing out on one device used to sign the user out everywhere.
+ * A revoked jti is dropped from memory once its own token expires.
+ */
+const revokedSessions = new Map<string, number>();
+
+export function revokeToken(jti: string | undefined, expSeconds?: number): void {
+  if (!jti) return;
+  const expiresAt = expSeconds ? expSeconds * 1000 : Date.now() + 7 * 24 * 60 * 60 * 1000;
+  revokedSessions.set(jti, expiresAt);
+}
+
+function isTokenRevoked(jti: string | undefined): boolean {
+  if (!jti) return false;
+  const expiresAt = revokedSessions.get(jti);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= Date.now()) {
+    revokedSessions.delete(jti);
+    return false;
+  }
+  return true;
+}
+
+export const SESSION_COOKIE_NAME = "tn_session";
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+/** Extracts the JWT from the httpOnly session cookie first, then Authorization header. */
+export function extractRequestToken(req: Request): string | null {
+  const cookieToken = parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME);
+  if (cookieToken && !cookieToken.startsWith("demo-local-")) {
+    return cookieToken;
+  }
+  const header = req.headers.authorization;
+  if (!header?.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  if (!token || token.startsWith("demo-local-")) return null;
+  return token;
+}
+
+export function setSessionCookie(res: Response, req: Request, token: string): void {
+  const isHttps =
+    process.env.NODE_ENV === "production" ||
+    req.secure ||
+    req.headers["x-forwarded-proto"] === "https";
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: "strict",
+    maxAge: 7 * 24 * 3600 * 1000,
+    path: "/",
+  });
+}
+
+export function clearSessionCookie(res: Response, req: Request): void {
+  const isHttps =
+    process.env.NODE_ENV === "production" ||
+    req.secure ||
+    req.headers["x-forwarded-proto"] === "https";
+  res.clearCookie(SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: "strict",
+    path: "/",
+  });
+}
+
+/** Reads the claims of the session token on a request, or null when unusable. */
+export function getBearerClaims(req: Request): JwtTokenClaims | null {
+  const token = extractRequestToken(req);
+  if (!token) return null;
+  try {
+    return verifyAuthToken(token);
+  } catch {
+    return null;
+  }
 }
 
 declare global {
@@ -71,15 +167,9 @@ export function verifyAuthToken(token: string): JwtTokenClaims {
 }
 
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    res.status(401).json({ error: "Missing or invalid authorization header" });
-    return;
-  }
-
-  const token = authHeader.slice("Bearer ".length).trim();
-  if (!token || token.startsWith("demo-local-")) {
-    res.status(401).json({ error: "Missing or invalid bearer token" });
+  const token = extractRequestToken(req);
+  if (!token) {
+    res.status(401).json({ error: "Missing or invalid authorization token" });
     return;
   }
 
@@ -116,6 +206,11 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     }
 
     if (typeof decoded.ver !== "number" || decoded.ver !== dbUser.tokenVersion) {
+      res.status(401).json({ error: "Session has been revoked. Please sign in again." });
+      return;
+    }
+
+    if (isTokenRevoked(decoded.jti)) {
       res.status(401).json({ error: "Session has been revoked. Please sign in again." });
       return;
     }

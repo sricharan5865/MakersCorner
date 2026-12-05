@@ -17,14 +17,22 @@ let cachedKey: Buffer | null = null;
 function getKey(): Buffer {
   if (cachedKey) return cachedKey;
 
-  const material =
-    process.env.SECRET_ENCRYPTION_KEY?.trim() ||
-    process.env.JWT_SECRET?.trim() ||
-    "";
+  const dedicated = process.env.SECRET_ENCRYPTION_KEY?.trim();
+  const material = dedicated || process.env.JWT_SECRET?.trim() || "";
 
   if (material.length < 16) {
     throw new Error(
       "SECRET_ENCRYPTION_KEY (or JWT_SECRET) must be set to at least 16 characters to store credentials",
+    );
+  }
+
+  if (!dedicated) {
+    // Deriving the credential key from JWT_SECRET ties storage to auth: any
+    // token-secret rotation silently makes every stored provider key decrypt
+    // to "". Warn loudly so operators set a dedicated key before that happens.
+    console.warn(
+      "[secrets] SECRET_ENCRYPTION_KEY is not set; provider credentials are encrypted with " +
+        "a key derived from JWT_SECRET. Rotating JWT_SECRET will make stored API keys unusable.",
     );
   }
 

@@ -21,6 +21,13 @@ const publicWriteLimiter = createRateLimiter({
   keyGenerator: (req) => `public:write:${getClientIp(req)}`,
 });
 
+const statusLookupLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  max: 30,
+  message: "Too many tracking lookups. Please try again later.",
+  keyGenerator: (req) => `public:status:${getClientIp(req)}`,
+});
+
 const PUBLIC_ORG_STATUSES: OrgStatus[] = [OrgStatus.ACTIVE, OrgStatus.TRIAL];
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -261,11 +268,32 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
       return;
     }
 
+    // The authenticated apply route enforces these; the public one did not, so
+    // a guest could apply to a closed or filled requisition.
+    if (job.openings <= 0) {
+      res.status(400).json({ error: "This job has no remaining openings" });
+      return;
+    }
+    if (job.applicationDeadline && job.applicationDeadline.getTime() < Date.now()) {
+      res.status(400).json({ error: "The application deadline for this job has passed" });
+      return;
+    }
+
     // Upsert User + CandidateProfile for guest applicant
     let user = await prisma.user.findUnique({
       where: { email: normalizedEmail },
       include: { candidateProfile: true },
     });
+
+    // A recruiter or admin must not be silently turned into a candidate by
+    // applying to a public job.
+    if (user && user.role !== "CANDIDATE") {
+      res.status(409).json({
+        error:
+          "This email belongs to a staff account. Please apply with a personal email address.",
+      });
+      return;
+    }
 
     if (!user) {
       const randomPasswordHash = await bcrypt.hash(
@@ -281,7 +309,8 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
           candidateProfile: {
             create: {
               phone: phone || "",
-              city: city || "Bengaluru",
+              // Never invent a city for a guest applicant.
+              city: city || "",
               skills: normalizedSkills,
             },
           },
@@ -293,7 +322,7 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
         data: {
           userId: user.id,
           phone: phone || "",
-          city: city || "Bengaluru",
+          city: city || "",
           skills: normalizedSkills,
         },
       });
@@ -314,7 +343,7 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
           where: { id: existingProfile.id },
           data: {
             phone: existingProfile.phone || phone || "",
-            city: existingProfile.city || city || "Bengaluru",
+            city: existingProfile.city || city || "",
             skills: mergedSkills,
           },
         });
@@ -448,7 +477,7 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
   }
 });
 
-router.get("/status/:trackingId", async (req: Request, res: Response) => {
+router.get("/status/:trackingId", statusLookupLimiter, async (req: Request, res: Response) => {
   try {
     const trackingId = String(req.params.trackingId).trim().toUpperCase();
     if (!trackingId) {

@@ -46,6 +46,7 @@ import {
 } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
 import { useAppState } from "../context/AppStateContext"
+import { getToken } from "../lib/authToken"
 import {
   useInterviewCalendar,
   type InterviewEvent,
@@ -346,6 +347,9 @@ export function JobsPage() {
   const [selectedResponseIds, setSelectedResponseIds] = useState<string[]>([])
   const [contactCandidateModal, setContactCandidateModal] = useState<any | null>(null)
   const [contactChannel, setContactChannel] = useState<"whatsapp" | "email">("whatsapp")
+  const [contactMessageText, setContactMessageText] = useState("")
+  const [contactSending, setContactSending] = useState(false)
+  const [bulkNviteSending, setBulkNviteSending] = useState(false)
 
   const allJobsList = jobsList.map((j) => ({
     id: j.id,
@@ -388,20 +392,31 @@ export function JobsPage() {
 
   useEffect(() => {
     setCandidateResponses(
-      candidatesList.map((c) => ({
-        id: c.id,
-        candidateName: c.name,
-        jobTitle: c.role,
-        appliedDate: "Recent",
-        exp: c.exp,
-        ctc: `${c.currentCtc || "—"} → ${c.expectedCtc || "—"}`,
-        status: c.stage || "Applied",
-        viewStatus: "Active",
-        match: c.match,
-        notice: c.notice,
-        resume: c.resumeFile || "Resume.pdf",
-        location: c.city,
-      })),
+      candidatesList.map((c) => {
+        const stage = c.stage || "Applied"
+        const viewStatus =
+          stage === "Applied"
+            ? c.notes.length === 0
+              ? "Not viewed"
+              : "New"
+            : stage === "Under review" || stage === "Assessment" || stage === "Interview"
+              ? "Action pending"
+              : "Active"
+        return {
+          id: c.id,
+          candidateName: c.name,
+          jobTitle: c.role,
+          appliedDate: "Recent",
+          exp: c.exp,
+          ctc: `${c.currentCtc || "—"} → ${c.expectedCtc || "—"}`,
+          status: stage,
+          viewStatus,
+          match: c.match,
+          notice: c.notice,
+          resume: c.resumeFile || "Resume.pdf",
+          location: c.city,
+        }
+      }),
     )
   }, [candidatesList])
 
@@ -428,9 +443,9 @@ export function JobsPage() {
       return false
     }
     if (responseTab === "shortlisted" && resp.status !== "Shortlisted") return false
-    if (responseTab === "maybe" && resp.status !== "Maybe") return false
+    if (responseTab === "maybe" && resp.status !== "Under review" && resp.status !== "Assessment") return false
     if (responseTab === "rejected" && resp.status !== "Rejected") return false
-    if (responseFilter === "new" && resp.viewStatus !== "New") return false
+    if (responseFilter === "new" && resp.viewStatus !== "New" && resp.viewStatus !== "Not viewed") return false
     if (responseFilter === "not_viewed" && resp.viewStatus !== "Not viewed") return false
     if (responseFilter === "action_pending" && resp.viewStatus !== "Action pending") return false
     return true
@@ -459,6 +474,93 @@ export function JobsPage() {
     )
     setToast(`Updated ${selectedResponseIds.length} candidate responses to "${bulkStatus}"`)
     setSelectedResponseIds([])
+  }
+
+  const handleBulkNvite = async () => {
+    if (selectedResponseIds.length === 0 || bulkNviteSending) return
+    const targets = candidateResponses.filter(
+      (r) => selectedResponseIds.includes(r.id) && !r.id.startsWith("cand-"),
+    )
+    if (targets.length === 0) {
+      setToast("Select saved server candidates to dispatch NVites.")
+      return
+    }
+    setBulkNviteSending(true)
+    const token = getToken()
+    let sent = 0
+    for (const target of targets) {
+      try {
+        const res = await fetch("/api/messages/nvite", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            candidateId: target.id,
+            subject: `NVite: ${target.jobTitle} at ${user?.organizationName || "our team"}`,
+            body: `Hi ${target.candidateName}, we reviewed your profile for ${target.jobTitle} and would like to invite you to the next step.`,
+            channel: "ALL",
+            requestType: "NVITE",
+          }),
+        })
+        if (res.ok) sent += 1
+      } catch {
+        // continue remaining candidates
+      }
+    }
+    setBulkNviteSending(false)
+    setSelectedResponseIds([])
+    setToast(`Dispatched ${sent} of ${targets.length} NVite invitation(s).`)
+  }
+
+  const openContactModal = (resp: any) => {
+    setContactCandidateModal(resp)
+    setContactMessageText(
+      `Hi ${resp.candidateName}, thanks for applying for the ${resp.jobTitle} position at ${user?.organizationName || "our team"}. We are impressed by your background (${resp.exp} exp) and would love to schedule a preliminary discussion.`,
+    )
+  }
+
+  const handleSendContactMessage = async () => {
+    if (!contactCandidateModal || contactSending) return
+    const body = contactMessageText.trim()
+    if (!body) return
+    if (String(contactCandidateModal.id).startsWith("cand-")) {
+      setToast("Cannot message unsaved local candidate.")
+      return
+    }
+    setContactSending(true)
+    try {
+      const token = getToken()
+      const res = await fetch("/api/messages/nvite", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          candidateId: contactCandidateModal.id,
+          subject: `Update regarding ${contactCandidateModal.jobTitle}`,
+          body,
+          channel: contactChannel === "whatsapp" ? "WHATSAPP" : "EMAIL",
+          requestType: "SHORTLIST_RESPONSE",
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setToast(payload.error || "Unable to send message")
+        return
+      }
+      const cName = contactCandidateModal.candidateName
+      setContactCandidateModal(null)
+      setToast(`Response sent to ${cName} (In-App + ${contactChannel.toUpperCase()}).`)
+    } catch {
+      setToast("Network error while sending message")
+    } finally {
+      setContactSending(false)
+    }
   }
 
   return (
@@ -750,9 +852,10 @@ export function JobsPage() {
                 <Button
                   variant="secondary"
                   className="text-xs h-7"
-                  onClick={() => setToast(`Sent bulk NVite to ${selectedResponseIds.length} candidates`)}
+                  disabled={bulkNviteSending}
+                  onClick={handleBulkNvite}
                 >
-                  <Send size={13} /> Send NVite
+                  <Send size={13} /> {bulkNviteSending ? "Sending…" : "Send NVite"}
                 </Button>
               </div>
             )}
@@ -765,7 +868,7 @@ export function JobsPage() {
               {[
                 { id: "all", label: "All responses", count: candidateResponses.length },
                 { id: "shortlisted", label: "Shortlisted", count: candidateResponses.filter((r) => r.status === "Shortlisted").length, tone: "green" },
-                { id: "maybe", label: "Maybe", count: candidateResponses.filter((r) => r.status === "Maybe").length, tone: "amber" },
+                { id: "maybe", label: "Under review", count: candidateResponses.filter((r) => r.status === "Under review" || r.status === "Assessment").length, tone: "amber" },
                 { id: "rejected", label: "Rejected", count: candidateResponses.filter((r) => r.status === "Rejected").length, tone: "red" },
               ].map((tab) => (
                 <button
@@ -852,20 +955,22 @@ export function JobsPage() {
                       onChange={(e) => updateCandidateStatus(resp.id, e.target.value)}
                       className="h-8 text-xs bg-white font-medium w-40"
                     >
-                      <option>Contacted</option>
-                      <option>Shortlisted</option>
-                      <option>Interview Scheduled</option>
-                      <option>Offer Released</option>
-                      <option>Rejected</option>
-                      <option>On Hold</option>
-                      <option>Joined</option>
+                      <option value="Applied">Applied</option>
+                      <option value="Under review">Under review</option>
+                      <option value="Shortlisted">Shortlisted</option>
+                      <option value="Assessment">Assessment</option>
+                      <option value="Interview">Interview</option>
+                      <option value="Offer Released">Offer Released</option>
+                      <option value="Hired">Hired</option>
+                      <option value="Joined">Joined</option>
+                      <option value="Rejected">Rejected</option>
                     </Select>
                   </div>
 
                   {/* Contact Button */}
                   <Button
                     className="h-8 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-                    onClick={() => setContactCandidateModal(resp)}
+                    onClick={() => openContactModal(resp)}
                   >
                     <MessageSquare size={13} /> Contact
                   </Button>
@@ -887,14 +992,8 @@ export function JobsPage() {
               <Button variant="secondary" onClick={() => setContactCandidateModal(null)}>
                 Cancel
               </Button>
-              <Button
-                onClick={() => {
-                  const cName = contactCandidateModal.candidateName
-                  setContactCandidateModal(null)
-                  setToast(`Contact invitation dispatched to ${cName} via ${contactChannel.toUpperCase()}!`)
-                }}
-              >
-                <Send size={14} /> Send Message
+              <Button disabled={contactSending || !contactMessageText.trim()} onClick={handleSendContactMessage}>
+                <Send size={14} /> {contactSending ? "Sending…" : "Send Message"}
               </Button>
             </>
           }
@@ -939,8 +1038,8 @@ export function JobsPage() {
             <div>
               <span className="font-bold text-gray-800 block mb-1">Message Preview</span>
               <textarea
-                key={`${contactCandidateModal.id}-${user?.organizationName || "org"}`}
-                defaultValue={`Hi ${contactCandidateModal.candidateName}, thanks for applying for the ${contactCandidateModal.jobTitle} position at ${user?.organizationName || "our team"}. We are impressed by your background (${contactCandidateModal.exp} exp) and would love to schedule a preliminary discussion.`}
+                value={contactMessageText}
+                onChange={(e) => setContactMessageText(e.target.value)}
                 className="w-full text-xs p-2.5 bg-gray-50 border border-gray-200 rounded-lg h-24 outline-none focus:ring-1 focus:ring-blue-500"
               />
             </div>
@@ -2286,7 +2385,10 @@ export function CandidateProfilePage() {
           </span>
         </div>
         <div className="profile-actions">
-          <Button variant="secondary" onClick={() => navigate("/employer/communication")}>
+          <Button
+            variant="secondary"
+            onClick={() => navigate(`/employer/communication?candidateId=${encodeURIComponent(c.id)}`)}
+          >
             <MessageCircle /> Message
           </Button>
           <Button
@@ -2994,34 +3096,156 @@ export function PipelinePage() {
   )
 }
 
+interface ServerMessageItem {
+  id: string
+  senderRole: string
+  body: string
+  createdAt: string
+}
+
+interface ServerThreadSummary {
+  id: string
+  candidateId: string
+  candidateName: string
+  candidateHeadline?: string
+  channel: string
+  updatedAt: string
+  messageCount: number
+  lastMessage: ServerMessageItem | null
+}
+
 export function CommunicationPage() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const requestedCandidateId = searchParams.get("candidateId")
+  const { user } = useAuth()
   const { candidatesList } = useAppState()
-  const [active, setActive] = useState(0)
+  const [selectedCandidateId, setSelectedCandidateId] = useState<string>(requestedCandidateId || "")
   const [tab, setTab] = useState<"all" | "unread" | "automated">("all")
   const [search, setSearch] = useState("")
   const [message, setMessage] = useState("")
-  const [sentByChat, setSentByChat] = useState<Record<string, string[]>>({})
+  const [deliverVia, setDeliverVia] = useState<"IN_APP" | "EMAIL" | "WHATSAPP">("IN_APP")
+  const [serverThreads, setServerThreads] = useState<ServerThreadSummary[]>([])
+  const [messagesByCandidate, setMessagesByCandidate] = useState<Record<string, ServerMessageItem[]>>({})
+  const [loadingThread, setLoadingThread] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [sendError, setSendError] = useState("")
   const [autoPaused, setAutoPaused] = useState<Record<string, boolean>>({})
 
-  const chats = candidatesList.map((c) => ({
-    id: c.id,
-    name: c.name,
-    role: c.role,
-    stage: c.stage,
-    lastMsg: c.notes[0] || `Stage: ${c.stage}`,
-    time: "Live",
-    unread: false,
-    automated: false,
-  }))
+  useEffect(() => {
+    let cancelled = false
+    const token = getToken()
+    fetch("/api/messages/threads/me", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.threads)) {
+          setServerThreads(data.threads)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
-  if (chats.length === 0) {
+  const threadMap = new Map(serverThreads.map((t) => [t.candidateId, t]))
+  const chatMap = new Map<
+    string,
+    {
+      id: string
+      name: string
+      role: string
+      stage: string
+      lastMsg: string
+      time: string
+      unread: boolean
+      automated: boolean
+      channel: string
+    }
+  >()
+
+  for (const t of serverThreads) {
+    chatMap.set(t.candidateId, {
+      id: t.candidateId,
+      name: t.candidateName,
+      role: t.candidateHeadline || "Candidate",
+      stage: "Active Thread",
+      lastMsg: t.lastMessage?.body || "Conversation started",
+      time: t.lastMessage ? new Date(t.lastMessage.createdAt).toLocaleDateString() : "Live",
+      unread: t.lastMessage?.senderRole === "candidate",
+      automated: false,
+      channel: t.channel || "In-App",
+    })
+  }
+
+  for (const c of candidatesList) {
+    const existing = threadMap.get(c.id)
+    if (!chatMap.has(c.id)) {
+      chatMap.set(c.id, {
+        id: c.id,
+        name: c.name,
+        role: c.role,
+        stage: c.stage,
+        lastMsg: existing?.lastMessage?.body || c.notes[0] || `Stage: ${c.stage}`,
+        time: existing?.lastMessage ? new Date(existing.lastMessage.createdAt).toLocaleDateString() : "Ready",
+        unread: existing?.lastMessage?.senderRole === "candidate",
+        automated: false,
+        channel: existing?.channel || "In-App",
+      })
+    } else {
+      const entry = chatMap.get(c.id)!
+      entry.role = c.role || entry.role
+      entry.stage = c.stage || entry.stage
+    }
+  }
+
+  const chats = Array.from(chatMap.values())
+  const activeChat =
+    chats.find((c) => c.id === selectedCandidateId) ||
+    (requestedCandidateId ? chats.find((c) => c.id === requestedCandidateId) : undefined) ||
+    chats[0]
+
+  useEffect(() => {
+    if (requestedCandidateId && chats.some((c) => c.id === requestedCandidateId)) {
+      setSelectedCandidateId(requestedCandidateId)
+    }
+  }, [requestedCandidateId])
+
+  useEffect(() => {
+    if (!activeChat || activeChat.id.startsWith("cand-")) return
+    let cancelled = false
+    setLoadingThread(true)
+    setSendError("")
+    const token = getToken()
+    fetch(`/api/messages/${encodeURIComponent(activeChat.id)}`, {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.messages)) {
+          setMessagesByCandidate((prev) => ({ ...prev, [activeChat.id]: data.messages }))
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setLoadingThread(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeChat?.id])
+
+  if (chats.length === 0 || !activeChat) {
     return (
       <>
         <PageHeader
           eyebrow="Candidate engagement"
           title="Communication center"
-          description="Manage consented WhatsApp and email conversations in one place."
+          description="Manage consented In-App, WhatsApp, and Email conversations in one place."
         />
         <Card className="p-8">
           <EmptyState
@@ -3044,16 +3268,50 @@ export function CommunicationPage() {
     const qOk = c.name.toLowerCase().includes(search.toLowerCase()) || c.role.toLowerCase().includes(search.toLowerCase())
     return tabOk && qOk
   })
-  const activeChat = chats[active] || chats[0]
-  const threadMessages = sentByChat[activeChat.id] || []
+  const threadMessages = messagesByCandidate[activeChat.id] || []
 
-  const sendCurrentMessage = () => {
-    if (!message.trim()) return
-    setSentByChat((prev) => ({
-      ...prev,
-      [activeChat.id]: [...(prev[activeChat.id] || []), message.trim()],
-    }))
-    setMessage("")
+  const sendCurrentMessage = async () => {
+    const trimmed = message.trim()
+    if (!trimmed || sending) return
+    if (activeChat.id.startsWith("cand-")) {
+      setSendError("This candidate is not saved on the server yet.")
+      return
+    }
+    setSending(true)
+    setSendError("")
+    try {
+      const token = getToken()
+      const res = await fetch("/api/messages", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          candidateId: activeChat.id,
+          body: trimmed,
+          channel: deliverVia === "WHATSAPP" ? "WhatsApp" : deliverVia === "EMAIL" ? "Email" : "In-App",
+          deliverVia,
+        }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setSendError(payload.error || "Unable to send message")
+        return
+      }
+      if (payload.message) {
+        setMessagesByCandidate((prev) => ({
+          ...prev,
+          [activeChat.id]: [...(prev[activeChat.id] || []), payload.message],
+        }))
+      }
+      setMessage("")
+    } catch {
+      setSendError("Network error while sending message")
+    } finally {
+      setSending(false)
+    }
   }
 
   return (
@@ -3061,7 +3319,7 @@ export function CommunicationPage() {
       <PageHeader
         eyebrow="Candidate engagement"
         title="Communication center"
-        description="Manage consented WhatsApp and email conversations in one place."
+        description="Manage consented In-App, WhatsApp, and Email conversations in one place."
       />
       <Card className="chat-shell">
         <aside className="chat-list">
@@ -3085,27 +3343,24 @@ export function CommunicationPage() {
               </Button>
             ))}
           </div>
-          {filteredChats.map((c) => {
-            const idx = chats.findIndex((x) => x.id === c.id)
-            return (
-              <button
-                className={`chat-item ${active === idx ? "active" : ""}`}
-                onClick={() => setActive(idx)}
-                key={c.id}
-              >
-                <Avatar name={c.name} />
-                <span>
-                  <strong>
-                    {c.name}
-                    <small>{c.time}</small>
-                  </strong>
-                  <b>{c.role}</b>
-                  <p>{c.lastMsg}</p>
-                </span>
-                {c.unread && <i />}
-              </button>
-            )
-          })}
+          {filteredChats.map((c) => (
+            <button
+              className={`chat-item ${activeChat.id === c.id ? "active" : ""}`}
+              onClick={() => setSelectedCandidateId(c.id)}
+              key={c.id}
+            >
+              <Avatar name={c.name} />
+              <span>
+                <strong>
+                  {c.name}
+                  <small>{c.time}</small>
+                </strong>
+                <b>{c.role}</b>
+                <p>{c.lastMsg}</p>
+              </span>
+              {c.unread && <i />}
+            </button>
+          ))}
         </aside>
         <section className="conversation">
           <header>
@@ -3113,8 +3368,8 @@ export function CommunicationPage() {
             <div>
               <strong>{activeChat.name}</strong>
               <span>
-                <span className="color-dot green" /> Online ·{" "}
-                <Badge tone="green">WhatsApp consented</Badge>
+                <span className="color-dot green" /> Connected ·{" "}
+                <Badge tone="green">{activeChat.channel}</Badge>
               </span>
             </div>
             <div>
@@ -3124,25 +3379,36 @@ export function CommunicationPage() {
               >
                 <UserCheck /> View candidate
               </Button>
-              <Button variant="ghost" aria-label="More conversation options">
-                <MoreHorizontal />
-              </Button>
             </div>
           </header>
           <div className="messages">
-            {threadMessages.length === 0 && (
+            {loadingThread && threadMessages.length === 0 && (
+              <div className="message inbound">
+                <p>Loading conversation…</p>
+              </div>
+            )}
+            {!loadingThread && threadMessages.length === 0 && (
               <div className="message inbound">
                 <p>{activeChat.lastMsg}</p>
               </div>
             )}
-            {threadMessages.map((m, i) => (
-              <div className="message outbound" key={i}>
-                <p>{m}</p>
-                <small>Just now · Sent</small>
+            {threadMessages.map((m) => (
+              <div
+                className={`message ${m.senderRole === "candidate" ? "inbound" : "outbound"}`}
+                key={m.id}
+              >
+                <p className="whitespace-pre-wrap">{m.body}</p>
+                <small>
+                  {new Date(m.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ·{" "}
+                  {m.senderRole === "candidate" ? "Candidate" : "Recruiter"}
+                </small>
               </div>
             ))}
           </div>
           <footer>
+            {sendError && (
+              <div className="text-xs text-rose-600 font-semibold mb-1.5">{sendError}</div>
+            )}
             <div>
               <Button
                 variant="ghost"
@@ -3159,17 +3425,33 @@ export function CommunicationPage() {
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") sendCurrentMessage()
+                  if (e.key === "Enter") void sendCurrentMessage()
                 }}
                 placeholder="Write a message…"
                 aria-label="Message text"
               />
-              <Button aria-label="Send message" onClick={sendCurrentMessage}>
+              <Button aria-label="Send message" disabled={sending || !message.trim()} onClick={() => void sendCurrentMessage()}>
                 <Send />
               </Button>
             </div>
-            <small>
-              Messages are sent only through consented channels.{" "}
+            <small className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="flex items-center gap-1.5">
+                Channel:
+                {(["IN_APP", "EMAIL", "WHATSAPP"] as const).map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    onClick={() => setDeliverVia(ch)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer ${
+                      deliverVia === ch
+                        ? "bg-blue-600 text-white border-blue-600"
+                        : "bg-white text-gray-600 border-gray-200"
+                    }`}
+                  >
+                    {ch === "IN_APP" ? "In-App" : ch === "EMAIL" ? "Email" : "WhatsApp"}
+                  </button>
+                ))}
+              </span>
               <Button
                 variant="ghost"
                 onClick={() =>
@@ -3188,8 +3470,8 @@ export function CommunicationPage() {
           <div className="channel-card">
             <MessageCircle />
             <span>
-              <strong>WhatsApp</strong>
-              <small>Preferred channel</small>
+              <strong>{activeChat.channel}</strong>
+              <small>Active channel</small>
             </span>
             <Badge tone="green">Consented</Badge>
           </div>
@@ -3227,7 +3509,7 @@ export function CommunicationPage() {
             </div>
             <div>
               <dt>Owner</dt>
-              <dd>Neha Kapoor</dd>
+              <dd>{user?.fullName || "Recruiter"}</dd>
             </div>
           </dl>
         </aside>

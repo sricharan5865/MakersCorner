@@ -8,7 +8,11 @@
     "build": "vite build && node -e \"require('fs').copyFileSync('dist/index.html', 'dist/404.html')\"",
     "preview": "vite preview",
     "deploy": "npm run build && node ./scripts/deploy.js",
-    "format": "oxfmt"
+    "format": "oxfmt",
+    "typecheck": "tsc --noEmit",
+    "typecheck:server": "npm --prefix server run typecheck",
+    "verify": "bash ./scripts/verify.sh",
+    "verify:build": "bash ./scripts/verify.sh --build"
   },
   "dependencies": {
     "lucide-react": "^1.66.0",
