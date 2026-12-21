@@ -30,10 +30,21 @@ interface JwtTokenClaims {
  * A revoked jti is dropped from memory once its own token expires.
  */
 const revokedSessions = new Map<string, number>();
+const MAX_REVOKED_SESSIONS = 10_000;
 
 export function revokeToken(jti: string | undefined, expSeconds?: number): void {
   if (!jti) return;
-  const expiresAt = expSeconds ? expSeconds * 1000 : Date.now() + 7 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  if (revokedSessions.size >= MAX_REVOKED_SESSIONS) {
+    for (const [k, exp] of revokedSessions.entries()) {
+      if (exp <= now) revokedSessions.delete(k);
+    }
+    if (revokedSessions.size >= MAX_REVOKED_SESSIONS) {
+      const oldestKey = revokedSessions.keys().next().value;
+      if (oldestKey !== undefined) revokedSessions.delete(oldestKey);
+    }
+  }
+  const expiresAt = expSeconds ? expSeconds * 1000 : now + 7 * 24 * 60 * 60 * 1000;
   revokedSessions.set(jti, expiresAt);
 }
 
@@ -245,11 +256,11 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   } catch (err) {
     // A missing/weak JWT_SECRET is a server misconfiguration, not a bad token.
     // Reporting it as 401 hides the real problem from operators (#15).
-    if (err instanceof jwt.JsonWebTokenError || err instanceof jwt.NotBeforeError) {
-      res.status(401).json({ error: "Invalid or expired token" });
+    if (err instanceof jwt.TokenExpiredError) {
+      res.status(401).json({ error: "Token has expired" });
       return;
     }
-    if (err instanceof jwt.TokenExpiredError) {
+    if (err instanceof jwt.JsonWebTokenError || err instanceof jwt.NotBeforeError) {
       res.status(401).json({ error: "Invalid or expired token" });
       return;
     }

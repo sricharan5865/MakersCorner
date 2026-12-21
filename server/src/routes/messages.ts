@@ -3,6 +3,7 @@ import type { UserRole } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import { EMPLOYER_ROLES } from "../lib/roles";
+import { isCandidateDiscoverableToOrg } from "../lib/privacy";
 import {
   handleRouteError,
   resolveCandidateProfileId,
@@ -11,6 +12,7 @@ import {
 import { requireAuth, requireRole } from "../middleware/auth";
 import { sendDirectEmail } from "../services/emailAutomation";
 import { sendWhatsAppMessage } from "../services/whatsappService";
+import { notifyUser } from "../services/notificationService";
 
 const router = Router();
 const EMPLOYER_OR_ADMIN = [...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[];
@@ -18,7 +20,7 @@ const EMPLOYER_OR_ADMIN = [...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[];
 const sendMessageSchema = z.object({
   candidateId: z.string().min(1, "Candidate ID is required"),
   // Unbounded text used to be storable (#108).
-  body: z.string().min(1, "Message body is required").max(4000, "Message cannot exceed 4000 characters"),
+  body: z.string().trim().min(1, "Message body is required").max(4000, "Message cannot exceed 4000 characters"),
   channel: z.enum(["In-App", "Email", "WhatsApp", "In-App + NVite", "Talent Pool"]).optional(),
   deliverVia: z.enum(["IN_APP", "EMAIL", "WHATSAPP"]).optional(),
   organizationId: z.string().optional(),
@@ -229,12 +231,61 @@ router.post(
         return;
       }
 
-      const candidate = await prisma.candidateProfile.findUnique({
-        where: { id: data.candidateId },
-        include: { user: { select: { id: true, fullName: true, email: true } } },
-      });
+      const [candidate, organization] = await Promise.all([
+        prisma.candidateProfile.findUnique({
+          where: { id: data.candidateId },
+          include: { user: { select: { id: true, fullName: true, email: true } } },
+        }),
+        prisma.organization.findUnique({
+          where: { id: organizationId },
+          select: { name: true },
+        }),
+      ]);
       if (!candidate) {
         res.status(404).json({ error: "Candidate not found" });
+        return;
+      }
+
+      const existingRelationship = await hasCandidateOrgRelationship(
+        candidate.id,
+        organizationId,
+        candidate.user.email,
+      );
+      if (
+        !existingRelationship &&
+        user.role !== "SUPER_ADMIN" &&
+        !isCandidateDiscoverableToOrg(candidate.privacyJson, organization?.name, {
+          requireDirectView: true,
+        })
+      ) {
+        res.status(403).json({
+          error: "Candidate privacy preferences or blocked-company settings do not permit direct invites",
+        });
+        return;
+      }
+
+      const unsubscribed = await prisma.outreachRecipient.findFirst({
+        where: {
+          candidateId: candidate.id,
+          status: "UNSUBSCRIBED",
+          campaign: { organizationId },
+        },
+        select: { id: true },
+      });
+      if (unsubscribed) {
+        res.status(403).json({
+          error: "Candidate has unsubscribed from outreach from your organization",
+        });
+        return;
+      }
+
+      const privacyPrefs =
+        candidate.privacyJson && typeof candidate.privacyJson === "object"
+          ? (candidate.privacyJson as { dpdpConsents?: { allowWhatsAppOutreach?: boolean } })
+          : null;
+      const allowWhatsApp = privacyPrefs?.dpdpConsents?.allowWhatsAppOutreach !== false;
+      if (data.channel === "WHATSAPP" && !allowWhatsApp) {
+        res.status(403).json({ error: "Candidate has opted out of WhatsApp outreach" });
         return;
       }
 
@@ -336,7 +387,7 @@ router.post(
         delivery.email = emailResult.ok ? "sent" : "not_configured_or_failed";
       }
 
-      if ((data.channel === "WHATSAPP" || data.channel === "ALL") && candidate.phone) {
+      if ((data.channel === "WHATSAPP" || data.channel === "ALL") && candidate.phone && allowWhatsApp) {
         const waResult = await sendWhatsAppMessage({
           organizationId,
           toPhone: candidate.phone,
@@ -345,6 +396,14 @@ router.post(
         });
         delivery.whatsapp = waResult.ok ? `sent (${waResult.mode})` : "failed";
       }
+
+      void notifyUser(candidate.user.id, {
+        organizationId,
+        category: "NVITE",
+        title: `New recruiter invite: ${data.subject}`,
+        detail: `You received a direct opportunity invite. Review and respond in your inbox.`,
+        to: "/candidate/messages",
+      });
 
       res.status(201).json({ campaign, recipient, thread, message, delivery });
     } catch (err) {
@@ -492,13 +551,21 @@ router.get(
           where: { candidateId },
           orderBy: { updatedAt: "desc" },
           include: {
-            messages: { orderBy: { createdAt: "desc" }, take: 100 },
+            messages: {
+              orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+              take: 101,
+            },
           },
         });
+        const rawMessages = latestThread?.messages ?? [];
+        const hasMore = rawMessages.length > 100;
+        const pageMessages = (hasMore ? rawMessages.slice(0, 100) : rawMessages).reverse();
+        const oldest = pageMessages[0];
         res.status(200).json({
           thread: latestThread ?? null,
-          messages: latestThread ? [...latestThread.messages].reverse() : [],
-          hasMore: false,
+          messages: pageMessages,
+          hasMore,
+          nextCursor: hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null,
         });
         return;
       }
@@ -537,24 +604,39 @@ router.get(
         typeof req.query.before === "string" ? new Date(req.query.before) : null;
       const before =
         beforeRaw && !Number.isNaN(beforeRaw.getTime()) ? beforeRaw : null;
+      const beforeId =
+        typeof req.query.beforeId === "string" && req.query.beforeId.trim()
+          ? req.query.beforeId.trim()
+          : null;
 
       const page = thread
         ? await prisma.message.findMany({
             where: {
               threadId: thread.id,
-              ...(before ? { createdAt: { lt: before } } : {}),
+              ...(before && beforeId
+                ? {
+                    OR: [
+                      { createdAt: { lt: before } },
+                      { createdAt: before, id: { lt: beforeId } },
+                    ],
+                  }
+                : before
+                  ? { createdAt: { lt: before } }
+                  : {}),
             },
-            orderBy: { createdAt: "desc" },
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
             take: pageLimit + 1,
           })
         : [];
       const hasMore = page.length > pageLimit;
       const messages = (hasMore ? page.slice(0, pageLimit) : page).reverse();
+      const oldest = messages[0];
 
       res.status(200).json({
         thread: thread ?? null,
         messages,
         hasMore,
+        nextCursor: hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null,
       });
     } catch (err) {
       handleRouteError(res, err, "messages/get");
@@ -614,6 +696,25 @@ router.post("/", requireAuth, async (req: Request, res: Response) => {
         });
         return;
       }
+    } else if (!isSuperAdmin) {
+      const [hasRelationship, organization] = await Promise.all([
+        hasCandidateOrgRelationship(data.candidateId, organizationId, candidate.user.email),
+        prisma.organization.findUnique({
+          where: { id: organizationId },
+          select: { name: true },
+        }),
+      ]);
+      if (
+        !hasRelationship &&
+        !isCandidateDiscoverableToOrg(candidate.privacyJson, organization?.name, {
+          requireDirectView: true,
+        })
+      ) {
+        res.status(403).json({
+          error: "Candidate privacy preferences or blocked-company settings do not permit cold messaging",
+        });
+        return;
+      }
     }
 
     const result = await prisma.$transaction(async (tx) => {
@@ -646,26 +747,79 @@ router.post("/", requireAuth, async (req: Request, res: Response) => {
       return { thread, message };
     });
 
+    let delivery: { channel: string; status: "SENT" | "FAILED" | "SKIPPED"; error?: string } = {
+      channel: data.deliverVia || "IN_APP",
+      status: "SKIPPED",
+    };
     if (!isCandidate && data.deliverVia === "EMAIL") {
-      await sendDirectEmail({
-        organizationId,
-        candidateId: candidate.id,
-        toEmail: candidate.user.email,
-        subject: "New message from recruiter",
-        body: data.body.trim(),
-      });
+      try {
+        const emailRes = await sendDirectEmail({
+          organizationId,
+          candidateId: candidate.id,
+          toEmail: candidate.user.email,
+          subject: "New message from recruiter",
+          body: data.body.trim(),
+        });
+        delivery = emailRes.ok
+          ? { channel: "EMAIL", status: "SENT" }
+          : { channel: "EMAIL", status: "FAILED", error: emailRes.error || "Email delivery failed" };
+      } catch (err) {
+        delivery = {
+          channel: "EMAIL",
+          status: "FAILED",
+          error: err instanceof Error ? err.message : "Email delivery failed",
+        };
+      }
     } else if (!isCandidate && data.deliverVia === "WHATSAPP" && candidate.phone) {
-      await sendWhatsAppMessage({
-        organizationId,
-        toPhone: candidate.phone,
-        messageType: "TEXT",
-        body: data.body.trim(),
-      });
+      try {
+        const waRes = await sendWhatsAppMessage({
+          organizationId,
+          toPhone: candidate.phone,
+          messageType: "TEXT",
+          body: data.body.trim(),
+        });
+        delivery = waRes.ok
+          ? { channel: "WHATSAPP", status: "SENT" }
+          : { channel: "WHATSAPP", status: "FAILED", error: waRes.error || "WhatsApp delivery failed" };
+      } catch (err) {
+        delivery = {
+          channel: "WHATSAPP",
+          status: "FAILED",
+          error: err instanceof Error ? err.message : "WhatsApp delivery failed",
+        };
+      }
     }
 
-    res.status(201).json(result);
+    res.status(201).json({ ...result, delivery });
   } catch (err) {
     handleRouteError(res, err, "messages/send");
+  }
+});
+
+// PATCH /api/messages/:threadId/read — Mark messages in thread as read (readAt receipt)
+router.patch("/:threadId/read", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const thread = await prisma.messageThread.findUnique({
+      where: { id: String(req.params.threadId) },
+      include: { candidate: { select: { userId: true } } },
+    });
+    if (!thread) {
+      res.status(404).json({ error: "Thread not found" });
+      return;
+    }
+    const isCandidate = req.user!.role === "CANDIDATE" && thread.candidate.userId === req.user!.id;
+    const isOrg = EMPLOYER_ROLES.has(req.user!.role) && thread.organizationId === req.user!.organizationId;
+    if (req.user!.role !== "SUPER_ADMIN" && !isCandidate && !isOrg) {
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    const updated = await prisma.message.updateMany({
+      where: { threadId: thread.id, readAt: null, senderId: { not: req.user!.id } },
+      data: { readAt: new Date() },
+    });
+    res.status(200).json({ ok: true, readCount: updated.count });
+  } catch (err) {
+    handleRouteError(res, err, "messages/read");
   }
 });
 

@@ -1,8 +1,14 @@
-import { Fragment, useEffect, useState, type CSSProperties } from "react"
-import { useNavigate } from "react-router"
+import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react"
+import { useNavigate, useSearchParams } from "react-router"
 import { useAppState, type CandidateApplication } from "../context/AppStateContext"
 import { useAuth } from "../context/AuthContext"
+import { getToken } from "../lib/authToken"
+import { matchesSearchQuery, matchesSearchLocation, suggestSearchSpelling } from "../lib/searchTerms"
+import { ApplicationCheckIn } from "../components/ApplicationCheckIn"
+import { CandidateSavedSearches } from "../components/CandidateSavedSearches"
+import { ScreeningQuestions, useScreeningAnswers } from "../components/ScreeningQuestions"
 import { useInterviewCalendar } from "../context/InterviewCalendarContext"
+import { computeCandidateProfileCompletion, readStoredProfileExt } from "../lib/profileCompletion"
 import {
   ArrowRight,
   BellPlus,
@@ -31,6 +37,7 @@ import {
   Target,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react"
 import {
   Badge,
@@ -72,66 +79,11 @@ const homeImages = {
     "https://images.unsplash.com/photo-1572044162444-ad60f128bdea?crop=entropy&cs=tinysrgb&fit=max&fm=jpg&q=80&w=800",
 }
 
-interface ProfileCompletionInput {
-  fullName: string
-  city: string
-  summary: string
-  skills: string[]
-  experience: unknown[]
-  resumeCount: number
-  ext: {
-    gender?: string
-    dob?: string
-    preferredJobType?: string
-    preferredLocation?: string
-    education?: unknown[]
-    languages?: unknown[]
-    internships?: unknown[]
-    projects?: unknown[]
-    competitiveExams?: unknown[]
-  }
-}
-
-function readStoredProfileExt(userId?: string): ProfileCompletionInput["ext"] {
-  try {
-    const raw = localStorage.getItem(`tn-profile-ext-${userId || "anon"}`)
-    if (raw) return JSON.parse(raw) as ProfileCompletionInput["ext"]
-  } catch {
-    // ignore
-  }
-  return {}
-}
-
-function computeCandidateProfileCompletion(input: ProfileCompletionInput) {
-  const ext = input.ext || {}
-  const checks = [
-    { done: Boolean(input.fullName.trim() && input.fullName.trim() !== "Candidate"), weight: 10 },
-    { done: Boolean(input.city.trim()), weight: 5 },
-    { done: Boolean(ext.gender), weight: 5 },
-    { done: Boolean(ext.dob), weight: 5 },
-    { done: Boolean(ext.preferredJobType), weight: 7 },
-    { done: Boolean(ext.preferredLocation), weight: 8 },
-    { done: Array.isArray(ext.education) && ext.education.length > 0, weight: 10 },
-    { done: input.skills.length > 0, weight: 8 },
-    { done: Array.isArray(ext.languages) && ext.languages.length > 0, weight: 5 },
-    { done: Array.isArray(ext.internships) && ext.internships.length > 0, weight: 7 },
-    { done: Array.isArray(ext.projects) && ext.projects.length > 0, weight: 8 },
-    { done: Boolean(input.summary.trim()), weight: 6 },
-    { done: Array.isArray(ext.competitiveExams) && ext.competitiveExams.length > 0, weight: 6 },
-    { done: input.experience.length > 0, weight: 5 },
-    { done: input.resumeCount > 0, weight: 5 },
-  ]
-  const completionPct = Math.min(
-    100,
-    checks.reduce((sum, c) => sum + (c.done ? c.weight : 0), 0),
-  )
-  const missingCount = checks.filter((c) => !c.done).length
-  return { completionPct, missingCount }
-}
+export { computeCandidateProfileCompletion, readStoredProfileExt } from "../lib/profileCompletion"
 
 export function CandidateDashboard() {
   const navigate = useNavigate()
-  const { user } = useAuth()
+  const { user, refreshMe } = useAuth()
   const {
     jobsList,
     applicationsList,
@@ -187,12 +139,19 @@ export function CandidateDashboard() {
     interviewType?: string
   } | null>(null)
   const [applyModalJob, setApplyModalJob] = useState<{
+    id: string
     title: string
     company: string
     location: string
     salary: string
     match: number
   } | null>(null)
+  const [quickCoverNote, setQuickCoverNote] = useState("")
+  const [quickSubmitting, setQuickSubmitting] = useState(false)
+  const quickScreening = useScreeningAnswers(applyModalJob?.id, jobsList.find((job) => job.id === applyModalJob?.id)?.screeningQuestions)
+  useEffect(() => {
+    if (applyModalJob) setQuickCoverNote(`Dear ${applyModalJob.company} hiring team, I am applying for the ${applyModalJob.title} role. My profile and attached resume outline my relevant experience, and I would welcome the chance to discuss how I can contribute.`)
+  }, [applyModalJob])
   const [selectedCvVersion, setSelectedCvVersion] = useState(
     () => resumeVersions.find((r) => r.isDefault)?.fileName || resumeVersions[0]?.fileName || "Default Resume",
   )
@@ -221,12 +180,59 @@ export function CandidateDashboard() {
   const [counterTone, setCounterTone] = useState<"confident" | "strategic" | "collaborative">("strategic")
 
   // Resume Scan tool state
-  const scanCompany = jobsList[0]?.company || "Target Role"
+  const scanJob = jobsList[0] || null
+  const scanCompany = scanJob?.company || "Target Role"
+  const scanJobSkills = scanJob?.skills || []
+  const scanSkillSet = new Set((candidateProfile.skills || []).map((s) => s.trim().toLowerCase()))
+  const matchedScanSkills = scanJobSkills.filter((s) => scanSkillSet.has(s.trim().toLowerCase()))
+  const missingScanSkills = scanJobSkills.filter((s) => !scanSkillSet.has(s.trim().toLowerCase()))
 
-  const toggleSave = (title: string) => {
-    const exists = saved.includes(title)
-    setSaved(exists ? saved.filter((t) => t !== title) : [...saved, title])
-    setToast(exists ? `Removed ${title} from saved jobs` : `Saved ${title}`)
+  useEffect(() => {
+    if (!user || user.role !== "CANDIDATE") return
+    let active = true
+    const token = getToken()
+    if (!token) return
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
+    fetch("/api/candidates/me/saved-jobs", { credentials: "include", headers })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { savedJobIds?: string[] }
+        if (active && Array.isArray(data.savedJobIds)) {
+          setSaved(data.savedJobIds)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [user?.id, user?.role])
+
+  const toggleSave = async (jobId: string, title: string) => {
+    const exists = saved.includes(jobId)
+    setSaved(exists ? saved.filter((id) => id !== jobId) : [...saved, jobId])
+    try {
+      const token = getToken()
+      const res = await fetch("/api/candidates/me/saved-jobs", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ jobId }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as { savedJobIds?: string[]; saved?: boolean }
+        if (Array.isArray(data.savedJobIds)) setSaved(data.savedJobIds)
+        setToast(data.saved ? `Saved ${title}` : `Removed ${title} from saved jobs`)
+      } else {
+        setSaved((prev) => (exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
+        setToast("Unable to sync saved job right now.")
+      }
+    } catch {
+      setSaved((prev) => (exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
+      setToast("Unable to sync saved job right now.")
+    }
   }
 
   const toggleTodo = (id: string) => {
@@ -248,10 +254,6 @@ export function CandidateDashboard() {
     ])
     setNewTodoText("")
     setToast("Added new task to your dashboard")
-  }
-
-  const sendRecruiterWave = (name: string, company: string) => {
-    setToast(`Sent proactive intro & verified portfolio to ${name} at ${company}!`)
   }
 
   const nowMs = Date.now()
@@ -284,6 +286,21 @@ export function CandidateDashboard() {
     if (clean.length === 0 || candidateSkillSet.size === 0) return 0
     const hits = clean.filter((s) => candidateSkillSet.has(s)).length
     return Math.round((hits / clean.length) * 100)
+  }
+  const roleStopWords = new Set(["and", "the", "for", "with", "from", "role", "job", "engineer", "developer", "senior", "junior", "lead", "staff"])
+  const candidateRoleText = `${candidateProfile.headline || ""} ${candidateProfile.summary || ""} ${(candidateProfile.skills || []).join(" ")}`.toLowerCase()
+  const computeJobMatch = (job: { title: string; skills?: string[]; employmentType?: string; workMode?: string }): number => {
+    const skillScore = computeSkillMatch(job.skills || [])
+    const titleTokens = job.title
+      .toLowerCase()
+      .split(/[^a-z0-9+#]+/)
+      .filter((t) => t.length >= 2 && !roleStopWords.has(t))
+    const roleHits = titleTokens.filter((t) => candidateRoleText.includes(t)).length
+    const roleScore = titleTokens.length > 0 ? Math.round((roleHits / titleTokens.length) * 100) : 0
+    if ((job.skills || []).length > 0 && titleTokens.length > 0) {
+      return Math.min(100, Math.round(skillScore * 0.7 + roleScore * 0.3))
+    }
+    return Math.max(skillScore, roleScore)
   }
 
   const applications = applicationsList.map((a) => {
@@ -324,7 +341,6 @@ export function CandidateDashboard() {
 
   const baseJobs = jobsList
     .filter((j) => j.status === "Active")
-    .slice(0, 6)
     .map((job) => ({
       id: job.id,
       title: job.title,
@@ -340,19 +356,24 @@ export function CandidateDashboard() {
       salary: job.salary,
       tags: job.skills || [],
       posted: job.age,
-      match: computeSkillMatch(job.skills || []),
+      match: computeJobMatch(job),
       category:
         job.location.toLowerCase().includes("remote") || job.location.toLowerCase().includes("hybrid")
           ? "remote"
           : "match",
     }))
+    .sort((a, b) => b.match - a.match)
+    .slice(0, 6)
 
   const filteredJobs = baseJobs.filter((job) => {
-    const matchesSearch =
-      job.title.toLowerCase().includes(jobSearch.toLowerCase()) ||
-      job.company.toLowerCase().includes(jobSearch.toLowerCase())
+    const matchesSearch = matchesSearchQuery(jobSearch, [
+      job.title,
+      job.company,
+      job.location,
+      ...job.tags,
+    ])
     if (!matchesSearch) return false
-    if (jobCategory === "match") return job.match >= 90
+    if (jobCategory === "match") return job.match >= 60
     if (jobCategory === "remote") return job.location.toLowerCase().includes("remote") || job.location.toLowerCase().includes("hybrid")
     if (jobCategory === "fintech") return job.company === "CRED" || job.company === "PhonePe" || job.company === "Razorpay"
     return true
@@ -361,7 +382,7 @@ export function CandidateDashboard() {
   const drillQuestions = [
     {
       q: "How do you defend high-fidelity design decisions against stakeholders when short-term conversion metrics conflict with long-term UX?",
-      context: "Common in senior and staff design interviews",
+      context: "Common in product and technical interviews",
       answer: "1) Acknowledge the core business metric upfront to build trust. 2) Reframe the friction as long-term retention & churn prevention rather than 'aesthetics'. 3) Propose a guardrail metric A/B test (e.g. Test aggressive popups with 14-day user cohort retention monitored alongside immediate conversion).",
       keywords: ["Guardrail metrics", "Retention cohort analysis", "Empathetic business alignment"],
     },
@@ -840,13 +861,26 @@ export function CandidateDashboard() {
                 variant="ghost"
                 className="h-8 text-xs text-gray-600"
                 onClick={() => {
+                  const text = drillQuestions[currentDrillIdx].answer
+                  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+                    setToast("Audio playback is not supported in this browser.")
+                    return
+                  }
+                  if (speechPlaying) {
+                    window.speechSynthesis.cancel()
+                    setSpeechPlaying(false)
+                    return
+                  }
+                  window.speechSynthesis.cancel()
+                  const utter = new SpeechSynthesisUtterance(text)
+                  utter.onend = () => setSpeechPlaying(false)
+                  utter.onerror = () => setSpeechPlaying(false)
                   setSpeechPlaying(true)
-                  setTimeout(() => setSpeechPlaying(false), 2000)
-                  setToast("Simulating audio model delivery...")
+                  window.speechSynthesis.speak(utter)
                 }}
               >
                 <Play size={13} />
-                {speechPlaying ? "Playing..." : "Hear audio sample"}
+                {speechPlaying ? "Stop audio" : "Listen (browser voice)"}
               </Button>
             </div>
 
@@ -872,7 +906,10 @@ export function CandidateDashboard() {
           <div className="home-section-head">
             <div>
               <h3>Jobs Picked for You</h3>
-              <p>Ranked by semantic match with your design leadership experience</p>
+              <p>
+                Ranked by match with your profile
+                {candidateProfile.headline ? ` (${candidateProfile.headline})` : ""} and listed skills
+              </p>
             </div>
             <button
               type="button"
@@ -898,7 +935,7 @@ export function CandidateDashboard() {
                 className={`pipeline-tab ${jobCategory === "match" ? "active" : ""}`}
                 onClick={() => setJobCategory("match")}
               >
-                Top Match (90%+)
+                Best Match (60%+)
               </button>
               <button
                 type="button"
@@ -945,12 +982,12 @@ export function CandidateDashboard() {
                     aria-label={`Save ${job.title}`}
                     onClick={(e) => {
                       e.stopPropagation()
-                      toggleSave(job.title)
+                      toggleSave(job.id, job.title)
                     }}
                   >
                     <Bookmark
                       size={17}
-                      className={saved.includes(job.title) ? "filled" : ""}
+                      className={saved.includes(job.id) ? "filled" : ""}
                     />
                   </button>
                 </div>
@@ -1115,22 +1152,22 @@ export function CandidateDashboard() {
           </form>
         </Card>
 
-        {/* Live Recruiter Pulse Activity */}
+        {/* Application Activity */}
         <Card className="home-side-card">
           <div className="home-section-head">
             <div>
-              <span className="eyebrow text-indigo-600">Live Pulse</span>
-              <h3 className="font-bold">Recruiter Views</h3>
+              <span className="eyebrow text-indigo-600">Pipeline</span>
+              <h3 className="font-bold">Application Activity</h3>
             </div>
-            <Badge tone="green">Real-time</Badge>
+            <Badge tone="blue">{applicationsList.length} Active</Badge>
           </div>
           <p className="text-xs text-gray-500 mb-2">
-            Hiring leaders actively viewing your credentials
+            Recent status updates on your submitted applications
           </p>
 
           <div className="flex flex-col">
-            {recruiterPulse.map((item) => (
-              <div key={item.name} className="recruiter-pulse-item">
+            {recruiterPulse.map((item, idx) => (
+              <div key={`${item.name}-${item.role}-${idx}`} className="recruiter-pulse-item">
                 <div className="recruiter-avatar">{item.initials}</div>
                 <div className="min-w-0">
                   <strong className="block text-xs font-semibold text-gray-900 truncate">
@@ -1145,9 +1182,10 @@ export function CandidateDashboard() {
                 </div>
                 <button
                   type="button"
-                  title="Send quick introduction"
+                  title="Open messages"
+                  aria-label="Open messages"
                   className="p-1.5 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition"
-                  onClick={() => sendRecruiterWave(item.name, item.company)}
+                  onClick={() => navigate("/candidate/messages")}
                 >
                   <Send size={13} />
                 </button>
@@ -1252,11 +1290,11 @@ export function CandidateDashboard() {
         </div>
       </Modal>
 
-      {/* MODAL 3: AI ATS Resume Scanner Modal */}
+      {/* MODAL 3: Resume Skill Match Scanner */}
       <Modal
         open={copilotResumeOpen}
         onClose={() => setCopilotResumeOpen(false)}
-        title="AI ATS Resume Scanner & Matcher"
+        title="Resume Skill Match Scanner"
         footer={
           <>
             <Button variant="secondary" onClick={() => setCopilotResumeOpen(false)}>
@@ -1265,10 +1303,10 @@ export function CandidateDashboard() {
             <Button
               onClick={() => {
                 setCopilotResumeOpen(false)
-                setToast("Applied suggested bullet points to your primary resume draft!")
+                navigate("/candidate/profile")
               }}
             >
-              <Check size={14} /> Adopt Suggested Bullet Points
+              <Check size={14} /> Update Profile Skills
             </Button>
           </>
         }
@@ -1277,49 +1315,46 @@ export function CandidateDashboard() {
           <div className="flex items-center justify-between p-3 bg-gray-50 border border-gray-200 rounded-xl">
             <div>
               <span className="text-xs text-gray-500 font-semibold block">Target Job Description</span>
-              <strong className="text-sm text-gray-900">{scanCompany} · Staff Product Designer</strong>
+              <strong className="text-sm text-gray-900">
+                {scanJob ? `${scanJob.company} · ${scanJob.title}` : "No active jobs available yet"}
+              </strong>
             </div>
             <div className="text-right">
               <span className="text-xs text-emerald-600 font-bold block">Skill Match Score</span>
               <span className="text-xl font-extrabold text-emerald-700">
-                {computeSkillMatch(
-                  jobsList.find((j) => j.company === scanCompany)?.skills ||
-                    jobsList[0]?.skills ||
-                    [],
-                )}%
+                {computeSkillMatch(scanJobSkills)}%
               </span>
             </div>
           </div>
 
           <div>
-            <span className="text-xs font-bold text-gray-700 block mb-1">Keywords Detected in Your Resume</span>
-            <div className="flex flex-wrap gap-1.5">
-              {["Design Tokens", "Figma Variables", "Design System Governance", "A/B Testing", "Fintech UX", "Cross-functional Leadership"].map((kw) => (
-                <span key={kw} className="text-xs bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full font-medium">
-                  ✓ {kw}
-                </span>
-              ))}
-            </div>
+            <span className="text-xs font-bold text-gray-700 block mb-1">Matched Skills in Your Profile</span>
+            {matchedScanSkills.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {matchedScanSkills.map((kw) => (
+                  <span key={kw} className="text-xs bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full font-medium">
+                    ✓ {kw}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-gray-500">No overlapping skills detected yet. Add skills on your profile to improve matches.</p>
+            )}
           </div>
 
           <div>
-            <span className="text-xs font-bold text-gray-700 block mb-1">Missing High-Impact Keywords</span>
-            <div className="flex flex-wrap gap-1.5">
-              {["Agentic UX Workflows", "RBI Compliance UX", "Multi-brand Tokenization"].map((kw) => (
-                <span key={kw} className="text-xs bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
-                  + {kw}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl">
-            <span className="text-xs font-bold text-indigo-900 flex items-center gap-1.5 mb-1">
-              <Sparkles size={13} /> AI Suggested Resume Bullet Rewrite:
-            </span>
-            <p className="text-xs text-gray-700 italic">
-              "Architected cross-platform design token pipeline reducing frontend handoff cycles by 42% while complying with multi-brand Fintech governance standards."
-            </p>
+            <span className="text-xs font-bold text-gray-700 block mb-1">Missing Role Skills</span>
+            {missingScanSkills.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {missingScanSkills.map((kw) => (
+                  <span key={kw} className="text-xs bg-amber-50 text-amber-700 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
+                    + {kw}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-emerald-700">Your profile covers all listed skills for this role.</p>
+            )}
           </div>
         </div>
       </Modal>
@@ -1413,12 +1448,25 @@ export function CandidateDashboard() {
             </Button>
             <Button
               onClick={() => {
+                if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+                  setToast("Audio playback is not supported in this browser.")
+                  return
+                }
+                if (speechPlaying) {
+                  window.speechSynthesis.cancel()
+                  setSpeechPlaying(false)
+                  return
+                }
+                const pitchText = `Hi, I am ${displayName}. My background focuses on ${displayHeadline}${candidateProfile.skills.length > 0 ? ` with hands-on expertise in ${candidateProfile.skills.slice(0, 4).join(", ")}` : ""}.`
+                window.speechSynthesis.cancel()
+                const utter = new SpeechSynthesisUtterance(pitchText)
+                utter.onend = () => setSpeechPlaying(false)
+                utter.onerror = () => setSpeechPlaying(false)
                 setSpeechPlaying(true)
-                setTimeout(() => setSpeechPlaying(false), 3000)
-                setToast("Playing simulated speech delivery...")
+                window.speechSynthesis.speak(utter)
               }}
             >
-              <Play size={14} /> Practice Audio Walkthrough
+              <Play size={14} /> {speechPlaying ? "Stop Audio" : "Play Audio Walkthrough"}
             </Button>
           </>
         }
@@ -1485,14 +1533,22 @@ export function CandidateDashboard() {
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  submitApplication({
+                disabled={quickSubmitting || !quickScreening.complete}
+                onClick={async () => {
+                  setQuickSubmitting(true)
+                  const result = await submitApplication({
+                    jobId: applyModalJob.id,
                     jobTitle: applyModalJob.title,
                     company: applyModalJob.company,
                     location: applyModalJob.location,
                     salary: applyModalJob.salary,
                     resumeUsed: selectedCvVersion,
+                    resumeId: resumeVersions.find((resume) => resume.fileName === selectedCvVersion)?.id,
+                    coverNote: quickCoverNote.trim() || undefined,
+                    screeningAnswers: quickScreening.answers,
                   })
+                  setQuickSubmitting(false)
+                  if (!result) { setToast("Application could not be submitted. Please try again."); return }
                   const comp = applyModalJob.company
                   setApplyModalJob(null)
                   setToast(`Application submitted to ${comp}!`)
@@ -1552,10 +1608,12 @@ export function CandidateDashboard() {
             <div>
               <span className="text-xs font-bold text-gray-700 block mb-1">AI-Generated Tailored Introduction</span>
               <textarea
-                defaultValue={`Dear ${applyModalJob.company} hiring team, I am applying for the ${applyModalJob.title} role. My profile and attached resume outline my relevant experience, and I would welcome the chance to discuss how I can contribute.`}
+                value={quickCoverNote}
+                onChange={(event) => setQuickCoverNote(event.target.value)}
                 className="w-full text-xs p-2.5 border border-gray-300 rounded-lg h-24 text-gray-800 outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
+            <ScreeningQuestions screening={quickScreening} />
           </div>
         </Modal>
       )}
@@ -1623,162 +1681,112 @@ export function CandidateDashboard() {
   )
 }
 
-export function CandidateOffersPage() {
-  const { token } = useAuth()
-  const [offers, setOffers] = useState<
-    Array<{
-      id: string
-      roleTitle: string
-      compensation: string
-      joiningDate: string
-      status: string
-      organization?: { name: string } | null
-    }>
-  >([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState("")
-  const [toast, setToast] = useState("")
-
-  useEffect(() => {
-    if (!token) {
-      setLoading(false)
-      return
-    }
-    let active = true
-    void fetch("/api/offers", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        return (await res.json()) as { offers?: typeof offers }
-      })
-      .then((data) => {
-        if (active && Array.isArray(data.offers)) setOffers(data.offers)
-      })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load offers")
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
-    }
-  }, [token])
-
-  const respondToOffer = async (id: string, status: "Accepted" | "Declined") => {
-    if (!token) return
-    const prev = offers
-    setOffers((list) => list.map((o) => (o.id === id ? { ...o, status } : o)))
-    try {
-      const res = await fetch(`/api/offers/${encodeURIComponent(id)}/status`, {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ status }),
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string }
-        setOffers(prev)
-        setError(body.error || "Unable to update offer status")
-        return
-      }
-      setToast(`Offer marked as ${status}.`)
-    } catch {
-      setOffers(prev)
-      setError("Network error while responding to offer.")
-    }
-  }
-
-  return (
-    <div className="space-y-6 max-w-5xl mx-auto px-2 sm:px-4 py-2">
-      <div className="border-b border-gray-200/80 pb-4">
-        <span className="eyebrow">Candidate Offers</span>
-        <h1 className="text-2xl font-extrabold tracking-tight mt-1">My Job Offers</h1>
-        <p className="text-sm text-gray-600 mt-1">
-          Review compensation, joining dates, and respond to released offers.
-        </p>
-      </div>
-
-      {error && (
-        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs">
-          {error}
-        </div>
-      )}
-
-      {loading ? (
-        <Card className="p-6 text-sm text-gray-500">Loading offers...</Card>
-      ) : offers.length === 0 ? (
-        <Card className="p-8 text-center text-sm text-gray-500">
-          No offers have been issued to your profile yet.
-        </Card>
-      ) : (
-        <div className="space-y-3">
-          {offers.map((offer) => (
-            <Card key={offer.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-base font-bold text-gray-900">{offer.roleTitle}</h3>
-                  <Badge
-                    tone={
-                      offer.status === "Accepted"
-                        ? "green"
-                        : offer.status === "Declined" || offer.status === "Revoked"
-                          ? "red"
-                          : offer.status === "Offer Released"
-                            ? "blue"
-                            : "amber"
-                    }
-                  >
-                    {offer.status}
-                  </Badge>
-                </div>
-                <p className="text-xs text-gray-600 mt-1">
-                  {offer.organization?.name || "Organization"} · Compensation: <strong>{offer.compensation}</strong> · Joining: <strong>{offer.joiningDate}</strong>
-                </p>
-              </div>
-              {offer.status === "Offer Released" && (
-                <div className="flex items-center gap-2">
-                  <Button variant="secondary" onClick={() => void respondToOffer(offer.id, "Declined")}>
-                    Decline
-                  </Button>
-                  <Button onClick={() => void respondToOffer(offer.id, "Accepted")}>
-                    Accept Offer
-                  </Button>
-                </div>
-              )}
-            </Card>
-          ))}
-        </div>
-      )}
-
-      {toast && (
-        <div className="toast">
-          <CheckCircle2 /> {toast}
-          <Button variant="ghost" onClick={() => setToast("")}>
-            ×
-          </Button>
-        </div>
-      )}
-    </div>
-  )
-}
+export { CandidateOffersPage } from "./candidate/CandidateOffersPage"
 
 export function MarketplacePage() {
-  const [query, setQuery] = useState("")
+  const navigate = useNavigate()
+  const { user } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [query, setQuery] = useState(() => searchParams.get("q") || "")
   const [saved, setSaved] = useState<string[]>([])
   const [apply, setApply] = useState<string | null>(null)
-  const [alertCreated, setAlertCreated] = useState(false)
-  const [filters, setFilters] = useState<string[]>([])
-  const [location, setLocation] = useState("")
-  const [sort, setSort] = useState("match")
+  const [applyCoverNote, setApplyCoverNote] = useState("")
+  const [submitting, setSubmitting] = useState(false)
+  const [selectedResumeId, setSelectedResumeId] = useState("")
+  const [jobAlerts, setJobAlerts] = useState<Array<{ id: string; keywords: string; location: string; workMode: string | null; isActive: boolean }>>([])
+  const [alertSaving, setAlertSaving] = useState(false)
+  const [filters, setFilters] = useState<string[]>(() => searchParams.getAll("filter"))
+  const [location, setLocation] = useState(() => searchParams.get("location") || "")
+  const [sort, setSort] = useState(() => searchParams.get("sort") || "match")
   const [compare, setCompare] = useState<string[]>([])
   const [compareOpen, setCompareOpen] = useState(false)
   const [insightJob, setInsightJob] = useState<string | null>(null)
+  const [detailJobId, setDetailJobId] = useState<string | null>(null)
   const [toast, setToast] = useState("")
-  const { jobsList, candidateProfile } = useAppState()
+  const { jobsList, candidateProfile, resumeVersions, applicationsList, submitApplication } = useAppState()
+
+  useEffect(() => {
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous)
+      for (const [key, value] of Object.entries({ q: query, location, sort: sort === "match" ? "" : sort })) {
+        if (value) next.set(key, value)
+        else next.delete(key)
+      }
+      next.delete("filter")
+      for (const filter of filters) next.append("filter", filter)
+      return next
+    }, { replace: true, preventScrollReset: true })
+  }, [query, location, sort, filters])
+
+  const requestedJobId = searchParams.get("jobId")
+  const closeDetailDrawer = () => {
+    setDetailJobId(null)
+    if (searchParams.has("jobId")) {
+      const next = new URLSearchParams(searchParams)
+      next.delete("jobId")
+      setSearchParams(next, { replace: true })
+    }
+  }
+  useEffect(() => {
+    if (!requestedJobId) return
+    const exists = jobsList.some((j) => j.id === requestedJobId)
+    if (!exists) return
+    // Selecting a specific job via Spotlight/deep link clears conflicting filters so it is always visible.
+    setQuery("")
+    setLocation("")
+    setFilters([])
+    setDetailJobId(requestedJobId)
+  }, [requestedJobId, jobsList])
+
+  useEffect(() => {
+    if (!user || user.role !== "CANDIDATE") return
+    let active = true
+    const token = getToken()
+    if (!token) return
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
+    fetch("/api/crms/job-alerts", { credentials: "include", headers })
+      .then((res) => res.ok ? res.json() : null)
+      .then((data: { alerts?: typeof jobAlerts } | null) => { if (active && Array.isArray(data?.alerts)) setJobAlerts(data.alerts) })
+      .catch(() => undefined)
+    fetch("/api/candidates/me/saved-jobs", { credentials: "include", headers })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { savedJobIds?: string[] }
+        if (active && Array.isArray(data.savedJobIds)) {
+          setSaved(data.savedJobIds)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [user?.id, user?.role])
+
+  const toggleSaveJob = async (jobId: string, title: string) => {
+    const exists = saved.includes(jobId)
+    setSaved(exists ? saved.filter((id) => id !== jobId) : [...saved, jobId])
+    try {
+      const res = await fetch("/api/candidates/me/saved-jobs", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) },
+        body: JSON.stringify({ jobId }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as { savedJobIds?: string[]; saved?: boolean }
+        if (Array.isArray(data.savedJobIds)) setSaved(data.savedJobIds)
+        setToast(data.saved ? `Saved ${title}` : `Removed ${title} from saved jobs`)
+      } else {
+        setSaved((prev) => exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
+        setToast("Unable to sync saved job right now.")
+      }
+    } catch {
+      setSaved((prev) => exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
+      setToast("Unable to sync saved job right now.")
+    }
+  }
+  const defaultResume = resumeVersions.find((r) => r.isDefault) || resumeVersions[0]
+  const appliedJobIds = new Set(applicationsList.map((app) => app.jobId).filter(Boolean))
   const candSkillSet = new Set(
     (candidateProfile.skills || []).map((s) => s.trim().toLowerCase()).filter(Boolean),
   )
@@ -1789,7 +1797,7 @@ export function MarketplacePage() {
       const hits = skills.filter((s) => candSkillSet.has(s.trim().toLowerCase())).length
       const match = skills.length > 0 && candSkillSet.size > 0 ? Math.round((hits / skills.length) * 100) : 0
       const missing = skills.find((s) => !candSkillSet.has(s.trim().toLowerCase())) || "None"
-      const salNum = Number.parseInt((j.salary || "").replace(/[^\d]/g, ""), 10)
+      const salNum = j.salaryMin != null ? j.salaryMin / 100_000 : 0
       return {
         id: j.id,
         title: j.title,
@@ -1797,12 +1805,14 @@ export function MarketplacePage() {
         initial: j.company.slice(0, 1).toUpperCase() || "T",
         location: j.location,
         mode: j.workMode || "",
+        employmentType: j.employmentType || "",
         salary: j.salary || "Competitive",
         experience: j.experience || "Not specified",
         skills,
         match,
         posted: j.age || "",
-        postedDays: j.age === "Today" || j.age === "Just now" ? 0 : Number.parseInt(j.age || "1", 10) || 1,
+        postedDays: j.createdAt ? Math.max(0, Math.floor((Date.now() - Date.parse(j.createdAt)) / 86_400_000)) : 0,
+        openings: j.openings,
         salaryMin: Number.isFinite(salNum) ? salNum : 0,
         applicants: j.applicants,
         missing,
@@ -1811,25 +1821,61 @@ export function MarketplacePage() {
   const workModeFilters = filters.filter((item) =>
     ["Remote", "Hybrid", "On-site"].includes(item),
   )
+  const alertMode = workModeFilters.length === 1 ? workModeFilters[0] : ""
+  const alertCreated = jobAlerts.some((alert) => alert.isActive &&
+    alert.keywords.toLowerCase() === query.trim().toLowerCase() &&
+    alert.location.toLowerCase() === location.trim().toLowerCase() &&
+    (alert.workMode || "").toLowerCase() === alertMode.toLowerCase())
+  const createSearchAlert = async () => {
+    if (alertSaving || alertCreated) return
+    if (query.trim().length < 2 || workModeFilters.length > 1) {
+      setToast("Enter at least two search characters and select at most one work mode for an alert.")
+      return
+    }
+    setAlertSaving(true)
+    try {
+      const token = getToken()
+      const res = await fetch("/api/crms/job-alerts", {
+        method: "POST", credentials: "include",
+        headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify({ keywords: query.trim(), location: location.trim(), workMode: alertMode || undefined }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.alert) throw new Error(data.error || "Could not create alert.")
+      setJobAlerts((prev) => [data.alert, ...prev])
+      setToast("Job alert saved.")
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Could not create alert.")
+    } finally {
+      setAlertSaving(false)
+    }
+  }
   const salaryFilters = filters.filter((item) =>
     ["0–10 LPA", "10–20 LPA", "20+ LPA"].includes(item),
   )
+  const freshnessFilters = filters.filter((item) => ["Today", "Last 3 days", "Last week"].includes(item))
+  const employmentFilters = filters.filter((item) => ["Full-time", "Contract", "Internship"].includes(item))
   const shown = marketJobs
     .filter((job) =>
-      `${job.title} ${job.company} ${job.skills.join(" ")}`
-        .toLowerCase()
-        .includes(query.toLowerCase().replace(" developer", "")),
+      matchesSearchQuery(query, [
+        job.title,
+        job.company,
+        job.location,
+        job.mode,
+        ...job.skills,
+      ]),
     )
     .filter(
       (job) =>
         !location ||
-        `${job.location} ${job.mode}`
-          .toLowerCase()
-          .includes(location.toLowerCase()),
+        matchesSearchLocation(location, job.location, job.mode),
     )
     .filter(
       (job) => !workModeFilters.length || workModeFilters.includes(job.mode),
     )
+    .filter((job) => !employmentFilters.length || employmentFilters.includes(job.employmentType))
+    .filter((job) => !freshnessFilters.length || freshnessFilters.some((filter) =>
+      job.postedDays <= (filter === "Today" ? 0 : filter === "Last 3 days" ? 2 : 6)))
     .filter(
       (job) =>
         !salaryFilters.length ||
@@ -1848,43 +1894,49 @@ export function MarketplacePage() {
           ? a.postedDays - b.postedDays
           : b.match - a.match,
     )
+  const suggestions = Array.from(new Set(marketJobs.flatMap(job => [job.title, ...job.skills]))).sort()
+  const correction = !shown.length ? suggestSearchSpelling(query, suggestions) : null
   const toggleFilter = (filter: string) =>
     setFilters(
       filters.includes(filter)
         ? filters.filter((item) => item !== filter)
         : [...filters, filter],
     )
-  const selectedInsight = marketJobs.find((job) => job.title === insightJob)
-  const comparedJobs = marketJobs.filter((job) => compare.includes(job.title))
+  const selectedInsight = marketJobs.find((job) => job.id === insightJob)
+  const selectedApplyJob = marketJobs.find((job) => job.id === apply)
+  const applyScreening = useScreeningAnswers(apply || undefined, jobsList.find((job) => job.id === apply)?.screeningQuestions)
+  const comparedJobs = marketJobs.filter((job) => compare.includes(job.id))
 
   return (
     <>
-      <div className="marketplace-heading">
-        <div>
-          <span className="eyebrow">Discover opportunities</span>
-          <h1>Find jobs</h1>
-          <p>{shown.length} {shown.length === 1 ? "job" : "jobs"} for “{query || "all roles"}”</p>
+      <div className="marketplace-heading flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-5">
+        <div className="space-y-1">
+          <span className="eyebrow block">Discover opportunities</span>
+          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--ink)]">Find jobs</h1>
+          <p className="text-sm text-[var(--muted)]">{shown.length} {shown.length === 1 ? "job" : "jobs"} for “{query || "all roles"}”</p>
         </div>
         <Select
           aria-label="Sort jobs"
           value={sort}
           onChange={(event) => setSort(event.target.value)}
+          className="sm:w-48 shrink-0"
         >
           <option value="match">Sort: Best match</option>
           <option value="recent">Sort: Most recent</option>
           <option value="salary">Sort: Salary</option>
         </Select>
       </div>
-      <Card className="market-search">
+      <Card className="market-search flex flex-col md:flex-row md:items-center gap-3 p-4 mb-4">
         <div className="search-box">
           <Search />
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Job title, skill, or company"
+            list="candidate-job-suggestions" aria-label="Job title, skill, or company" placeholder="Job title, skill, or company"
           />
         </div>
         <div className="search-box">
+          <datalist id="candidate-job-suggestions">{suggestions.map(value => <option key={value} value={value} />)}</datalist>
           <MapPin />
           <Input
             value={location}
@@ -1893,24 +1945,33 @@ export function MarketplacePage() {
           />
         </div>
         <Button
-          onClick={() => setToast(`${shown.length} matching roles found`)}
+          onClick={() => {
+            document.getElementById("marketplace-results")?.scrollIntoView({ behavior: "smooth", block: "start" })
+            setToast(`${shown.length} matching roles found`)
+          }}
         >
           Search jobs
         </Button>
       </Card>
-      <div className="market-layout reference-market-layout">
+      <div className="mb-4">
+        <CandidateSavedSearches settings={{ query, location, filters, sort }} onApply={(search) => {
+          setQuery(search.query); setLocation(search.location); setFilters(search.filters); setSort(search.sort)
+          setToast("Saved search restored.")
+        }} />
+      </div>
+      <div id="marketplace-results" className="market-layout reference-market-layout grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-5 items-start">
         <aside>
-          <Card className="job-filters reference-job-filters">
+          <Card className="job-filters reference-job-filters space-y-5 p-4">
             {[
               ["Work mode", ["Remote", "Hybrid", "On-site"]],
               ["Salary", ["0–10 LPA", "10–20 LPA", "20+ LPA"]],
               ["Freshness", ["Today", "Last 3 days", "Last week"]],
               ["Job type", ["Full-time", "Contract", "Internship"]],
             ].map(([group, options]) => (
-              <div className="market-filter-group" key={group as string}>
-                <h3>{group as string}</h3>
+              <div className="market-filter-group space-y-2" key={group as string}>
+                <h3 className="text-xs font-bold uppercase tracking-wide text-[var(--muted)]">{group as string}</h3>
                 {(options as string[]).map((option) => (
-                  <label className="market-check-row" key={option}>
+                  <label className="market-check-row flex items-center gap-2 text-sm text-[var(--ink)] cursor-pointer" key={option}>
                     <Input
                       type="checkbox"
                       checked={filters.includes(option)}
@@ -1923,9 +1984,9 @@ export function MarketplacePage() {
             ))}
           </Card>
         </aside>
-        <section className="job-results reference-job-results">
-          <div className="active-filter-row">
-            <div>
+        <section className="job-results reference-job-results space-y-3 min-w-0">
+          <div className="active-filter-row flex flex-wrap items-center gap-2 pb-1">
+            <div className="flex flex-wrap items-center gap-2">
               {filters.slice(0, 3).map((filter) => (
                 <Button
                   variant="ghost"
@@ -1936,107 +1997,120 @@ export function MarketplacePage() {
                   {filter} <span>×</span>
                 </Button>
               ))}
-              <Button variant="ghost" onClick={() => setFilters([])}>
+              <Button variant="ghost" onClick={() => { setFilters([]); setQuery(""); setLocation("") }}>
                 Clear all
               </Button>
             </div>
           </div>
-          <div className="job-alert-banner">
-            <BellPlus />
-            <span>
-              <strong>
+          <div className="job-alert-banner flex flex-col sm:flex-row sm:items-center gap-3 rounded-xl border border-[#0369A1]/20 p-4 mb-4">
+            <BellPlus className="h-5 w-5 shrink-0 text-[var(--primary)]" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <strong className="block text-sm font-semibold text-[var(--ink)]">
                 {alertCreated
                   ? "Your alert is active."
                   : "Get notified when new jobs match this search."}
               </strong>
-              {alertCreated && (
-                <small>We’ll notify you about relevant roles.</small>
-              )}
-            </span>
-            <Button onClick={() => setAlertCreated(!alertCreated)}>
-              {alertCreated ? "Alert created" : "Create alert"}
+              <small className="block text-xs text-[var(--muted)] leading-relaxed">
+                Alerts use the keyword, location and one work mode. Other filters are excluded.
+              </small>
+            </div>
+            <Button className="shrink-0" disabled={alertSaving} onClick={() => alertCreated ? navigate("/candidate/toolkit?tab=alerts") : void createSearchAlert()}>
+              {alertSaving ? "Saving…" : alertCreated ? "Manage alerts" : "Create alert"}
             </Button>
           </div>
           {shown.map((job) => (
-            <Card className="market-job reference-market-job" key={job.title}>
-              <div className="market-job-top">
-                <span className="company-logo">{job.initial}</span>
-                <div>
-                  <h2>{job.title}</h2>
-                  <p>{job.company}</p>
+            <Card className="market-job reference-market-job space-y-3 p-5 mb-3" key={job.id}>
+              <div className="market-job-top flex items-start gap-3">
+                <span className="company-logo shrink-0">{job.initial}</span>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setDetailJobId(job.id)}
+                    className="text-left hover:text-[#0369A1] transition cursor-pointer"
+                  >
+                    <h2 className="text-base font-bold text-[var(--ink)] leading-snug">{job.title}</h2>
+                  </button>
+                  <p className="text-xs font-medium text-[var(--muted)]">{job.company}</p>
                 </div>
                 <Button
                   variant="ghost"
-                  className="match-detail-button"
-                  onClick={() => setInsightJob(job.title)}
+                  className="match-detail-button inline-flex items-center gap-2 shrink-0 px-2.5 py-1.5"
+                  onClick={() => setInsightJob(job.id)}
                 >
                   <Badge tone="green">{job.match}% match</Badge>
-                  <ChevronRight />
+                  {job.openings != null && (
+                    <small className="text-xs font-medium text-[var(--muted)] whitespace-nowrap">
+                      {job.openings} {job.openings === 1 ? "opening" : "openings"}
+                    </small>
+                  )}
+                  <ChevronRight className="h-4 w-4 text-[var(--muted)]" />
                 </Button>
               </div>
-              <div className="job-meta">
-                <span>
-                  <MapPin /> {job.location} · {job.mode}
+              <div className="job-meta flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <MapPin className="h-3.5 w-3.5 shrink-0" /> {job.location} · {job.mode}
                 </span>
-                <span>
-                  <IndianRupee /> {job.salary}
+                <span className="inline-flex items-center gap-1.5">
+                  <IndianRupee className="h-3.5 w-3.5 shrink-0" /> {job.salary}
                 </span>
-                <span>
-                  <BriefcaseBusiness /> {job.experience}
+                <span className="inline-flex items-center gap-1.5">
+                  <BriefcaseBusiness className="h-3.5 w-3.5 shrink-0" /> {job.experience}
                 </span>
               </div>
-              <div className="market-skill-row">
+              <div className="market-skill-row flex flex-wrap items-center gap-1.5">
                 {job.skills.map((skill) => (
                   <Badge key={skill}>{skill}</Badge>
                 ))}
               </div>
-              <div className="market-job-foot">
-                <span className="compare-control">
+              <div className="market-job-foot flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[var(--border)]">
+                <span className="compare-control inline-flex items-center gap-2 text-xs text-[var(--muted)]">
                   <Input
                     type="checkbox"
-                    checked={compare.includes(job.title)}
+                    checked={compare.includes(job.id)}
                     onChange={() =>
                       setCompare(
-                        compare.includes(job.title)
-                          ? compare.filter((item) => item !== job.title)
+                        compare.includes(job.id)
+                          ? compare.filter((item) => item !== job.id)
                           : compare.length < 3
-                            ? [...compare, job.title]
+                            ? [...compare, job.id]
                             : compare,
                       )
                     }
                   />
-                  Compare
-                  <small>{job.posted}</small>
+                  <span className="font-medium text-[var(--ink)]">Compare</span>
+                  {job.posted && <small className="text-xs text-[var(--muted)]">· {job.posted}</small>}
                 </span>
-                <span>
+                <span className="inline-flex items-center gap-2">
                   <Button
                     variant="secondary"
                     aria-label={`Save ${job.title}`}
-                    onClick={() =>
-                      setSaved(
-                        saved.includes(job.title)
-                          ? saved.filter((item) => item !== job.title)
-                          : [...saved, job.title],
-                      )
-                    }
+                    onClick={() => void toggleSaveJob(job.id, job.title)}
                   >
                     <Bookmark
-                      className={saved.includes(job.title) ? "filled" : ""}
+                      className={saved.includes(job.id) ? "filled" : ""}
                     />
                   </Button>
-                  <Button onClick={() => setApply(job.title)}>
-                    Easy apply
+                  <Button
+                    disabled={appliedJobIds.has(job.id) || job.openings === 0}
+                    onClick={() => {
+                      setSelectedResumeId(defaultResume?.id || "")
+                      setApplyCoverNote("")
+                      setApply(job.id)
+                    }}
+                  >
+                    {appliedJobIds.has(job.id) ? "Applied" : job.openings === 0 ? "Position filled" : "Easy apply"}
                   </Button>
                 </span>
               </div>
             </Card>
           ))}
           {!shown.length && (
-            <Card className="market-no-results">
-              <Search />
-              <h2>No exact matches found</h2>
-              <p>Try removing a keyword or clearing your filters.</p>
-              <Button variant="secondary" onClick={() => setQuery("")}>
+            <Card className="market-no-results flex flex-col items-center justify-center text-center gap-3 p-10">
+              <Search className="h-8 w-8 text-[var(--muted)]" />
+              <h2 className="text-lg font-bold text-[var(--ink)]">No exact matches found</h2>
+              {correction && <Button variant="secondary" onClick={() => setQuery(correction)}>Search for {correction}</Button>}
+              <p className="text-sm text-[var(--muted)]">Try removing a keyword or clearing your filters.</p>
+              <Button variant="secondary" onClick={() => { setQuery(""); setLocation(""); setFilters([]) }}>
                 Clear search
               </Button>
             </Card>
@@ -2044,17 +2118,19 @@ export function MarketplacePage() {
         </section>
       </div>
       {compare.length > 0 && (
-        <div className="compare-dock">
-          <span className="compare-dock-icon">
+        <div className="compare-dock flex items-center gap-3 p-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-lg">
+          <span className="compare-dock-icon shrink-0">
             <GitCompareArrows />
           </span>
-          <span>
-            <strong>
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <strong className="block text-sm font-semibold text-[var(--ink)]">
               {compare.length} role{compare.length > 1 ? "s" : ""} selected
             </strong>
-            <small>Select up to 3 jobs for side-by-side comparison</small>
-          </span>
-          <div className="compare-company-list">
+            <small className="block text-xs text-[var(--muted)]">
+              Select up to 3 jobs for side-by-side comparison
+            </small>
+          </div>
+          <div className="compare-company-list flex items-center gap-1.5">
             {comparedJobs.map((job) => (
               <span className="company-logo" key={job.title}>
                 {job.initial}
@@ -2083,7 +2159,7 @@ export function MarketplacePage() {
             </Button>
             <Button
               onClick={() => {
-                setApply(selectedInsight?.title || null)
+                setApply(selectedInsight?.id || null)
                 setInsightJob(null)
               }}
             >
@@ -2092,57 +2168,107 @@ export function MarketplacePage() {
           </>
         }
       >
-        {selectedInsight && (
-          <div className="fit-insight">
-            <div className="fit-insight-hero">
-              <span>
-                <strong>{selectedInsight.match}%</strong>
-                <small>evidence-based fit</small>
-              </span>
-              <div>
-                <Badge tone="purple">Advisory, not a hiring decision</Badge>
-                <h3>{selectedInsight.title}</h3>
-                <p>{selectedInsight.company}</p>
+        {selectedInsight && (() => {
+          const matchedSkills = selectedInsight.skills.filter((skill) =>
+            candSkillSet.has(skill.trim().toLowerCase()),
+          )
+          const missingSkills = selectedInsight.skills.filter(
+            (skill) => !candSkillSet.has(skill.trim().toLowerCase()),
+          )
+          return (
+            <div className="space-y-4">
+              {/* Hero match summary */}
+              <div className="flex items-center gap-4 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4">
+                <div className="flex h-16 w-16 shrink-0 flex-col items-center justify-center rounded-2xl bg-[var(--purple-soft)] text-[var(--purple)] ring-1 ring-[var(--purple)]/20">
+                  <span className="text-xl font-extrabold leading-none tabular-nums">
+                    {selectedInsight.match}%
+                  </span>
+                  <span className="mt-1 text-[10px] font-semibold uppercase tracking-wide opacity-80">
+                    fit
+                  </span>
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <Badge tone="purple">Advisory, not a hiring decision</Badge>
+                  <h3 className="truncate text-base font-bold text-[var(--ink)] leading-snug">
+                    {selectedInsight.title}
+                  </h3>
+                  <p className="text-xs font-medium text-[var(--muted)]">
+                    {selectedInsight.company}
+                  </p>
+                </div>
               </div>
-            </div>
-            {[
-              [
-                "Skills evidence",
-                94,
-                "Your React and TypeScript work samples strongly support this role.",
-              ],
-              [
-                "Experience alignment",
-                88,
-                "Your 6 years of product experience sits within the requested range.",
-              ],
-              [
-                "Work preferences",
-                96,
-                `${selectedInsight.mode} and ${selectedInsight.location} match your preferences.`,
-              ],
-            ].map(([label, value, text]) => (
-              <div className="fit-factor" key={String(label)}>
-                <span>
-                  <strong>{label}</strong>
-                  <b>{value}%</b>
-                </span>
-                <Progress value={Number(value)} tone="purple" />
-                <p>{text}</p>
-              </div>
-            ))}
-            <div className="fit-gap">
-              <CircleAlert />
-              <span>
-                <strong>Potential gap: {selectedInsight.missing}</strong>
-                <p>
-                  This skill was not found in your profile. You can still apply
-                  and add relevant evidence if available.
+
+              {/* Skills match breakdown */}
+              <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+                <div className="flex items-center justify-between gap-2 text-sm">
+                  <strong className="font-semibold text-[var(--ink)]">Skills match</strong>
+                  <span className="font-bold text-[var(--purple)] tabular-nums">
+                    {selectedInsight.match}%
+                  </span>
+                </div>
+                <Progress value={selectedInsight.match} tone="purple" />
+                <p className="text-xs text-[var(--muted)]">
+                  {matchedSkills.length} of {selectedInsight.skills.length} listed skills found in your profile.
                 </p>
-              </span>
+                {selectedInsight.skills.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {matchedSkills.map((skill) => (
+                      <span
+                        key={`m-${skill}`}
+                        className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700"
+                      >
+                        ✓ {skill}
+                      </span>
+                    ))}
+                    {missingSkills.map((skill) => (
+                      <span
+                        key={`g-${skill}`}
+                        className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700"
+                      >
+                        + {skill}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Role details grid */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 p-3.5">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    Experience requested
+                  </span>
+                  <strong className="mt-1 block text-sm font-semibold text-[var(--ink)]">
+                    {selectedInsight.experience}
+                  </strong>
+                </div>
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 p-3.5">
+                  <span className="block text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+                    Work location
+                  </span>
+                  <strong className="mt-1 block text-sm font-semibold text-[var(--ink)]">
+                    {[selectedInsight.mode, selectedInsight.location].filter(Boolean).join(" · ") || "Not specified"}
+                  </strong>
+                </div>
+              </div>
+
+              {/* Potential gap callout */}
+              {selectedInsight.missing && (
+                <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
+                  <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div className="min-w-0 space-y-0.5">
+                    <strong className="block text-sm font-semibold text-amber-900">
+                      Potential gap: {selectedInsight.missing}
+                    </strong>
+                    <p className="text-xs leading-relaxed text-amber-800/90">
+                      This skill was not found in your profile. You can still apply and highlight relevant experience if available.
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
-          </div>
-        )}
+          )
+        })()}
       </Modal>
       <Modal
         open={compareOpen}
@@ -2152,8 +2278,8 @@ export function MarketplacePage() {
       >
         <div className="job-compare-grid">
           <span />
-          {comparedJobs.map((job) => (
-            <div className="compare-job-head" key={job.title}>
+            {comparedJobs.map((job) => (
+            <div className="compare-job-head" key={job.id}>
               <span className="company-logo">{job.initial}</span>
               <strong>{job.title}</strong>
               <small>{job.company}</small>
@@ -2168,7 +2294,7 @@ export function MarketplacePage() {
             <Fragment key={label}>
               <strong className="compare-label">{label}</strong>
               {comparedJobs.map((job) => (
-                <span key={`${job.title}-${key}`}>
+                <span key={`${job.id}-${key}`}>
                   {String(job[(key as keyof typeof job)])}
                   {suffix}
                 </span>
@@ -2180,15 +2306,37 @@ export function MarketplacePage() {
       <Modal
         open={!!apply}
         onClose={() => setApply(null)}
-        title={`Apply to ${apply}`}
+        title={`Apply to ${selectedApplyJob?.title || "role"}`}
         footer={
           <>
             <Button variant="secondary" onClick={() => setApply(null)}>
               Cancel
             </Button>
             <Button
-              onClick={() => {
-                setToast(`Application submitted to ${apply}`)
+              disabled={submitting || !applyScreening.complete}
+              onClick={async () => {
+                const targetJob = selectedApplyJob
+                if (!targetJob) {
+                  setApply(null)
+                  return
+                }
+                const chosenResume =
+                  resumeVersions.find((r) => r.id === selectedResumeId) || defaultResume
+                setSubmitting(true)
+                const result = await submitApplication({
+                  jobId: targetJob.id,
+                  jobTitle: targetJob.title,
+                  company: targetJob.company,
+                  location: targetJob.location,
+                  salary: targetJob.salary,
+                  resumeId: chosenResume && !chosenResume.id.startsWith("cv-ver-") ? chosenResume.id : undefined,
+                  resumeUsed: chosenResume?.title || "Default Profile Resume",
+                  coverNote: applyCoverNote.trim() || undefined,
+                  screeningAnswers: applyScreening.answers,
+                })
+                setSubmitting(false)
+                if (!result) { setToast("Application could not be submitted. Please try again."); return }
+                setToast(`Application submitted to ${targetJob.company} for ${targetJob.title}`)
                 setApply(null)
               }}
             >
@@ -2209,13 +2357,29 @@ export function MarketplacePage() {
         </div>
         <label>
           Attach CV Version
-          <Select>
-            <option>Default Profile Resume</option>
+          <Select
+            value={selectedResumeId || defaultResume?.id || ""}
+            onChange={(e) => setSelectedResumeId(e.target.value)}
+          >
+            {resumeVersions.length > 0 ? (
+              resumeVersions.map((cv) => (
+                <option key={cv.id} value={cv.id}>
+                  {cv.title} ({cv.fileName})
+                </option>
+              ))
+            ) : (
+              <option value="">Default Profile Resume</option>
+            )}
           </Select>
         </label>
         <label>
           Why are you interested?
-          <textarea className="textarea" placeholder="Share a short note…" />
+          <textarea
+            className="textarea"
+            placeholder="Share a short note…"
+            value={applyCoverNote}
+            onChange={(e) => setApplyCoverNote(e.target.value)}
+          />
         </label>
         <label className="application-consent-row">
           <Input type="checkbox" defaultChecked />
@@ -2227,7 +2391,64 @@ export function MarketplacePage() {
             </small>
           </span>
         </label>
+        <ScreeningQuestions screening={applyScreening} />
       </Modal>
+      {detailJobId && (() => {
+        const detail = marketJobs.find((j) => j.id === detailJobId)
+        if (!detail) return null
+        return (
+          <div className="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-white border-l border-gray-200 shadow-2xl p-6 overflow-y-auto space-y-5">
+            <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-4">
+              <div>
+                <Badge tone="green">{detail.match}% Match</Badge>
+                <h2 className="text-xl font-extrabold text-gray-900 mt-2">{detail.title}</h2>
+                <p className="text-sm text-gray-600">{detail.company} · {detail.location}</p>
+              </div>
+              <Button variant="ghost" onClick={closeDetailDrawer}>×</Button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-gray-50 border border-gray-200">
+                <span className="text-gray-500 block">Salary</span>
+                <strong className="text-gray-900">{detail.salary}</strong>
+              </div>
+              <div className="p-3 rounded-xl bg-gray-50 border border-gray-200">
+                <span className="text-gray-500 block">Experience</span>
+                <strong className="text-gray-900">{detail.experience}</strong>
+              </div>
+            </div>
+            {detail.skills.length > 0 && (
+              <div>
+                <span className="text-xs font-bold text-gray-700 block mb-2">Required Skills</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {detail.skills.map((s) => <Badge key={s}>{s}</Badge>)}
+                </div>
+              </div>
+            )}
+            <div className="flex gap-2 pt-2">
+              <Button
+                variant="secondary"
+                className="flex-1"
+                onClick={() => void toggleSaveJob(detail.id, detail.title)}
+              >
+                {saved.includes(detail.id) ? "Saved" : "Save job"}
+              </Button>
+              <Button
+                className="flex-1"
+                disabled={appliedJobIds.has(detail.id) || detail.openings === 0}
+                onClick={() => {
+                  closeDetailDrawer()
+                  setSelectedResumeId(defaultResume?.id || "")
+                  setApplyCoverNote("")
+                  setApply(detail.id)
+                }}
+              >
+                {appliedJobIds.has(detail.id) ? "Applied" : detail.openings === 0 ? "Position filled" : "Easy apply"}
+              </Button>
+            </div>
+          </div>
+        )
+      })()}
+
       {toast && (
         <div className="toast">
           <CheckCircle2 /> {toast}
@@ -2240,26 +2461,68 @@ export function MarketplacePage() {
   )
 }
 
+function ApplicationHistory({ applicationId }: { applicationId: string }) {
+  const [history, setHistory] = useState<Array<{ fromStage?: string; toStage: string; createdAt: string }> | null>(null)
+  const [error, setError] = useState("")
+  useEffect(() => {
+    const controller = new AbortController()
+    setHistory(null)
+    setError("")
+    const token = getToken()
+    void fetch(`/api/applications/${encodeURIComponent(applicationId)}/history`, {
+      credentials: "include", signal: controller.signal,
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }).then(async (res) => {
+      if (!res.ok) throw new Error("Unable to load application history.")
+      const data = await res.json() as { history?: Array<{ fromStage?: string; toStage: string; createdAt: string }> }
+      if (!controller.signal.aborted) setHistory(data.history || [])
+    }).catch(() => { if (!controller.signal.aborted) setError("Unable to load application history.") })
+    return () => controller.abort()
+  }, [applicationId])
+  return <section className="space-y-2">
+    <h3 className="font-semibold">Status history</h3>
+    {error ? <p role="alert">{error}</p> : history === null ? <p>Loading history…</p> : history.length === 0
+      ? <p className="text-xs text-[var(--muted)]">No recorded status changes yet.</p>
+      : <ul className="space-y-1 text-xs">{history.map((entry, index) => <li key={`${entry.createdAt}-${index}`}>
+          {entry.fromStage ? `${entry.fromStage} → ` : ""}{entry.toStage} · {new Date(entry.createdAt).toLocaleDateString()}
+        </li>)}</ul>}
+  </section>
+}
+
 export function CandidateApplicationsPage() {
   const { applicationsList, withdrawApplication } = useAppState()
   const [statusFilter, setStatusFilter] = useState("All")
   const [search, setSearch] = useState("")
   const [detailApp, setDetailApp] = useState<CandidateApplication | null>(null)
+  const handledAppIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("applicationId")
+    if (id && handledAppIdRef.current !== id) {
+      const match = applicationsList.find((app) => app.id === id)
+      if (match) {
+        handledAppIdRef.current = id
+        setDetailApp(match)
+      }
+    }
+  }, [applicationsList])
   const steps = [
     "Applied",
     "Under review",
-    "Screening",
     "Shortlisted",
+    "Assessment",
     "Interview",
     "Offer",
+    "Hired",
+    "Joined",
   ]
   const filteredApps = applicationsList.filter((app) => {
     const matchStatus = statusFilter === "All" || app.stage === statusFilter
-    const q = search.trim().toLowerCase()
-    const matchQuery =
-      !q ||
-      app.jobTitle.toLowerCase().includes(q) ||
-      app.company.toLowerCase().includes(q)
+    const matchQuery = matchesSearchQuery(search, [
+      app.jobTitle,
+      app.company,
+      app.location,
+      app.stage,
+    ])
     return matchStatus && matchQuery
   })
 
@@ -2269,11 +2532,11 @@ export function CandidateApplicationsPage() {
         eyebrow="Application tracker"
         title="My applications"
         text="Stay informed at every step of your job search."
-        action={<Badge tone="blue">{applicationsList.length} active</Badge>}
+        action={<Badge tone="blue">{applicationsList.filter((app) => !["Hired", "Joined", "Rejected", "Withdrawn"].includes(app.stage)).length} active</Badge>}
       />
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex flex-wrap gap-2">
-          {["All", "Applied", "Shortlisted", "Interview", "Offer"].map((st) => (
+          {["All", "Applied", "Under review", "Shortlisted", "Assessment", "Interview", "Offer", "Hired", "Joined", "Rejected", "Withdrawn"].map((st) => (
             <Button
               key={st}
               variant={statusFilter === st ? "primary" : "secondary"}
@@ -2293,7 +2556,7 @@ export function CandidateApplicationsPage() {
       </div>
       <div className="application-list">
         {filteredApps.map((app) => {
-          const stepIndex = Math.max(0, steps.indexOf(app.stage))
+          const stepIndex = steps.indexOf(app.stage)
           return (
             <Card key={app.id} className="application-card">
               <div className="application-head">
@@ -2316,14 +2579,14 @@ export function CandidateApplicationsPage() {
                   {app.stage}
                 </Badge>
               </div>
-              <div className="application-stepper">
+              {stepIndex >= 0 && <div className="application-stepper">
                 {steps.map((step, i) => (
                   <div className={i <= stepIndex ? "done" : ""} key={step}>
                     <span>{i < stepIndex ? <Check /> : i + 1}</span>
                     <small>{step}</small>
                   </div>
                 ))}
-              </div>
+              </div>}
               <div className="application-update">
                 <Clock3 />
                 <span>
@@ -2357,6 +2620,7 @@ export function CandidateApplicationsPage() {
             <>
               <Button
                 variant="danger"
+                disabled={["Hired", "Joined", "Withdrawn", "Rejected"].includes(detailApp.stage)}
                 onClick={() => {
                   withdrawApplication(detailApp.id)
                   setDetailApp(null)
@@ -2375,6 +2639,8 @@ export function CandidateApplicationsPage() {
             <p><strong>Location &amp; Salary:</strong> {detailApp.location} · {detailApp.salary}</p>
             <p><strong>Applied:</strong> {detailApp.appliedDate}</p>
             <p><strong>Resume Submitted:</strong> {detailApp.resumeUsed}</p>
+            <ApplicationHistory applicationId={detailApp.id} />
+            <ApplicationCheckIn applicationId={detailApp.id} mode="candidate" />
             {detailApp.coverNote && (
               <div className="p-3 rounded-lg bg-gray-50 border border-gray-200">
                 <strong className="block text-xs mb-1">Cover Note</strong>
@@ -2390,7 +2656,7 @@ export function CandidateApplicationsPage() {
 
 export function CandidateProfileSelfPage() {
   const navigate = useNavigate()
-  const { user } = useAuth()
+  const { user, refreshMe } = useAuth()
   const { candidateProfile, updateCandidateProfile, resumeVersions, applicationsList } = useAppState()
 
   const [profileTab, setProfileTab] = useState<"view" | "insights">("view")
@@ -2448,36 +2714,190 @@ export function CandidateProfileSelfPage() {
     return defaultExt
   })
 
-  const saveExt = (next: typeof ext) => {
+  useEffect(() => {
+    let active = true
+    const token = getToken()
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    fetch("/api/candidates/me/extended-profile", { credentials: "include", headers })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { extendedProfile?: Partial<typeof defaultExt> | null }
+        if (active && data.extendedProfile) {
+          const parsed = data.extendedProfile
+          const merged: typeof defaultExt = {
+            ...defaultExt,
+            ...parsed,
+            education: Array.isArray(parsed.education) ? parsed.education : [],
+            internships: Array.isArray(parsed.internships) ? parsed.internships : [],
+            projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+            accomplishments: Array.isArray(parsed.accomplishments) ? parsed.accomplishments : [],
+            competitiveExams: Array.isArray(parsed.competitiveExams) ? parsed.competitiveExams : [],
+            academicAchievements: Array.isArray(parsed.academicAchievements) ? parsed.academicAchievements : [],
+            languages: Array.isArray(parsed.languages) ? parsed.languages : [],
+          }
+          setExt(merged)
+          try {
+            localStorage.setItem(extKey, JSON.stringify(merged))
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [extKey])
+
+  const saveExt = async (next: typeof ext): Promise<{ ok: boolean; error?: string }> => {
+    const prev = ext
     setExt(next)
     try {
       localStorage.setItem(extKey, JSON.stringify(next))
     } catch {
       // ignore
     }
+    const token = getToken()
+    const { phoneVerified: _ignored, ...payload } = next
+    try {
+      const res = await fetch("/api/candidates/me/extended-profile", {
+        method: "PUT",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+      })
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+        const message = errBody.error || `Failed to save profile details (HTTP ${res.status})`
+        setExt(prev)
+        try {
+          localStorage.setItem(extKey, JSON.stringify(prev))
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: message }
+      }
+      return { ok: true }
+    } catch {
+      setExt(prev)
+      try {
+        localStorage.setItem(extKey, JSON.stringify(prev))
+      } catch {
+        // ignore
+      }
+      return { ok: false, error: "Network error while saving profile details." }
+    }
   }
 
-  const [activeModal, setActiveModal] = useState<
-    | null
-    | "basic"
-    | "preferences"
-    | "education"
-    | "skills"
-    | "languages"
-    | "internships"
-    | "projects"
-    | "summary"
-    | "accomplishment"
-    | "exams"
-    | "employment"
-    | "achievements"
+  // Hybrid Inline + Slide-Over UX state (preserved per-section drafts)
+  const [inlineOpen, setInlineOpen] = useState<{
+    basic?: boolean
+    preferences?: boolean
+    summary?: boolean
+    exams?: boolean
+    achievements?: boolean
+  }>({})
+  const [drawerSection, setDrawerSection] = useState<
+    null | "education" | "employment" | "internships" | "projects" | "accomplishment"
   >(null)
-  const [modalTitle, setModalTitle] = useState("")
-  const [tempVal1, setTempVal1] = useState("")
-  const [tempVal2, setTempVal2] = useState("")
-  const [tempVal3, setTempVal3] = useState("")
-  const [tempVal4, setTempVal4] = useState("")
+  const [accCategory, setAccCategory] = useState("Certifications")
+
+  const [basicDraft, setBasicDraft] = useState({
+    fullName: draft.fullName,
+    email: draft.email,
+    city: draft.city,
+    phone: draft.phone,
+    headline: draft.headline,
+    gender: ext.gender,
+    dob: ext.dob,
+  })
+  const [prefsDraft, setPrefsDraft] = useState({
+    preferredJobType: ext.preferredJobType,
+    availability: ext.availability,
+    preferredLocation: ext.preferredLocation,
+  })
+  const [summaryDraft, setSummaryDraft] = useState(draft.summary)
+  const [examDraft, setExamDraft] = useState({ name: "", score: "", year: "" })
+  const [achievementDraft, setAchievementDraft] = useState("")
+
+  const [eduDraft, setEduDraft] = useState({ level: "Graduation / Diploma", degree: "", institute: "", year: "" })
+  const [empDraft, setEmpDraft] = useState({ role: "", company: "", period: "", impact: "" })
+  const [internDraft, setInternDraft] = useState({ role: "", company: "", period: "", summary: "" })
+  const [projectDraft, setProjectDraft] = useState({ title: "", role: "", summary: "" })
+  const [accDraft, setAccDraft] = useState({ title: "", url: "" })
+
+  const [skillInput, setSkillInput] = useState("")
+  const [langNameInput, setLangNameInput] = useState("")
+  const [langProfInput, setLangProfInput] = useState("Proficient")
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({})
   const [toast, setToast] = useState("")
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(""), 4500)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const clearError = (key: string) => {
+    setFormErrors((prev) => {
+      if (!prev[key]) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+  }
+
+  const handleAddSkill = async () => {
+    const raw = skillInput.trim()
+    if (!raw) {
+      setFormErrors((p) => ({ ...p, skill: "Enter at least one skill" }))
+      return
+    }
+    const items = raw.split(",").map((s) => s.trim()).filter(Boolean)
+    const existingLower = new Set(draft.skills.map((s) => s.toLowerCase()))
+    const added = items.filter((s) => !existingLower.has(s.toLowerCase()))
+    if (added.length === 0) {
+      setFormErrors((p) => ({ ...p, skill: "Skill already added" }))
+      return
+    }
+    const prevSkills = draft.skills
+    const merged = Array.from(new Set([...draft.skills, ...added]))
+    setDraft({ ...draft, skills: merged })
+    const res = await updateCandidateProfile({ skills: merged }, { immediate: true })
+    if (!res.ok) {
+      setDraft((d) => ({ ...d, skills: prevSkills }))
+      setFormErrors((p) => ({ ...p, skill: res.error || "Failed to save skills" }))
+      setToast(res.error || "Failed to save skills")
+      return
+    }
+    setSkillInput("")
+    clearError("skill")
+    setToast(`Added ${added.join(", ")}`)
+  }
+
+  const handleAddLanguage = async () => {
+    const name = langNameInput.trim()
+    if (!name) {
+      setFormErrors((p) => ({ ...p, language: "Language name is required" }))
+      return
+    }
+    if (ext.languages.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+      setFormErrors((p) => ({ ...p, language: "Language already added" }))
+      return
+    }
+    const res = await saveExt({ ...ext, languages: [...ext.languages, { name, proficiency: langProfInput.trim() || "Proficient" }] })
+    if (!res.ok) {
+      setFormErrors((p) => ({ ...p, language: res.error || "Failed to save language" }))
+      setToast(res.error || "Failed to save language")
+      return
+    }
+    setLangNameInput("")
+    clearError("language")
+    setToast(`Added language: ${name}`)
+  }
 
   const { completionPct, missingCount } = computeCandidateProfileCompletion({
     fullName: draft.fullName,
@@ -2504,225 +2924,342 @@ export function CandidateProfileSelfPage() {
   }
 
   const quickLinks = [
-    { id: "sec-preferences", label: "Preference", hasAdd: !ext.preferredJobType || !ext.preferredLocation, onAdd: () => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") } },
-    { id: "sec-education", label: "Education", hasAdd: ext.education.length === 0, onAdd: () => { setTempVal1("Graduation / Diploma"); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("education") } },
-    { id: "sec-skills", label: "Key skills", hasAdd: draft.skills.length === 0, onAdd: () => { setTempVal1(""); setActiveModal("skills") } },
-    { id: "sec-languages", label: "Languages", hasAdd: ext.languages.length === 0, onAdd: () => { setTempVal1(""); setTempVal2("Proficient"); setActiveModal("languages") } },
-    { id: "sec-internships", label: "Internships", hasAdd: ext.internships.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("internships") } },
-    { id: "sec-projects", label: "Projects", hasAdd: ext.projects.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("projects") } },
-    { id: "sec-summary", label: "Profile summary", hasAdd: !draft.summary.trim(), onAdd: () => { setTempVal1(draft.summary); setActiveModal("summary") } },
+    { id: "sec-preferences", label: "Preference", hasAdd: !ext.preferredJobType || !ext.preferredLocation, onAdd: () => { setInlineOpen((p) => ({ ...p, preferences: true })); scrollToSection("sec-preferences") } },
+    { id: "sec-education", label: "Education", hasAdd: ext.education.length === 0, onAdd: () => setDrawerSection("education") },
+    { id: "sec-skills", label: "Skills", hasAdd: draft.skills.length === 0, onAdd: () => scrollToSection("sec-skills") },
+    { id: "sec-languages", label: "Languages", hasAdd: ext.languages.length === 0, onAdd: () => scrollToSection("sec-languages") },
+    { id: "sec-internships", label: "Internships", hasAdd: ext.internships.length === 0, onAdd: () => setDrawerSection("internships") },
+    { id: "sec-projects", label: "Projects", hasAdd: ext.projects.length === 0, onAdd: () => setDrawerSection("projects") },
+    { id: "sec-summary", label: "Summary", hasAdd: !draft.summary.trim(), onAdd: () => { setInlineOpen((p) => ({ ...p, summary: true })); scrollToSection("sec-summary") } },
     { id: "sec-accomplishments", label: "Accomplishments", hasAdd: false, onAdd: () => scrollToSection("sec-accomplishments") },
-    { id: "sec-exams", label: "Competitive exams", hasAdd: ext.competitiveExams.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") } },
-    { id: "sec-employment", label: "Employment", hasAdd: draft.experience.length === 0, onAdd: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("employment") } },
-    { id: "sec-achievements", label: "Academic achievements", hasAdd: false, onAdd: () => { setTempVal1(""); setActiveModal("achievements") } },
+    { id: "sec-exams", label: "Competitive exams", hasAdd: ext.competitiveExams.length === 0, onAdd: () => { setInlineOpen((p) => ({ ...p, exams: true })); scrollToSection("sec-exams") } },
+    { id: "sec-employment", label: "Employment", hasAdd: draft.experience.length === 0, onAdd: () => setDrawerSection("employment") },
+    { id: "sec-achievements", label: "Academic achievements", hasAdd: false, onAdd: () => { setInlineOpen((p) => ({ ...p, achievements: true })); scrollToSection("sec-achievements") } },
     { id: "sec-resume", label: "Resume", hasAdd: false, onAdd: () => navigate("/candidate/resume") },
   ]
 
   return (
-    <div className="min-h-screen bg-[#F8F9FA] -mx-4 px-4 py-6">
-      <div className="max-w-[1120px] mx-auto space-y-6">
-        {/* 1. TOP HERO PROFILE CARD (Naukri Exact Layout) */}
-        <div className="bg-white rounded-[20px] border border-slate-100 shadow-[0_2px_12px_rgba(15,23,42,0.04)] p-6">
+    <div className="min-h-screen bg-[var(--canvas)] -mx-4 px-4 py-6">
+      <div className="max-w-[1140px] mx-auto space-y-6">
+        {/* 1. PROFILE HEADER CARD (Blended Ring + Checklist + Light Sky Blue + Dark Borders) */}
+        <section className="bg-[var(--surface)] rounded-2xl border border-[var(--border)] shadow-[var(--shadow)] p-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-            {/* Avatar with #F05537 Ring & Pill */}
+            {/* Circular Progress Ring Avatar */}
             <div className="lg:col-span-2 flex flex-col items-center justify-center">
               <div className="relative">
                 <div
-                  className="home-avatar-ring w-[116px] h-[116px]"
+                  className="home-avatar-ring w-[108px] h-[108px]"
                   style={{ "--p": completionPct } as CSSProperties}
                 >
-                  <span className="text-2xl font-bold">{displayInitials}</span>
+                  <span className="!w-[92px] !h-[92px] text-xl font-bold">{displayInitials}</span>
                 </div>
-                <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 bg-white border border-slate-100 shadow-xs rounded-full px-2.5 py-0.5 text-[11px] font-bold text-[#F05537]">
+                <span className="absolute -bottom-2 left-1/2 -translate-x-1/2 bg-[var(--surface)] border border-[var(--border)] rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-[var(--primary)] tabular-nums">
                   {completionPct}%
                 </span>
               </div>
             </div>
 
-            {/* Center Info */}
+            {/* Center Identity & Metadata */}
             <div className="lg:col-span-6 space-y-2.5">
-              <div className="flex items-center gap-2">
-                <h1 className="text-xl sm:text-[22px] font-bold text-[#121224] tracking-tight">
-                  {displayName}
-                </h1>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTempVal1(draft.fullName)
-                    setTempVal2(draft.city)
-                    setTempVal3(draft.phone)
-                    setTempVal4(draft.headline)
-                    setActiveModal("basic")
-                  }}
-                  className="text-xs font-semibold text-[#275DF5] hover:underline cursor-pointer"
-                  title="Edit profile"
-                >
-                  Edit
-                </button>
-              </div>
-              <div className="text-xs text-[#474D6A] space-y-0.5">
-                <div className="font-semibold text-[#121224]">
-                  {draft.headline || "Add your headline / degree"}
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <h1 className="text-xl sm:text-2xl font-semibold text-[var(--ink)] tracking-tight">
+                    {displayName}
+                  </h1>
+                  <p className="text-xs sm:text-sm font-medium text-[var(--muted)]">
+                    {draft.headline || "Add a role headline"}
+                    {ext.education[0]?.institute ? ` · ${ext.education[0].institute}` : ""}
+                  </p>
                 </div>
-                {ext.education[0] && (
-                  <div className="text-[#717B9E]">{ext.education[0].institute}</div>
-                )}
+                <Button
+                  variant="secondary"
+                  className="h-8 px-3 text-xs shrink-0 border border-[var(--border)]"
+                  onClick={() => setInlineOpen((p) => ({ ...p, basic: !p.basic }))}
+                >
+                  {inlineOpen.basic ? "Close" : "Edit details"}
+                </Button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2 gap-x-6 pt-3 mt-2 border-t border-slate-100 text-xs text-[#474D6A]">
-                <div className="flex items-center gap-2">
-                  <MapPin size={14} className="text-[#717B9E] shrink-0" />
-                  <span>{draft.city || "Hyderabad"}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span>{draft.phone || "Add phone"}</span>
-                  {ext.phoneVerified && (
-                    <CheckCircle2 size={14} className="text-[#47B749] shrink-0" />
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <UserRound size={14} className="text-[#717B9E] shrink-0" />
-                  {ext.gender ? (
-                    <span>{ext.gender}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTempVal1(draft.fullName)
-                        setTempVal2(draft.city)
-                        setTempVal3(draft.phone)
-                        setTempVal4(draft.headline)
-                        setActiveModal("basic")
-                      }}
-                      className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
-                    >
-                      Add Gender
-                    </button>
-                  )}
-                </div>
-                <div className="flex items-center gap-2 truncate">
-                  <span className="truncate">{draft.email}</span>
-                  <CheckCircle2 size={14} className="text-[#47B749] shrink-0" />
-                </div>
-                <div className="flex items-center gap-2">
-                  <CalendarDays size={14} className="text-[#717B9E] shrink-0" />
-                  {ext.dob ? (
-                    <span>{ext.dob}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTempVal1(draft.fullName)
-                        setTempVal2(draft.city)
-                        setTempVal3(draft.phone)
-                        setTempVal4(draft.headline)
-                        setActiveModal("basic")
-                      }}
-                      className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
-                    >
-                      Add birthday
-                    </button>
-                  )}
-                </div>
-              </div>
+                {inlineOpen.basic ? (
+                  <div className="pt-3 border-t border-[var(--border)] space-y-3 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block font-medium text-[var(--ink)]">
+                        Full name
+                        <Input
+                          value={basicDraft.fullName}
+                          onChange={(e) => {
+                            setBasicDraft((p) => ({ ...p, fullName: e.target.value }))
+                            clearError("basicFullName")
+                          }}
+                          className="mt-1"
+                        />
+                        {formErrors.basicFullName && (
+                          <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.basicFullName}</span>
+                        )}
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Email address
+                        <Input
+                          type="email"
+                          value={basicDraft.email}
+                          onChange={(e) => {
+                            setBasicDraft((p) => ({ ...p, email: e.target.value }))
+                            clearError("basicEmail")
+                          }}
+                          placeholder="you@example.com"
+                          className="mt-1"
+                        />
+                        {formErrors.basicEmail && (
+                          <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.basicEmail}</span>
+                        )}
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Role headline
+                        <Input
+                          value={basicDraft.headline}
+                          onChange={(e) => setBasicDraft((p) => ({ ...p, headline: e.target.value }))}
+                          placeholder="e.g. Senior Frontend Engineer"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        City
+                        <Input
+                          value={basicDraft.city}
+                          onChange={(e) => setBasicDraft((p) => ({ ...p, city: e.target.value }))}
+                          placeholder="e.g. Bengaluru"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Phone
+                        <Input
+                          value={basicDraft.phone}
+                          onChange={(e) => setBasicDraft((p) => ({ ...p, phone: e.target.value }))}
+                          placeholder="+91 ..."
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Gender
+                        <Input
+                          value={basicDraft.gender}
+                          onChange={(e) => setBasicDraft((p) => ({ ...p, gender: e.target.value }))}
+                          placeholder="Optional"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Birthday
+                        <Input
+                          type="date"
+                          value={basicDraft.dob}
+                          onChange={(e) => setBasicDraft((p) => ({ ...p, dob: e.target.value }))}
+                          className="mt-1"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-2 pt-1">
+                      <Button
+                        className="h-8 text-xs px-3"
+                        onClick={async () => {
+                          if (!basicDraft.fullName.trim()) {
+                            setFormErrors((p) => ({ ...p, basicFullName: "Full name is required" }))
+                            return
+                          }
+                          const cleanEmail = basicDraft.email.trim().toLowerCase()
+                          if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+                            setFormErrors((p) => ({ ...p, basicEmail: "Enter a valid email address" }))
+                            return
+                          }
+                          setFormErrors((p) => ({ ...p, basicFullName: "", basicEmail: "" }))
+                          const updated = {
+                            ...draft,
+                            fullName: basicDraft.fullName.trim(),
+                            email: cleanEmail,
+                            city: basicDraft.city.trim(),
+                            phone: basicDraft.phone.trim(),
+                            headline: basicDraft.headline.trim(),
+                          }
+                          const res = await updateCandidateProfile(updated, { immediate: true })
+                          if (!res.ok) {
+                            const msg = res.error || "Could not save basic details."
+                            if (msg.toLowerCase().includes("email")) {
+                              setFormErrors((p) => ({ ...p, basicEmail: msg }))
+                            }
+                            setToast(msg)
+                            return
+                          }
+                          const extRes = await saveExt({ ...ext, gender: basicDraft.gender.trim(), dob: basicDraft.dob })
+                          if (!extRes.ok) {
+                            setToast(extRes.error || "Basic details saved, but gender/DOB failed to sync.")
+                          }
+                          setDraft(updated)
+                          setInlineOpen((p) => ({ ...p, basic: false }))
+                          await refreshMe()
+                          if (extRes.ok) setToast("Basic details saved.")
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        className="h-8 text-xs px-3"
+                        onClick={() => {
+                          setBasicDraft({
+                            fullName: draft.fullName,
+                            email: draft.email,
+                            city: draft.city,
+                            phone: draft.phone,
+                            headline: draft.headline,
+                            gender: ext.gender,
+                            dob: ext.dob,
+                          })
+                          clearError("basicFullName")
+                          clearError("basicEmail")
+                          setInlineOpen((p) => ({ ...p, basic: false }))
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-2 gap-x-6 pt-3 border-t border-[var(--border)] text-xs text-[var(--muted)]">
+                    <div className="flex items-center gap-2">
+                      <MapPin size={15} strokeWidth={1.5} className="text-[var(--faint)] shrink-0" />
+                      <span>{draft.city || "Location not set"}</span>
+                    </div>
+                    <div className="flex items-center gap-2 tabular-nums">
+                      <span className="text-[var(--ink)]">{draft.phone || "No phone added"}</span>
+                      {draft.phone && ext.phoneVerified && (
+                        <CheckCircle2 size={14} strokeWidth={1.5} className="text-[var(--green)] shrink-0" />
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 truncate">
+                      <span className="truncate">{draft.email}</span>
+                      <CheckCircle2 size={14} strokeWidth={1.5} className="text-[var(--green)] shrink-0" />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CalendarDays size={15} strokeWidth={1.5} className="text-[var(--faint)] shrink-0" />
+                      <span>{ext.availability ? `Notice: ${ext.availability}` : "Availability not set"}</span>
+                    </div>
+                  </div>
+                )}
             </div>
 
-            {/* Right #FFF5EB Missing Details Box */}
-            <div className="lg:col-span-4 bg-[#FFF5EB] rounded-2xl p-4 space-y-3">
-              <div className="space-y-2.5 text-xs">
+            {/* Right Actionable Checklist Card */}
+            <div className="lg:col-span-4 bg-[var(--primary-soft)] rounded-xl border border-[var(--border)] p-4 space-y-3">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[var(--ink)]">Next steps to stand out</span>
+                <span className="text-[var(--primary)] font-semibold tabular-nums">
+                  {missingCount} left
+                </span>
+              </div>
+              <div className="space-y-2 text-xs">
                 {[
-                  { label: "Add education details", boost: "↑ 8%", action: () => setActiveModal("education") },
-                  { label: "Add preferences", boost: "↑ 7%", action: () => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") } },
-                  { label: "Add competitive exam", boost: "↑ 6%", action: () => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") } },
-                ].map((row) => (
-                  <div key={row.label} className="flex items-center justify-between gap-2">
+                  { label: "Add career preferences", done: Boolean(ext.preferredJobType && ext.preferredLocation), action: () => { setInlineOpen((p) => ({ ...p, preferences: true })); scrollToSection("sec-preferences") } },
+                  { label: "Add education details", done: ext.education.length > 0, action: () => setDrawerSection("education") },
+                  { label: "Add employment history", done: draft.experience.length > 0, action: () => setDrawerSection("employment") },
+                  { label: "Upload latest resume", done: resumeVersions.length > 0, action: () => navigate("/candidate/resume") },
+                ]
+                  .filter((item) => !item.done)
+                  .slice(0, 3)
+                  .map((row) => (
                     <button
+                      key={row.label}
                       type="button"
                       onClick={row.action}
-                      className="text-[#121224] font-medium hover:text-[#275DF5] text-left cursor-pointer"
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[var(--ink)] hover:border-[var(--primary)] text-left cursor-pointer transition-colors"
                     >
-                      {row.label}
+                      <span className="font-medium">{row.label}</span>
+                      <ArrowRight size={13} className="text-[var(--primary)] shrink-0" />
                     </button>
-                    <span className="bg-white text-[#47B749] font-bold text-[11px] px-2 py-0.5 rounded-full shrink-0">
-                      {row.boost}
-                    </span>
+                  ))}
+                {missingCount === 0 && (
+                  <div className="text-xs text-[var(--muted)]">
+                    All core sections are complete and visible to hiring teams.
                   </div>
-                ))}
+                )}
               </div>
-              <button
-                type="button"
-                onClick={() => scrollToSection("sec-preferences")}
-                className="w-full py-2.5 rounded-full bg-[#F05537] hover:bg-[#dc482c] text-white text-xs font-bold shadow-xs transition cursor-pointer"
+              <Button
+                className="w-full h-9 text-xs"
+                onClick={() => navigate("/candidate/resume")}
               >
-                Add {Math.max(1, missingCount)} missing details
-              </button>
+                <FileText size={14} strokeWidth={1.5} /> Manage resume
+              </Button>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* 2. VIEW & EDIT / ACTIVITY INSIGHTS TABS */}
-        <div className="flex items-center gap-6 border-b border-slate-200">
+        {/* 2. TABS */}
+        <div className="flex items-center gap-6 border-b border-[var(--border)]">
           <button
             type="button"
             onClick={() => setProfileTab("view")}
-            className={`pb-2.5 text-sm font-bold border-b-2 transition cursor-pointer ${
+            className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
               profileTab === "view"
-                ? "border-[#121224] text-[#121224]"
-                : "border-transparent text-[#717B9E] hover:text-[#121224]"
+                ? "border-[var(--primary)] text-[var(--ink)]"
+                : "border-transparent text-[var(--faint)] hover:text-[var(--ink)]"
             }`}
           >
-            View &amp; Edit
+            Career record
           </button>
           <button
             type="button"
             onClick={() => setProfileTab("insights")}
-            className={`pb-2.5 text-sm font-semibold border-b-2 transition cursor-pointer ${
+            className={`pb-3 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
               profileTab === "insights"
-                ? "border-[#121224] text-[#121224]"
-                : "border-transparent text-[#717B9E] hover:text-[#121224]"
+                ? "border-[var(--primary)] text-[var(--ink)]"
+                : "border-transparent text-[var(--faint)] hover:text-[var(--ink)]"
             }`}
           >
-            Activity insights
+            Activity
           </button>
         </div>
 
         {profileTab === "insights" ? (
-          <div className="bg-white rounded-[16px] border border-slate-100 shadow-2xs p-6 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-              <div className="text-[#717B9E] font-medium">Profile Completion</div>
-              <div className="text-2xl font-extrabold text-[#121224] mt-1">{completionPct}%</div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-5">
+              <div className="text-xs font-medium text-[var(--faint)]">Profile readiness</div>
+              <div className="text-2xl font-semibold text-[var(--ink)] mt-2 tabular-nums">{completionPct}%</div>
             </div>
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-              <div className="text-[#717B9E] font-medium">Active Applications</div>
-              <div className="text-2xl font-extrabold text-[#275DF5] mt-1">{applicationsList.length}</div>
+            <div className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-5">
+              <div className="text-xs font-medium text-[var(--faint)]">Active applications</div>
+              <div className="text-2xl font-semibold text-[var(--primary)] mt-2 tabular-nums">{applicationsList.length}</div>
             </div>
-            <div className="p-4 rounded-xl bg-slate-50 border border-slate-100">
-              <div className="text-[#717B9E] font-medium">Resume Versions</div>
-              <div className="text-2xl font-extrabold text-[#47B749] mt-1">{resumeVersions.length}</div>
+            <div className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-5">
+              <div className="text-xs font-medium text-[var(--faint)]">Resume versions</div>
+              <div className="text-2xl font-semibold text-[var(--ink)] mt-2 tabular-nums">{resumeVersions.length}</div>
             </div>
           </div>
         ) : (
-          /* 3. TWO-COLUMN VIEW & EDIT BODY */
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Left Quick Links Card (238px feel) */}
+          /* 3. TWO-COLUMN CAREER RECORD */
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Left Section Index */}
             <aside className="lg:col-span-3 lg:sticky lg:top-20">
-              <div className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-5 space-y-3">
-                <h2 className="text-[15px] font-bold text-[#121224]">Quick links</h2>
-                <ul className="space-y-3 text-xs">
+              <nav className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-4 space-y-2">
+                <h2 className="text-xs font-medium text-[var(--faint)] px-2 pb-1">Sections</h2>
+                <ul className="space-y-0.5 text-xs">
                   {quickLinks.map((item) => (
-                    <li key={item.id} className="flex items-center justify-between gap-2">
+                    <li key={item.id} className="flex items-center justify-between gap-2 h-8 px-2 rounded-lg hover:bg-[var(--surface-2)] transition-colors">
                       <button
                         type="button"
                         onClick={() => scrollToSection(item.id)}
-                        className="text-[#474D6A] hover:text-[#121224] font-medium text-left cursor-pointer"
+                        className="flex items-center gap-2 text-[var(--muted)] hover:text-[var(--ink)] font-medium text-left cursor-pointer truncate"
                       >
-                        {item.label}
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            item.hasAdd ? "bg-[var(--border-strong)]" : "bg-[var(--primary)]"
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
                       </button>
                       {item.hasAdd && (
                         <button
                           type="button"
                           onClick={item.onAdd}
-                          className="text-[#275DF5] font-semibold hover:underline cursor-pointer"
+                          className="text-[var(--primary)] font-medium hover:underline cursor-pointer shrink-0"
                         >
                           Add
                         </button>
@@ -2730,119 +3267,220 @@ export function CandidateProfileSelfPage() {
                     </li>
                   ))}
                 </ul>
-              </div>
+              </nav>
             </aside>
 
             {/* Right Section Cards */}
             <div className="lg:col-span-9 space-y-4">
-              {/* Your career preferences */}
-              <div id="sec-preferences" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-4">
-                <div className="flex items-center gap-2">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Your career preferences</h3>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTempVal1(ext.preferredJobType)
-                      setTempVal2(ext.availability)
-                      setTempVal3(ext.preferredLocation)
-                      setActiveModal("preferences")
-                    }}
-                    className="text-xs font-semibold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    Edit
-                  </button>
+              {/* Career preferences (Inline Expandable) */}
+              <div id="sec-preferences" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Career preferences</h3>
+                  {!inlineOpen.preferences && (
+                    <button
+                      type="button"
+                      onClick={() => setInlineOpen((p) => ({ ...p, preferences: true }))}
+                      className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                    >
+                      Edit
+                    </button>
+                  )}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                  <div>
-                    <div className="text-[#717B9E]">Preferred job type</div>
-                    {ext.preferredJobType ? (
-                      <div className="font-semibold text-[#121224] mt-0.5">{ext.preferredJobType}</div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") }}
-                        className="text-[#275DF5] font-semibold hover:underline mt-0.5 cursor-pointer"
+                {inlineOpen.preferences ? (
+                  <div className="space-y-3 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <label className="block font-medium text-[var(--ink)]">
+                        Preferred job type
+                        <Input
+                          value={prefsDraft.preferredJobType}
+                          onChange={(e) => setPrefsDraft((p) => ({ ...p, preferredJobType: e.target.value }))}
+                          placeholder="e.g. Full-time"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Availability
+                        <Input
+                          value={prefsDraft.availability}
+                          onChange={(e) => setPrefsDraft((p) => ({ ...p, availability: e.target.value }))}
+                          placeholder="e.g. Immediate / 30 days"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Preferred location
+                        <Input
+                          value={prefsDraft.preferredLocation}
+                          onChange={(e) => setPrefsDraft((p) => ({ ...p, preferredLocation: e.target.value }))}
+                          placeholder="e.g. Bengaluru, Remote"
+                          className="mt-1"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        className="h-8 text-xs px-3"
+                        onClick={async () => {
+                          const res = await saveExt({
+                            ...ext,
+                            preferredJobType: prefsDraft.preferredJobType.trim(),
+                            availability: prefsDraft.availability.trim(),
+                            preferredLocation: prefsDraft.preferredLocation.trim(),
+                          })
+                          if (!res.ok) {
+                            setToast(res.error || "Failed to save career preferences.")
+                            return
+                          }
+                          setInlineOpen((p) => ({ ...p, preferences: false }))
+                          setToast("Career preferences saved.")
+                        }}
                       >
-                        Add desired job type
-                      </button>
-                    )}
-                  </div>
-                  <div>
-                    <div className="text-[#717B9E]">Availability to work</div>
-                    <div className="font-semibold text-[#121224] mt-0.5">{ext.availability || "1 Month"}</div>
-                  </div>
-                  <div>
-                    <div className="text-[#717B9E]">Preferred location</div>
-                    {ext.preferredLocation ? (
-                      <div className="font-semibold text-[#121224] mt-0.5">{ext.preferredLocation}</div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => { setTempVal1(ext.preferredJobType); setTempVal2(ext.availability); setTempVal3(ext.preferredLocation); setActiveModal("preferences") }}
-                        className="text-[#275DF5] font-semibold hover:underline mt-0.5 cursor-pointer"
+                        Save
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        className="h-8 text-xs px-3"
+                        onClick={() => {
+                          setPrefsDraft({
+                            preferredJobType: ext.preferredJobType,
+                            availability: ext.availability,
+                            preferredLocation: ext.preferredLocation,
+                          })
+                          setInlineOpen((p) => ({ ...p, preferences: false }))
+                        }}
                       >
-                        Add preferred work location
-                      </button>
-                    )}
+                        Cancel
+                      </Button>
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                    <div>
+                      <div className="text-[var(--faint)]">Preferred job type</div>
+                      {ext.preferredJobType ? (
+                        <div className="font-medium text-[var(--ink)] mt-1">{ext.preferredJobType}</div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setInlineOpen((p) => ({ ...p, preferences: true }))}
+                          className="text-[var(--primary)] font-medium hover:underline mt-1 cursor-pointer"
+                        >
+                          Add job type
+                        </button>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-[var(--faint)]">Availability</div>
+                      <div className="font-medium text-[var(--ink)] mt-1">{ext.availability || "Not set"}</div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--faint)]">Preferred location</div>
+                      {ext.preferredLocation ? (
+                        <div className="font-medium text-[var(--ink)] mt-1">{ext.preferredLocation}</div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setInlineOpen((p) => ({ ...p, preferences: true }))}
+                          className="text-[var(--primary)] font-medium hover:underline mt-1 cursor-pointer"
+                        >
+                          Add location
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Education */}
-              <div id="sec-education" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
+              {/* Education (Slide-Over Drawer) */}
+              <div id="sec-education" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Education</h3>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Education</h3>
                   <button
                     type="button"
-                    onClick={() => { setTempVal1("Graduation / Diploma"); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("education") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                    onClick={() => setDrawerSection("education")}
+                    className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
                   >
                     Add
                   </button>
                 </div>
                 {ext.education.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Add your degree, college, and passing year.</p>
+                  <p className="text-xs text-[var(--faint)]">Add your degree, college, and passing year.</p>
                 ) : (
-                  <div className="space-y-2.5 text-xs">
+                  <div className="space-y-3 text-xs border-l-2 border-[var(--primary)] pl-4 ml-1">
                     {ext.education.map((ed, idx) => (
-                      <div key={idx}>
-                        <div className="font-bold text-[#121224]">{ed.degree} from {ed.institute}</div>
-                        <div className="text-[#717B9E] mt-0.5">{ed.level} · {ed.year}</div>
+                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
+                        <div>
+                          <div className="font-semibold text-[var(--ink)]">{ed.degree}{ed.institute ? ` · ${ed.institute}` : ""}</div>
+                          <div className="text-[var(--faint)] mt-0.5 tabular-nums">{ed.level}{ed.year ? ` · ${ed.year}` : ""}</div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="Remove education"
+                          onClick={async () => {
+                            const res = await saveExt({ ...ext, education: ext.education.filter((_, i) => i !== idx) })
+                            if (!res.ok) setToast(res.error || "Failed to remove education.")
+                          }}
+                          className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer shrink-0"
+                        >
+                          <X size={14} />
+                        </button>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Key skills */}
-              <div id="sec-skills" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Key skills</h3>
-                  <button
-                    type="button"
-                    onClick={() => { setTempVal1(""); setActiveModal("skills") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    Add
-                  </button>
+              {/* Skills (Instant Enter-to-Add) */}
+              <div id="sec-skills" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Skills</h3>
+                  <span className="text-[11px] text-[var(--faint)]">Type a skill and press Enter</span>
                 </div>
+                <div className="flex gap-2">
+                  <Input
+                    value={skillInput}
+                    onChange={(e) => {
+                      setSkillInput(e.target.value)
+                      clearError("skill")
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        handleAddSkill()
+                      }
+                    }}
+                    placeholder="Add skill (e.g. TypeScript, React, SQL) and press Enter"
+                    className="text-xs"
+                  />
+                  <Button variant="secondary" className="h-9 text-xs px-3 shrink-0" onClick={handleAddSkill}>
+                    Add
+                  </Button>
+                </div>
+                {formErrors.skill && (
+                  <div className="text-[11px] text-[var(--red)]">{formErrors.skill}</div>
+                )}
                 {draft.skills.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about your technical skills, softwares or tools you know</p>
+                  <p className="text-xs text-[var(--faint)]">No skills added yet.</p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {draft.skills.map((sk) => (
                       <span
                         key={sk}
-                        className="px-3 py-1 rounded-full bg-slate-100 text-[#121224] text-xs font-medium inline-flex items-center gap-1.5"
+                        className="px-2.5 py-1 rounded-md bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] text-xs font-medium inline-flex items-center gap-1.5"
                       >
                         {sk}
                         <button
                           type="button"
-                          className="text-[#717B9E] hover:text-rose-600 font-bold cursor-pointer"
-                          onClick={() => {
+                          className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer"
+                          onClick={async () => {
+                            const prevSkills = draft.skills
                             const updated = draft.skills.filter((s) => s !== sk)
                             setDraft({ ...draft, skills: updated })
-                            updateCandidateProfile({ skills: updated })
+                            const res = await updateCandidateProfile({ skills: updated }, { immediate: true })
+                            if (!res.ok) {
+                              setDraft((d) => ({ ...d, skills: prevSkills }))
+                              setToast(res.error || "Failed to remove skill.")
+                            }
                           }}
                         >
                           ×
@@ -2853,129 +3491,227 @@ export function CandidateProfileSelfPage() {
                 )}
               </div>
 
-              {/* Languages */}
-              <div id="sec-languages" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Languages (Instant Enter-to-Add) */}
+              <div id="sec-languages" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Languages</h3>
-                  <button
-                    type="button"
-                    onClick={() => { setTempVal1(""); setTempVal2("Proficient"); setActiveModal("languages") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    Add
-                  </button>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Languages</h3>
+                  <span className="text-[11px] text-[var(--faint)]">Press Enter to add</span>
                 </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <div className="sm:col-span-6">
+                    <Input
+                      value={langNameInput}
+                      onChange={(e) => {
+                        setLangNameInput(e.target.value)
+                        clearError("language")
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault()
+                          handleAddLanguage()
+                        }
+                      }}
+                      placeholder="Language (e.g. English)"
+                      className="text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Select
+                      value={langProfInput}
+                      onChange={(e) => setLangProfInput(e.target.value)}
+                      className="text-xs h-9"
+                    >
+                      <option value="Native">Native</option>
+                      <option value="Proficient">Proficient</option>
+                      <option value="Conversational">Conversational</option>
+                    </Select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <Button variant="secondary" className="w-full h-9 text-xs" onClick={handleAddLanguage}>
+                      Add
+                    </Button>
+                  </div>
+                </div>
+                {formErrors.language && (
+                  <div className="text-[11px] text-[var(--red)]">{formErrors.language}</div>
+                )}
                 {ext.languages.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about the languages that you can speak, read or write</p>
+                  <p className="text-xs text-[var(--faint)]">Add languages you speak, read, or write.</p>
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {ext.languages.map((l, idx) => (
-                      <span key={idx} className="px-3 py-1 rounded-full bg-slate-100 text-[#121224] text-xs font-medium">
+                      <span key={idx} className="px-2.5 py-1 rounded-md bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] text-xs font-medium inline-flex items-center gap-1.5">
                         {l.name} ({l.proficiency})
+                        <button
+                          type="button"
+                          className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer"
+                          onClick={async () => {
+                            const res = await saveExt({ ...ext, languages: ext.languages.filter((_, i) => i !== idx) })
+                            if (!res.ok) setToast(res.error || "Failed to remove language.")
+                          }}
+                        >
+                          ×
+                        </button>
                       </span>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Internships */}
-              <div id="sec-internships" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Internships (Slide-Over Drawer) */}
+              <div id="sec-internships" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Internships</h3>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Internships</h3>
                   <button
                     type="button"
-                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("internships") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                    onClick={() => setDrawerSection("internships")}
+                    className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
                   >
                     Add
                   </button>
                 </div>
                 {ext.internships.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about the company you interned at, what projects you undertook and what special skills you learned</p>
+                  <p className="text-xs text-[var(--faint)]">Add past internships, responsibilities, and outcomes.</p>
                 ) : (
                   <div className="space-y-2 text-xs">
                     {ext.internships.map((it, idx) => (
-                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
-                        <div className="font-bold text-[#121224]">{it.role} · {it.company}</div>
-                        <div className="text-[#717B9E]">{it.period}</div>
-                        {it.summary && <p className="text-[#474D6A] mt-1">{it.summary}</p>}
+                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)]">
+                        <div className="font-medium text-[var(--ink)]">{it.role} · {it.company}</div>
+                        <div className="text-[var(--faint)] tabular-nums">{it.period}</div>
+                        {it.summary && <p className="text-[var(--muted)] mt-1">{it.summary}</p>}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Projects */}
-              <div id="sec-projects" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Projects (Slide-Over Drawer) */}
+              <div id="sec-projects" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Projects</h3>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Projects</h3>
                   <button
                     type="button"
-                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("projects") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                    onClick={() => setDrawerSection("projects")}
+                    className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
                   >
                     Add
                   </button>
                 </div>
                 {ext.projects.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about your projects that made you proud and contributed to your learnings</p>
+                  <p className="text-xs text-[var(--faint)]">Add notable projects and what you built.</p>
                 ) : (
                   <div className="space-y-2 text-xs">
                     {ext.projects.map((p, idx) => (
-                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
-                        <div className="font-bold text-[#121224]">{p.title} · {p.role}</div>
-                        {p.summary && <p className="text-[#474D6A] mt-1">{p.summary}</p>}
+                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)]">
+                        <div className="font-medium text-[var(--ink)]">{p.title} · {p.role}</div>
+                        {p.summary && <p className="text-[var(--muted)] mt-1">{p.summary}</p>}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Profile Summary */}
-              <div id="sec-summary" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Summary (Inline Expandable) */}
+              <div id="sec-summary" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Profile Summary</h3>
-                  <button
-                    type="button"
-                    onClick={() => { setTempVal1(draft.summary); setActiveModal("summary") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    {draft.summary ? "Edit" : "Add"}
-                  </button>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Summary</h3>
+                  {!inlineOpen.summary && (
+                    <button
+                      type="button"
+                      onClick={() => setInlineOpen((p) => ({ ...p, summary: true }))}
+                      className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                    >
+                      {draft.summary ? "Edit" : "Add"}
+                    </button>
+                  )}
                 </div>
-                <p className="text-xs text-[#717B9E] leading-relaxed">
-                  {draft.summary || "Your Profile Summary should mention the highlights of your career and education, what your professional interests are, and what kind of a career you are looking for. Write a meaningful summary of more than 50 characters."}
-                </p>
+                {inlineOpen.summary ? (
+                  <div className="space-y-3 text-xs">
+                    <textarea
+                      value={summaryDraft}
+                      onChange={(e) => {
+                        setSummaryDraft(e.target.value)
+                        clearError("summary")
+                      }}
+                      placeholder="Summarize your experience, core strengths, and target roles..."
+                      className="w-full p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-28 outline-none focus:border-[var(--primary)]"
+                    />
+                    {formErrors.summary && (
+                      <div className="text-[11px] text-[var(--red)]">{formErrors.summary}</div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <Button
+                        className="h-8 text-xs px-3"
+                        onClick={async () => {
+                          const trimmed = summaryDraft.trim()
+                          if (trimmed.length > 0 && trimmed.length < 20) {
+                            setFormErrors((p) => ({ ...p, summary: "Summary should be at least 20 characters" }))
+                            return
+                          }
+                          const res = await updateCandidateProfile({ summary: trimmed }, { immediate: true })
+                          if (!res.ok) {
+                            setFormErrors((p) => ({ ...p, summary: res.error || "Failed to save summary" }))
+                            setToast(res.error || "Failed to save summary")
+                            return
+                          }
+                          setDraft({ ...draft, summary: trimmed })
+                          setInlineOpen((p) => ({ ...p, summary: false }))
+                          setToast("Summary saved.")
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        className="h-8 text-xs px-3"
+                        onClick={() => {
+                          setSummaryDraft(draft.summary)
+                          clearError("summary")
+                          setInlineOpen((p) => ({ ...p, summary: false }))
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-[var(--muted)] leading-relaxed">
+                    {draft.summary || "Summarize your experience, focus areas, and the roles you are targeting."}
+                  </p>
+                )}
               </div>
 
-              {/* Accomplishments */}
-              <div id="sec-accomplishments" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-3">
-                <h3 className="text-[15px] font-bold text-[#121224]">Accomplishments</h3>
+              {/* Accomplishments (Slide-Over Drawer) */}
+              <div id="sec-accomplishments" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
+                <h3 className="text-base font-semibold text-[var(--ink)]">Accomplishments</h3>
                 {ext.accomplishments.length > 0 && (
                   <div className="space-y-1.5 text-xs">
                     {ext.accomplishments.map((acc, idx) => (
-                      <div key={idx} className="p-2.5 rounded-xl bg-slate-50 flex justify-between">
+                      <div key={idx} className="p-2.5 rounded-lg bg-[var(--surface-2)] flex justify-between">
                         <span><strong>{acc.type}:</strong> {acc.title}</span>
-                        {acc.url && <span className="text-[#275DF5] truncate max-w-[200px]">{acc.url}</span>}
+                        {acc.url && <span className="text-[var(--primary)] truncate max-w-[200px]">{acc.url}</span>}
                       </div>
                     ))}
                   </div>
                 )}
-                <div className="divide-y divide-slate-100 text-xs">
+                <div className="divide-y divide-[var(--border)] text-xs">
                   {[
-                    { type: "Certifications", desc: "Add details of certifications you have achieved/completed" },
-                    { type: "Awards", desc: "Talk about any awards or recognitions you have received" },
-                    { type: "Club & committees", desc: "Highlight your leadership roles in college clubs or committees" },
+                    { type: "Certifications", desc: "Verified credentials and course completions" },
+                    { type: "Awards", desc: "Recognitions, hackathons, or team awards" },
+                    { type: "Club & committees", desc: "Leadership roles in communities or clubs" },
                   ].map((row) => (
                     <div key={row.type} className="py-3 flex items-center justify-between gap-4">
                       <div>
-                        <div className="font-bold text-[#121224]">{row.type}</div>
-                        <div className="text-[#717B9E] mt-0.5">{row.desc}</div>
+                        <div className="font-medium text-[var(--ink)]">{row.type}</div>
+                        <div className="text-[var(--faint)] mt-0.5">{row.desc}</div>
                       </div>
                       <button
                         type="button"
-                        onClick={() => { setModalTitle(row.type); setTempVal1(""); setTempVal2(""); setActiveModal("accomplishment") }}
-                        className="text-[#275DF5] font-bold hover:underline shrink-0 cursor-pointer"
+                        onClick={() => {
+                          setAccCategory(row.type)
+                          setDrawerSection("accomplishment")
+                        }}
+                        className="text-[var(--primary)] font-medium hover:underline shrink-0 cursor-pointer"
                       >
                         Add
                       </button>
@@ -2984,74 +3720,221 @@ export function CandidateProfileSelfPage() {
                 </div>
               </div>
 
-              {/* Competitive exams */}
-              <div id="sec-exams" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Competitive exams (Inline Expandable) */}
+              <div id="sec-exams" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Competitive exams</h3>
-                  <button
-                    type="button"
-                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setActiveModal("exams") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    Add
-                  </button>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Competitive exams</h3>
+                  {!inlineOpen.exams && (
+                    <button
+                      type="button"
+                      onClick={() => setInlineOpen((p) => ({ ...p, exams: true }))}
+                      className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  )}
                 </div>
+                {inlineOpen.exams && (
+                  <div className="p-3 rounded-lg bg-[var(--surface-2)] space-y-3 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <label className="block font-medium text-[var(--ink)]">
+                        Exam name
+                        <Input
+                          value={examDraft.name}
+                          onChange={(e) => {
+                            setExamDraft((p) => ({ ...p, name: e.target.value }))
+                            clearError("examName")
+                          }}
+                          placeholder="e.g. GATE / GRE"
+                          className="mt-1"
+                        />
+                        {formErrors.examName && (
+                          <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.examName}</span>
+                        )}
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Score / percentile
+                        <Input
+                          value={examDraft.score}
+                          onChange={(e) => setExamDraft((p) => ({ ...p, score: e.target.value }))}
+                          placeholder="e.g. 98.4%"
+                          className="mt-1"
+                        />
+                      </label>
+                      <label className="block font-medium text-[var(--ink)]">
+                        Year
+                        <Input
+                          value={examDraft.year}
+                          onChange={(e) => setExamDraft((p) => ({ ...p, year: e.target.value }))}
+                          placeholder="e.g. 2025"
+                          className="mt-1"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        className="h-8 text-xs px-3"
+                        onClick={async () => {
+                          if (!examDraft.name.trim()) {
+                            setFormErrors((p) => ({ ...p, examName: "Exam name is required" }))
+                            return
+                          }
+                          const res = await saveExt({
+                            ...ext,
+                            competitiveExams: [
+                              ...ext.competitiveExams,
+                              { name: examDraft.name.trim(), score: examDraft.score.trim(), year: examDraft.year.trim() },
+                            ],
+                          })
+                          if (!res.ok) {
+                            setToast(res.error || "Failed to save exam score.")
+                            return
+                          }
+                          setExamDraft({ name: "", score: "", year: "" })
+                          setInlineOpen((p) => ({ ...p, exams: false }))
+                          setToast("Exam score added.")
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        className="h-8 text-xs px-3"
+                        onClick={() => {
+                          setExamDraft({ name: "", score: "", year: "" })
+                          clearError("examName")
+                          setInlineOpen((p) => ({ ...p, exams: false }))
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
                 {ext.competitiveExams.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Add GATE, CAT, GRE, or other competitive exam scores</p>
+                  <p className="text-xs text-[var(--faint)]">Add GATE, CAT, GRE, or other exam scores.</p>
                 ) : (
-                  <div className="space-y-1.5 text-xs">
+                  <div className="space-y-1.5 text-xs tabular-nums">
                     {ext.competitiveExams.map((ex, idx) => (
-                      <div key={idx} className="font-semibold text-[#121224]">
-                        {ex.name} · Score: {ex.score} ({ex.year})
+                      <div key={idx} className="font-medium text-[var(--ink)]">
+                        {ex.name}{ex.score ? ` · Score: ${ex.score}` : ""}{ex.year ? ` (${ex.year})` : ""}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Employment */}
-              <div id="sec-employment" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Employment (Slide-Over Drawer) */}
+              <div id="sec-employment" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Employment</h3>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Employment</h3>
                   <button
                     type="button"
-                    onClick={() => { setTempVal1(""); setTempVal2(""); setTempVal3(""); setTempVal4(""); setActiveModal("employment") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
+                    onClick={() => setDrawerSection("employment")}
+                    className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
                   >
                     Add
                   </button>
                 </div>
                 {draft.experience.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about the company you worked at, your designation and describe what all you did there</p>
+                  <p className="text-xs text-[var(--faint)]">Add your roles, employers, and key impact.</p>
                 ) : (
-                  <div className="space-y-2 text-xs">
+                  <div className="space-y-3 text-xs border-l-2 border-[var(--primary)] pl-4 ml-1">
                     {draft.experience.map((exp, idx) => (
-                      <div key={idx} className="p-3 rounded-xl bg-slate-50">
-                        <div className="font-bold text-[#121224]">{exp.role} · {exp.company}</div>
-                        <div className="text-[#717B9E]">{exp.period}</div>
-                        {exp.impact && <p className="text-[#474D6A] mt-1">{exp.impact}</p>}
+                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
+                        <div>
+                          <div className="font-semibold text-[var(--ink)]">{exp.role}{exp.company ? ` · ${exp.company}` : ""}</div>
+                          <div className="text-[var(--faint)] tabular-nums mt-0.5">{exp.period}</div>
+                          {exp.impact && <p className="text-[var(--muted)] mt-1.5 leading-relaxed">{exp.impact}</p>}
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="Remove employment"
+                          onClick={async () => {
+                            const prevExp = draft.experience
+                            const nextExp = draft.experience.filter((_, i) => i !== idx)
+                            setDraft({ ...draft, experience: nextExp })
+                            const res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
+                            if (!res.ok) {
+                              setDraft((d) => ({ ...d, experience: prevExp }))
+                              setToast(res.error || "Failed to remove employment.")
+                            }
+                          }}
+                          className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer shrink-0"
+                        >
+                          <X size={14} />
+                        </button>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Academic achievements */}
-              <div id="sec-achievements" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-2.5">
+              {/* Academic achievements (Inline Expandable) */}
+              <div id="sec-achievements" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-3">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-[15px] font-bold text-[#121224]">Academic achievements</h3>
-                  <button
-                    type="button"
-                    onClick={() => { setTempVal1(""); setActiveModal("achievements") }}
-                    className="text-xs font-bold text-[#275DF5] hover:underline cursor-pointer"
-                  >
-                    Add
-                  </button>
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Academic achievements</h3>
+                  {!inlineOpen.achievements && (
+                    <button
+                      type="button"
+                      onClick={() => setInlineOpen((p) => ({ ...p, achievements: true }))}
+                      className="text-xs font-medium text-[var(--primary)] hover:underline cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  )}
                 </div>
+                {inlineOpen.achievements && (
+                  <div className="p-3 rounded-lg bg-[var(--surface-2)] space-y-2 text-xs">
+                    <Input
+                      value={achievementDraft}
+                      onChange={(e) => {
+                        setAchievementDraft(e.target.value)
+                        clearError("achievement")
+                      }}
+                      placeholder="e.g. Dean's List 2025"
+                    />
+                    {formErrors.achievement && (
+                      <div className="text-[11px] text-[var(--red)]">{formErrors.achievement}</div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <Button
+                        className="h-8 text-xs px-3"
+                        onClick={async () => {
+                          if (!achievementDraft.trim()) {
+                            setFormErrors((p) => ({ ...p, achievement: "Achievement text is required" }))
+                            return
+                          }
+                          const res = await saveExt({ ...ext, academicAchievements: [...ext.academicAchievements, achievementDraft.trim()] })
+                          if (!res.ok) {
+                            setToast(res.error || "Failed to save achievement.")
+                            return
+                          }
+                          setAchievementDraft("")
+                          setInlineOpen((p) => ({ ...p, achievements: false }))
+                          setToast("Academic achievement added.")
+                        }}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        className="h-8 text-xs px-3"
+                        onClick={() => {
+                          setAchievementDraft("")
+                          clearError("achievement")
+                          setInlineOpen((p) => ({ ...p, achievements: false }))
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                )}
                 {ext.academicAchievements.length === 0 ? (
-                  <p className="text-xs text-[#717B9E]">Talk about any academic achievement whether in college or school that deserves a mention</p>
+                  <p className="text-xs text-[var(--faint)]">Add academic honors or scholarships.</p>
                 ) : (
-                  <ul className="list-disc list-inside text-xs text-[#121224] space-y-1">
+                  <ul className="list-disc list-inside text-xs text-[var(--ink)] space-y-1">
                     {ext.academicAchievements.map((a, idx) => (
                       <li key={idx}>{a}</li>
                     ))}
@@ -3059,44 +3942,41 @@ export function CandidateProfileSelfPage() {
                 )}
               </div>
 
-              {/* Resume (Bottom card matching screenshot) */}
-              <div id="sec-resume" className="bg-white rounded-[16px] border border-slate-100 shadow-[0_2px_10px_rgba(15,23,42,0.03)] p-6 space-y-4">
+              {/* Resume */}
+              <div id="sec-resume" className="bg-[var(--surface)] rounded-xl border border-[var(--border)] p-6 space-y-4">
                 <div>
-                  <h3 className="text-[15px] font-bold text-[#121224]">Resume</h3>
-                  <p className="text-xs text-[#717B9E] mt-1">
-                    Your resume is the first impression you make on potential employers. Craft it carefully to secure your desired job or internship.
+                  <h3 className="text-base font-semibold text-[var(--ink)]">Resume</h3>
+                  <p className="text-xs text-[var(--faint)] mt-1">
+                    Uploaded resumes are indexed for open recruiter search across verified hiring teams.
                   </p>
                 </div>
 
                 {resumeVersions.map((rv) => (
-                  <div key={rv.id} className="flex items-center justify-between gap-4 py-2">
+                  <div key={rv.id} className="flex items-center justify-between gap-4 p-3 rounded-lg bg-[var(--surface-2)]">
                     <div className="text-xs">
-                      <div className="font-bold text-[#121224]">{rv.fileName}</div>
-                      <div className="text-[#717B9E] mt-0.5">Uploaded on {rv.lastUpdated}</div>
+                      <div className="font-medium text-[var(--ink)]">{rv.fileName}</div>
+                      <div className="text-[var(--faint)] mt-0.5 tabular-nums">Updated {rv.lastUpdated}</div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => navigate("/candidate/resume")}
-                        className="w-8 h-8 rounded-full bg-[#EFF3FF] text-[#275DF5] flex items-center justify-center hover:bg-blue-100 transition cursor-pointer"
-                        title="View / Download in CV Vault"
-                      >
-                        <FileText size={14} />
-                      </button>
-                    </div>
+                    <Button
+                      variant="secondary"
+                      className="h-8 text-xs px-3"
+                      onClick={() => navigate("/candidate/resume")}
+                    >
+                      <FileText size={14} strokeWidth={1.5} /> Open vault
+                    </Button>
                   </div>
                 ))}
 
-                <div className="border-2 border-dashed border-slate-200 rounded-2xl p-6 text-center space-y-2">
-                  <button
-                    type="button"
+                <div className="border border-dashed border-[var(--border-strong)] rounded-xl p-6 text-center space-y-2">
+                  <Button
+                    variant="secondary"
+                    className="h-9 px-4 text-xs"
                     onClick={() => navigate("/candidate/resume")}
-                    className="px-6 py-2 rounded-full border border-[#275DF5] text-[#275DF5] hover:bg-[#EFF3FF] text-xs font-bold transition cursor-pointer"
                   >
                     {resumeVersions.length > 0 ? "Update resume" : "Upload resume"}
-                  </button>
-                  <div className="text-[11px] text-[#717B9E]">
-                    Supported formats: doc, docx, pdf, up to 5MB
+                  </Button>
+                  <div className="text-[11px] text-[var(--faint)]">
+                    Supported formats: PDF, DOC, DOCX (max 5 MB)
                   </div>
                 </div>
               </div>
@@ -3105,159 +3985,385 @@ export function CandidateProfileSelfPage() {
         )}
       </div>
 
-      {/* SECTION EDIT MODALS */}
-      {activeModal && (
-        <Modal
-          open={Boolean(activeModal)}
-          onClose={() => setActiveModal(null)}
-          title={
-            activeModal === "basic"
-              ? "Edit Basic Details"
-              : activeModal === "preferences"
-                ? "Edit Career Preferences"
-                : activeModal === "education"
-                  ? "Add Education"
-                  : activeModal === "skills"
-                    ? "Add Key Skills"
-                    : activeModal === "languages"
-                      ? "Add Language"
-                      : activeModal === "internships"
-                        ? "Add Internship"
-                        : activeModal === "projects"
-                          ? "Add Project"
-                          : activeModal === "summary"
-                            ? "Profile Summary"
-                            : activeModal === "accomplishment"
-                              ? `Add ${modalTitle}`
-                              : activeModal === "exams"
-                                ? "Add Competitive Exam"
-                                : activeModal === "employment"
-                                  ? "Add Employment"
-                                  : "Add Academic Achievement"
-          }
-          footer={
-            <>
-              <Button variant="secondary" onClick={() => setActiveModal(null)}>
+      {/* RIGHT-SIDE SLIDE-OVER DRAWER FOR LONG FORMS */}
+      {drawerSection && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div
+            className="fixed inset-0 bg-black/25 transition-opacity"
+            onClick={() => setDrawerSection(null)}
+          />
+          <aside className="relative z-10 w-full max-w-[440px] h-full bg-[var(--surface)] border-l border-[var(--border)] shadow-xl flex flex-col">
+            <header className="px-6 py-4 border-b border-[var(--border)] flex items-center justify-between">
+              <h2 className="text-base font-semibold text-[var(--ink)]">
+                {drawerSection === "education"
+                  ? "Add education"
+                  : drawerSection === "employment"
+                    ? "Add employment"
+                    : drawerSection === "internships"
+                      ? "Add internship"
+                      : drawerSection === "projects"
+                        ? "Add project"
+                        : `Add ${accCategory}`}
+              </h2>
+              <button
+                type="button"
+                aria-label="Close drawer"
+                onClick={() => setDrawerSection(null)}
+                className="p-1.5 rounded-lg text-[var(--faint)] hover:text-[var(--ink)] hover:bg-[var(--surface-2)] cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </header>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-4 text-xs">
+              {drawerSection === "education" && (
+                <>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Level
+                    <Select
+                      value={eduDraft.level}
+                      onChange={(e) => setEduDraft((p) => ({ ...p, level: e.target.value }))}
+                      className="mt-1"
+                    >
+                      <option value="Graduation / Diploma">Graduation / Diploma</option>
+                      <option value="Post Graduation">Post Graduation</option>
+                      <option value="Doctorate / PhD">Doctorate / PhD</option>
+                      <option value="Higher Secondary">Higher Secondary</option>
+                    </Select>
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Degree / Course *
+                    <Input
+                      value={eduDraft.degree}
+                      onChange={(e) => {
+                        setEduDraft((p) => ({ ...p, degree: e.target.value }))
+                        clearError("eduDegree")
+                      }}
+                      placeholder="e.g. B.Tech in Computer Science"
+                      className="mt-1"
+                    />
+                    {formErrors.eduDegree && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.eduDegree}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Institute / University *
+                    <Input
+                      value={eduDraft.institute}
+                      onChange={(e) => {
+                        setEduDraft((p) => ({ ...p, institute: e.target.value }))
+                        clearError("eduInstitute")
+                      }}
+                      placeholder="e.g. KL University"
+                      className="mt-1"
+                    />
+                    {formErrors.eduInstitute && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.eduInstitute}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Passing year
+                    <Input
+                      value={eduDraft.year}
+                      onChange={(e) => setEduDraft((p) => ({ ...p, year: e.target.value }))}
+                      placeholder="e.g. 2026"
+                      className="mt-1"
+                    />
+                  </label>
+                </>
+              )}
+
+              {drawerSection === "employment" && (
+                <>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Role / Designation *
+                    <Input
+                      value={empDraft.role}
+                      onChange={(e) => {
+                        setEmpDraft((p) => ({ ...p, role: e.target.value }))
+                        clearError("empRole")
+                      }}
+                      placeholder="e.g. Senior Software Engineer"
+                      className="mt-1"
+                    />
+                    {formErrors.empRole && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.empRole}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Company *
+                    <Input
+                      value={empDraft.company}
+                      onChange={(e) => {
+                        setEmpDraft((p) => ({ ...p, company: e.target.value }))
+                        clearError("empCompany")
+                      }}
+                      placeholder="e.g. Acme Corp"
+                      className="mt-1"
+                    />
+                    {formErrors.empCompany && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.empCompany}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Period
+                    <Input
+                      value={empDraft.period}
+                      onChange={(e) => setEmpDraft((p) => ({ ...p, period: e.target.value }))}
+                      placeholder="e.g. Jan 2023 – Present"
+                      className="mt-1"
+                    />
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Key impact &amp; responsibilities
+                    <textarea
+                      value={empDraft.impact}
+                      onChange={(e) => setEmpDraft((p) => ({ ...p, impact: e.target.value }))}
+                      placeholder="Describe measurable outcomes, architecture, or team leadership..."
+                      className="w-full mt-1 p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-28 outline-none focus:border-[var(--primary)]"
+                    />
+                  </label>
+                </>
+              )}
+
+              {drawerSection === "internships" && (
+                <>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Role *
+                    <Input
+                      value={internDraft.role}
+                      onChange={(e) => {
+                        setInternDraft((p) => ({ ...p, role: e.target.value }))
+                        clearError("internRole")
+                      }}
+                      placeholder="e.g. Software Engineering Intern"
+                      className="mt-1"
+                    />
+                    {formErrors.internRole && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.internRole}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Company *
+                    <Input
+                      value={internDraft.company}
+                      onChange={(e) => {
+                        setInternDraft((p) => ({ ...p, company: e.target.value }))
+                        clearError("internCompany")
+                      }}
+                      className="mt-1"
+                    />
+                    {formErrors.internCompany && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.internCompany}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Period
+                    <Input
+                      value={internDraft.period}
+                      onChange={(e) => setInternDraft((p) => ({ ...p, period: e.target.value }))}
+                      placeholder="e.g. May 2025 – Jul 2025"
+                      className="mt-1"
+                    />
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Summary
+                    <textarea
+                      value={internDraft.summary}
+                      onChange={(e) => setInternDraft((p) => ({ ...p, summary: e.target.value }))}
+                      className="w-full mt-1 p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-24 outline-none focus:border-[var(--primary)]"
+                    />
+                  </label>
+                </>
+              )}
+
+              {drawerSection === "projects" && (
+                <>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Project title *
+                    <Input
+                      value={projectDraft.title}
+                      onChange={(e) => {
+                        setProjectDraft((p) => ({ ...p, title: e.target.value }))
+                        clearError("projectTitle")
+                      }}
+                      className="mt-1"
+                    />
+                    {formErrors.projectTitle && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.projectTitle}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Your role
+                    <Input
+                      value={projectDraft.role}
+                      onChange={(e) => setProjectDraft((p) => ({ ...p, role: e.target.value }))}
+                      placeholder="e.g. Lead Developer"
+                      className="mt-1"
+                    />
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Description
+                    <textarea
+                      value={projectDraft.summary}
+                      onChange={(e) => setProjectDraft((p) => ({ ...p, summary: e.target.value }))}
+                      className="w-full mt-1 p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-28 outline-none focus:border-[var(--primary)]"
+                    />
+                  </label>
+                </>
+              )}
+
+              {drawerSection === "accomplishment" && (
+                <>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Title / Name *
+                    <Input
+                      value={accDraft.title}
+                      onChange={(e) => {
+                        setAccDraft((p) => ({ ...p, title: e.target.value }))
+                        clearError("accTitle")
+                      }}
+                      className="mt-1"
+                    />
+                    {formErrors.accTitle && (
+                      <span className="text-[11px] text-[var(--red)] mt-1 block">{formErrors.accTitle}</span>
+                    )}
+                  </label>
+                  <label className="block font-medium text-[var(--ink)]">
+                    Credential or link URL (optional)
+                    <Input
+                      value={accDraft.url}
+                      onChange={(e) => setAccDraft((p) => ({ ...p, url: e.target.value }))}
+                      placeholder="https://..."
+                      className="mt-1"
+                    />
+                  </label>
+                </>
+              )}
+            </div>
+
+            <footer className="px-6 py-4 border-t border-[var(--border)] bg-[var(--surface)] flex items-center justify-end gap-2">
+              <Button variant="secondary" onClick={() => setDrawerSection(null)}>
                 Cancel
               </Button>
               <Button
-                onClick={() => {
-                  if (activeModal === "basic") {
-                    const updated = { ...draft, fullName: tempVal1, city: tempVal2, phone: tempVal3, headline: tempVal4 }
-                    setDraft(updated)
-                    updateCandidateProfile(updated)
-                  } else if (activeModal === "preferences") {
-                    saveExt({ ...ext, preferredJobType: tempVal1.trim(), availability: tempVal2.trim(), preferredLocation: tempVal3.trim() })
-                  } else if (activeModal === "education" && tempVal2.trim()) {
-                    saveExt({ ...ext, education: [{ level: tempVal1, degree: tempVal2.trim(), institute: tempVal3.trim(), year: tempVal4.trim() }, ...ext.education] })
-                  } else if (activeModal === "skills") {
-                    const added = tempVal1.split(",").map((s) => s.trim()).filter(Boolean)
-                    const merged = Array.from(new Set([...draft.skills, ...added]))
-                    setDraft({ ...draft, skills: merged })
-                    updateCandidateProfile({ skills: merged })
-                  } else if (activeModal === "languages" && tempVal1.trim()) {
-                    saveExt({ ...ext, languages: [...ext.languages, { name: tempVal1.trim(), proficiency: tempVal2 || "Proficient" }] })
-                  } else if (activeModal === "internships" && tempVal1.trim()) {
-                    saveExt({ ...ext, internships: [{ role: tempVal1.trim(), company: tempVal2.trim() || "Company", period: tempVal3.trim(), summary: tempVal4.trim() }, ...ext.internships] })
-                  } else if (activeModal === "projects" && tempVal1.trim()) {
-                    saveExt({ ...ext, projects: [{ title: tempVal1.trim(), role: tempVal2.trim() || "Contributor", summary: tempVal3.trim() }, ...ext.projects] })
-                  } else if (activeModal === "summary") {
-                    const updated = { ...draft, summary: tempVal1.trim() }
-                    setDraft(updated)
-                    updateCandidateProfile({ summary: updated.summary })
-                  } else if (activeModal === "accomplishment" && tempVal1.trim()) {
-                    saveExt({ ...ext, accomplishments: [...ext.accomplishments, { type: modalTitle, title: tempVal1.trim(), url: tempVal2.trim() || undefined }] })
-                  } else if (activeModal === "exams" && tempVal1.trim()) {
-                    saveExt({ ...ext, competitiveExams: [...ext.competitiveExams, { name: tempVal1.trim(), score: tempVal2.trim(), year: tempVal3.trim() }] })
-                  } else if (activeModal === "employment" && tempVal1.trim()) {
-                    const nextExp = [{ role: tempVal1.trim(), company: tempVal2.trim() || "Company", period: tempVal3.trim() || "Present", impact: tempVal4.trim() }, ...draft.experience]
-                    setDraft({ ...draft, experience: nextExp })
-                    updateCandidateProfile({ experience: nextExp })
-                  } else if (activeModal === "achievements" && tempVal1.trim()) {
-                    saveExt({ ...ext, academicAchievements: [...ext.academicAchievements, tempVal1.trim()] })
+                onClick={async () => {
+                  let res: { ok: boolean; error?: string } = { ok: true }
+                  if (drawerSection === "education") {
+                    if (!eduDraft.degree.trim()) {
+                      setFormErrors((p) => ({ ...p, eduDegree: "Degree is required" }))
+                      return
+                    }
+                    if (!eduDraft.institute.trim()) {
+                      setFormErrors((p) => ({ ...p, eduInstitute: "Institute is required" }))
+                      return
+                    }
+                    res = await saveExt({
+                      ...ext,
+                      education: [
+                        {
+                          level: eduDraft.level,
+                          degree: eduDraft.degree.trim(),
+                          institute: eduDraft.institute.trim(),
+                          year: eduDraft.year.trim(),
+                        },
+                        ...ext.education,
+                      ],
+                    })
+                    if (res.ok) setEduDraft({ level: "Graduation / Diploma", degree: "", institute: "", year: "" })
+                  } else if (drawerSection === "employment") {
+                    if (!empDraft.role.trim()) {
+                      setFormErrors((p) => ({ ...p, empRole: "Role is required" }))
+                      return
+                    }
+                    if (!empDraft.company.trim()) {
+                      setFormErrors((p) => ({ ...p, empCompany: "Company is required" }))
+                      return
+                    }
+                    const nextExp = [
+                      {
+                        role: empDraft.role.trim(),
+                        company: empDraft.company.trim(),
+                        period: empDraft.period.trim() || "Present",
+                        impact: empDraft.impact.trim(),
+                      },
+                      ...draft.experience,
+                    ]
+                    res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
+                    if (res.ok) {
+                      setDraft({ ...draft, experience: nextExp })
+                      setEmpDraft({ role: "", company: "", period: "", impact: "" })
+                    }
+                  } else if (drawerSection === "internships") {
+                    if (!internDraft.role.trim()) {
+                      setFormErrors((p) => ({ ...p, internRole: "Role is required" }))
+                      return
+                    }
+                    if (!internDraft.company.trim()) {
+                      setFormErrors((p) => ({ ...p, internCompany: "Company is required" }))
+                      return
+                    }
+                    res = await saveExt({
+                      ...ext,
+                      internships: [
+                        {
+                          role: internDraft.role.trim(),
+                          company: internDraft.company.trim(),
+                          period: internDraft.period.trim(),
+                          summary: internDraft.summary.trim(),
+                        },
+                        ...ext.internships,
+                      ],
+                    })
+                    if (res.ok) setInternDraft({ role: "", company: "", period: "", summary: "" })
+                  } else if (drawerSection === "projects") {
+                    if (!projectDraft.title.trim()) {
+                      setFormErrors((p) => ({ ...p, projectTitle: "Project title is required" }))
+                      return
+                    }
+                    res = await saveExt({
+                      ...ext,
+                      projects: [
+                        {
+                          title: projectDraft.title.trim(),
+                          role: projectDraft.role.trim() || "Contributor",
+                          summary: projectDraft.summary.trim(),
+                        },
+                        ...ext.projects,
+                      ],
+                    })
+                    if (res.ok) setProjectDraft({ title: "", role: "", summary: "" })
+                  } else if (drawerSection === "accomplishment") {
+                    if (!accDraft.title.trim()) {
+                      setFormErrors((p) => ({ ...p, accTitle: "Title is required" }))
+                      return
+                    }
+                    res = await saveExt({
+                      ...ext,
+                      accomplishments: [
+                        ...ext.accomplishments,
+                        {
+                          type: accCategory,
+                          title: accDraft.title.trim(),
+                          url: accDraft.url.trim() || undefined,
+                        },
+                      ],
+                    })
+                    if (res.ok) setAccDraft({ title: "", url: "" })
                   }
-                  setActiveModal(null)
-                  setToast("Profile updated!")
+                  if (!res.ok) {
+                    setToast(res.error || "Failed to save profile update.")
+                    return
+                  }
+                  setDrawerSection(null)
+                  setToast("Profile updated.")
                 }}
               >
                 Save
               </Button>
-            </>
-          }
-        >
-          <div className="space-y-3 text-xs">
-            {activeModal === "basic" && (
-              <>
-                <label className="block font-bold">Full Name<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">City<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Mobile Number<Input value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Headline / Degree<Input value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="block font-bold">Gender<Input placeholder="e.g. Male / Female" value={ext.gender} onChange={(e) => saveExt({ ...ext, gender: e.target.value })} className="mt-1" /></label>
-                  <label className="block font-bold">Birthday<Input type="date" value={ext.dob} onChange={(e) => saveExt({ ...ext, dob: e.target.value })} className="mt-1" /></label>
-                </div>
-              </>
-            )}
-            {activeModal === "preferences" && (
-              <>
-                <label className="block font-bold">Preferred Job Type<Input placeholder="e.g. Full-time / Internship" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Availability to Work<Input placeholder="e.g. 1 Month / Immediate" value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Preferred Location<Input placeholder="e.g. Bengaluru, Hyderabad" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {activeModal === "education" && (
-              <>
-                <label className="block font-bold">Level<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Degree / Course<Input placeholder="e.g. B.Tech / B.E." value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Institute / University<Input placeholder="e.g. KL UNIVERSITY" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Passing Year<Input placeholder="e.g. 2026" value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {activeModal === "skills" && (
-              <label className="block font-bold">Skills (comma-separated)<Input placeholder="e.g. Python, Java, React" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-            )}
-            {activeModal === "languages" && (
-              <>
-                <label className="block font-bold">Language<Input placeholder="e.g. English, Telugu, Hindi" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Proficiency<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {(activeModal === "internships" || activeModal === "employment") && (
-              <>
-                <label className="block font-bold">Role / Designation<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Company<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Period<Input placeholder="e.g. May 2025 – Jul 2025" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Summary / Key Impact<Input value={tempVal4} onChange={(e) => setTempVal4(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {activeModal === "projects" && (
-              <>
-                <label className="block font-bold">Project Title<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Role<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Description<textarea className="textarea mt-1" value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} /></label>
-              </>
-            )}
-            {activeModal === "summary" && (
-              <label className="block font-bold">Profile Summary<textarea className="textarea mt-1" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} /></label>
-            )}
-            {activeModal === "accomplishment" && (
-              <>
-                <label className="block font-bold">Title / Name<Input value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">URL (optional)<Input placeholder="https://..." value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {activeModal === "exams" && (
-              <>
-                <label className="block font-bold">Exam Name<Input placeholder="e.g. GATE / CAT / GRE" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Score / Percentile<Input value={tempVal2} onChange={(e) => setTempVal2(e.target.value)} className="mt-1" /></label>
-                <label className="block font-bold">Year<Input value={tempVal3} onChange={(e) => setTempVal3(e.target.value)} className="mt-1" /></label>
-              </>
-            )}
-            {activeModal === "achievements" && (
-              <label className="block font-bold">Academic Achievement<Input placeholder="e.g. Dean's List 2025" value={tempVal1} onChange={(e) => setTempVal1(e.target.value)} className="mt-1" /></label>
-            )}
-          </div>
-        </Modal>
+            </footer>
+          </aside>
+        </div>
       )}
 
       {toast && (

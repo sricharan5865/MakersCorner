@@ -10,6 +10,13 @@ import {
 import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth, requireRole } from "../middleware/auth";
 import { generateOfferLetterBuffer } from "../services/offerDocxGenerator";
+import { notifyOrgRoles, notifySuperAdmins, notifyUser } from "../services/notificationService";
+import { sendDirectEmail } from "../services/emailAutomation";
+import { enqueueOutboxEvent, processPendingOutboxBatch } from "../lib/outboxWorker";
+import {
+  applyApplicationStageTransition,
+  NoOpeningsError as SharedNoOpeningsError,
+} from "../lib/stageTransitions";
 
 const router = Router();
 
@@ -263,7 +270,7 @@ router.patch(
         }
       } else if (
         user.role !== "SUPER_ADMIN" &&
-        (!EMPLOYER_ROLES.has(user.role) || existing.organizationId !== user.organizationId)
+        (!EMPLOYER_ROLES.has(user.role) || user.role === "INTERVIEWER" || existing.organizationId !== user.organizationId)
       ) {
         res.status(403).json({
           error: "You do not have permission to update this offer",
@@ -293,7 +300,35 @@ router.patch(
 
       const actorId = await resolveActorId(req.user);
 
-      const offer = await prisma.$transaction(async (tx) => {
+      const { offer, statusChanged } = await prisma.$transaction(async (tx) => {
+        // Lock the offer row so concurrent Accept requests cannot double-decrement job.openings.
+        await tx.$queryRaw`SELECT id FROM "Offer" WHERE id = ${offerId} FOR UPDATE`;
+        const locked = await tx.offer.findUnique({
+          where: { id: offerId },
+          select: { status: true },
+        });
+        if (!locked) {
+          throw Object.assign(new Error("Offer not found"), { statusCode: 404 });
+        }
+        if (locked.status === nextStatus) {
+          const current = await tx.offer.findUniqueOrThrow({
+            where: { id: offerId },
+            include: {
+              job: { select: { id: true, title: true } },
+              organization: { select: { id: true, name: true } },
+            },
+          });
+          return { offer: current, statusChanged: false };
+        }
+        const allowed = ALLOWED_OFFER_TRANSITIONS[locked.status];
+        if (!allowed || !allowed.has(nextStatus)) {
+          throw Object.assign(
+            new Error(`Cannot transition offer from "${locked.status}" to "${nextStatus}"`),
+            { statusCode: 400 },
+          );
+        }
+        existing.status = locked.status;
+
         const updated = await tx.offer.update({
           where: { id: offerId },
           data: { status: nextStatus },
@@ -303,9 +338,10 @@ router.patch(
           },
         });
 
-        // Keep the linked application's pipeline stage in sync, otherwise an
-        // accepted offer leaves the candidate stranded in an earlier stage.
-        if (updated.applicationId && existing.status !== updated.status) {
+        // Keep the linked application's pipeline stage in sync via the shared
+        // transaction-aware transition service (locks Application/Job, writes history,
+        // and prevents consuming a second opening if already Hired/Joined).
+        if (updated.applicationId) {
           const nextStage =
             updated.status === "Offer Released"
               ? "Offer Released"
@@ -317,54 +353,47 @@ router.patch(
                     ? "Shortlisted"
                     : null;
           if (nextStage) {
-            const app = await tx.application.update({
+            const linkedApp = await tx.application.findUnique({
               where: { id: updated.applicationId },
-              data: { stage: nextStage },
+              select: { stage: true },
             });
-
-            // Accepting an offer is a hire: consume a requisition seat.
-            // Revoking a previously accepted offer gives it back.
-            const becameHired =
-              updated.status === "Accepted" && existing.status !== "Accepted";
-            const wasHired = existing.status === "Accepted";
-            if (becameHired || (wasHired && updated.status !== "Accepted")) {
-              const job = await tx.job.findUnique({
-                where: { id: app.jobId },
-                select: { openings: true, title: true },
+            // Guard revocations so revoking an offer never reverts an already-Hired/Joined candidate (#29).
+            const shouldRevert =
+              updated.status !== "Revoked" ||
+              linkedApp?.stage === "Offer Released" ||
+              linkedApp?.stage === "Offer Extended";
+            if (shouldRevert) {
+              await applyApplicationStageTransition(tx, {
+                applicationId: updated.applicationId,
+                toStage: nextStage,
+                actorId,
+                actorEmail: req.user?.email ?? null,
+                note: `Offer status updated to ${updated.status}`,
+                reason:
+                  updated.status === "Accepted"
+                    ? "OFFER_ACCEPTED"
+                    : updated.status === "Declined"
+                      ? "OFFER_DECLINED"
+                      : updated.status === "Offer Released"
+                        ? "OFFER_RELEASED"
+                        : "OFFER_REVOKED",
+                offerId: updated.id,
+                allowTerminalExit: false,
               });
-              if (job) {
-                const openings = becameHired
-                  ? Math.max(0, job.openings - 1)
-                  : job.openings + 1;
-                await tx.job.update({
-                  where: { id: app.jobId },
-                  data: {
-                    openings,
-                    ...(becameHired && openings === 0
-                      ? { status: "CLOSED" }
-                      : !becameHired && job.openings === 0
-                        ? { status: "ACTIVE" }
-                        : {}),
-                  },
-                });
-                await tx.auditLog.create({
-                  data: {
-                    actorId,
-                    action: "JOB_OPENINGS_UPDATED",
-                    targetType: "Job",
-                    targetId: app.jobId,
-                    metadata: {
-                      title: job.title,
-                      openings,
-                      reason: becameHired ? "OFFER_ACCEPTED" : "OFFER_REVOKED",
-                      offerId: updated.id,
-                      actorEmail: req.user?.email ?? null,
-                    },
-                  },
-                });
-              }
             }
           }
+        }
+
+        // Persist offer.accepted in the transactional outbox so restarts cannot lose onboarding tasks.
+        if (updated.status === "Accepted" && updated.applicationId && updated.candidateId) {
+          await enqueueOutboxEvent(tx, "offer.accepted", {
+            offerId: updated.id,
+            applicationId: updated.applicationId,
+            candidateId: updated.candidateId,
+            organizationId: updated.organizationId,
+            roleTitle: updated.roleTitle,
+            candidateName: updated.candidateName,
+          });
         }
 
         await tx.auditLog.create({
@@ -380,11 +409,96 @@ router.patch(
           },
         });
 
-        return updated;
+        return { offer: updated, statusChanged: true };
       });
+
+      if (statusChanged && offer.status === "Offer Released" && offer.candidateId) {
+        const candProfile = await prisma.candidateProfile.findUnique({
+          where: { id: offer.candidateId },
+          select: { userId: true, user: { select: { email: true, fullName: true } } },
+        });
+        if (candProfile?.userId) {
+          void notifyUser(candProfile.userId, {
+            organizationId: offer.organizationId,
+            category: "OFFER",
+            title: `Offer released: ${offer.roleTitle}`,
+            detail: `${offer.organization?.name || "Employer"} sent you an offer (${offer.compensation}). Review and respond.`,
+            to: "/candidate/offers",
+          });
+        }
+        if (candProfile?.user?.email) {
+          void sendDirectEmail({
+            organizationId: offer.organizationId,
+            toEmail: candProfile.user.email,
+            subject: `Offer letter: ${offer.roleTitle} at ${offer.organization?.name || "MakersCorner"}`,
+            body: `Hi ${candProfile.user.fullName || offer.candidateName},\n\nCongratulations! ${offer.organization?.name || "An employer"} has released an offer for ${offer.roleTitle} (${offer.compensation}).\n\nPlease log in to MakersCorner to review, download, and respond to your offer.`,
+            templateKey: "offer_released",
+          }).catch(() => undefined);
+        }
+      } else if (statusChanged && offer.status === "Revoked" && offer.candidateId) {
+        const candProfile = await prisma.candidateProfile.findUnique({
+          where: { id: offer.candidateId },
+          select: { userId: true, user: { select: { email: true, fullName: true } } },
+        });
+        if (candProfile?.userId) {
+          void notifyUser(candProfile.userId, {
+            organizationId: offer.organizationId,
+            category: "OFFER",
+            title: `Offer revoked: ${offer.roleTitle}`,
+            detail: `${offer.organization?.name || "Employer"} withdrew this offer.`,
+            to: "/candidate/offers",
+          });
+        }
+        if (candProfile?.user?.email) {
+          void sendDirectEmail({
+            organizationId: offer.organizationId,
+            toEmail: candProfile.user.email,
+            subject: `Offer update: ${offer.roleTitle}`,
+            body: `Hi ${candProfile.user.fullName || offer.candidateName},\n\nYour offer for ${offer.roleTitle} at ${offer.organization?.name || "the employer"} has been withdrawn. Please log in to MakersCorner for details.`,
+            templateKey: "offer_revoked",
+          }).catch(() => undefined);
+        }
+      } else if (statusChanged && (offer.status === "Accepted" || offer.status === "Declined")) {
+        if (offer.status === "Accepted" && offer.applicationId && offer.candidateId) {
+          // Kick the durable outbox worker promptly after commit; failures are retried automatically.
+          void processPendingOutboxBatch(10).catch(() => undefined);
+        }
+        // Snapshot offer version on final candidate decision
+        void prisma.offerVersion
+          .count({ where: { offerId: offer.id } })
+          .then((cnt) =>
+            prisma.offerVersion.create({
+              data: {
+                offerId: offer.id,
+                version: cnt + 1,
+                compensation: offer.compensation,
+                joiningDate: offer.joiningDate,
+                status: offer.status,
+                createdById: req.user?.id ?? null,
+              },
+            }),
+          )
+          .catch(() => undefined);
+        void notifyOrgRoles(offer.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+          category: "OFFER",
+          title: `Offer ${offer.status.toLowerCase()}: ${offer.roleTitle}`,
+          detail: `${offer.candidateName} has ${offer.status.toLowerCase()} the offer.`,
+          to: "/employer/offers",
+        });
+        void notifySuperAdmins({
+          category: "OFFER",
+          title: `Offer ${offer.status.toLowerCase()} · ${offer.organization?.name || "Organization"}`,
+          detail: `${offer.candidateName} — ${offer.roleTitle}`,
+          to: "/admin/analytics",
+        });
+      }
 
       res.status(200).json({ offer });
     } catch (err) {
+      if (err instanceof SharedNoOpeningsError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       handleRouteError(res, err, "offers/update-status");
     }
   },
@@ -416,7 +530,7 @@ router.get("/:id/document", requireAuth, async (req: Request, res: Response) => 
       }
     } else if (
       user.role !== "SUPER_ADMIN" &&
-      offer.organizationId !== user.organizationId
+      (user.role === "INTERVIEWER" || offer.organizationId !== user.organizationId)
     ) {
       res.status(403).json({ error: "You do not have permission to download this offer letter" });
       return;

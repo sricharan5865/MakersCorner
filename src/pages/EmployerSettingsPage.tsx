@@ -82,15 +82,16 @@ export function EmployerSettingsPage() {
   const [loadingEmailOps, setLoadingEmailOps] = useState(false)
 
   const loadEmailOps = async () => {
-    if (!token) return
     setLoadingEmailOps(true)
     try {
       const [tplRes, logRes] = await Promise.all([
         fetch("/api/email/templates", {
-          headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+          headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         }),
         fetch("/api/email/logs", {
-          headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+          headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         }),
       ])
       if (tplRes.ok) {
@@ -122,9 +123,9 @@ export function EmployerSettingsPage() {
   }, [token])
 
   useEffect(() => {
-    if (!token) return
     void fetch("/api/intelligence/config", {
-      headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { config?: {
@@ -152,9 +153,9 @@ export function EmployerSettingsPage() {
   }, [token])
 
   useEffect(() => {
-    if (!token) return
     void fetch("/api/settings/ai", {
-      headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { settings?: {
@@ -210,10 +211,11 @@ export function EmployerSettingsPage() {
     setSavingOrg(true)
     try {
       const res = await fetch("/api/settings/organization", {
+        credentials: "include",
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ name: orgName.trim() }),
       })
@@ -271,9 +273,9 @@ export function EmployerSettingsPage() {
   const [removeConfirmEmail, setRemoveConfirmEmail] = useState("")
 
   useEffect(() => {
-    if (!token) return
     void fetch("/api/team", {
-      headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: {
@@ -296,17 +298,17 @@ export function EmployerSettingsPage() {
   }, [token])
 
   const handleRoleChange = async (memberId: string, nextRole: string) => {
-    if (!token) return
     const prevMembers = teamMembers
     setTeamMembers((prev) =>
       prev.map((m) => (m.id === memberId ? { ...m, role: nextRole } : m)),
     )
     try {
       const res = await fetch(`/api/team/${memberId}/role`, {
+        credentials: "include",
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ role: nextRole }),
       })
@@ -324,7 +326,6 @@ export function EmployerSettingsPage() {
   }
 
   const handleToggleStatus = async (memberId: string, currentlyActive: boolean) => {
-    if (!token) return
     const nextActive = !currentlyActive
     const prevMembers = teamMembers
     setTeamMembers((prev) =>
@@ -334,10 +335,11 @@ export function EmployerSettingsPage() {
     )
     try {
       const res = await fetch(`/api/team/${memberId}/status`, {
+        credentials: "include",
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({ isActive: nextActive }),
       })
@@ -362,8 +364,9 @@ export function EmployerSettingsPage() {
     }
     try {
       const res = await fetch(`/api/team/${removeTarget.id}`, {
+        credentials: "include",
         method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       })
       const body = (await res.json().catch(() => ({}))) as { error?: string }
       if (!res.ok) {
@@ -408,10 +411,11 @@ export function EmployerSettingsPage() {
     }
     try {
       const res = await fetch("/api/team", {
+        credentials: "include",
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           fullName: inviteName.trim(),
@@ -604,11 +608,11 @@ export function EmployerSettingsPage() {
             <Button
               variant="secondary"
               onClick={async () => {
-                if (!token) return
                 setAiStatusMsg("Testing connection...")
                 const res = await fetch("/api/settings/ai/test", {
+        credentials: "include",
                   method: "POST",
-                  headers: { Authorization: `Bearer ${token}` },
+                  headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
                 })
                 const body = (await res.json().catch(() => ({}))) as { ok?: boolean; provider?: string; error?: string }
                 setAiStatusMsg(
@@ -622,12 +626,12 @@ export function EmployerSettingsPage() {
             </Button>
             <Button
               onClick={async () => {
-                if (!token) return
                 const res = await fetch("/api/settings/ai", {
+        credentials: "include",
                   method: "PUT",
                   headers: {
                     "Content-Type": "application/json",
-                    Authorization: `Bearer ${token}`,
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
                   },
                   body: JSON.stringify({
                     activeProvider: aiProvider,
@@ -716,10 +720,10 @@ export function EmployerSettingsPage() {
           <Button
             variant="secondary"
             onClick={async () => {
-              if (!token) return
               const res = await fetch("/api/settings/imap/sync", {
+        credentials: "include",
                 method: "POST",
-                headers: { Authorization: `Bearer ${token}` },
+                headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
               })
               const body = (await res.json().catch(() => ({}))) as { syncedCount?: number; error?: string }
               setToast(body.error || `Synced ${body.syncedCount ?? 0} new recruiting emails.`)
@@ -848,11 +852,11 @@ export function EmployerSettingsPage() {
             <Button
               variant="secondary"
               onClick={async () => {
-                if (!token) return
                 setSmtpStatusMsg("Testing SMTP connection...")
                 const res = await fetch("/api/settings/smtp/test", {
+        credentials: "include",
                   method: "POST",
-                  headers: { Authorization: `Bearer ${token}` },
+                  headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
                 })
                 const body = (await res.json().catch(() => ({}))) as { ok?: boolean; host?: string; user?: string; error?: string }
                 if (body.ok) {
@@ -867,7 +871,6 @@ export function EmployerSettingsPage() {
             </Button>
             <Button
               onClick={async () => {
-                if (!token) return
                 const payload: Record<string, unknown> = {
                   smtpHost,
                   smtpPort: Number(smtpPort) || 587,
@@ -877,10 +880,11 @@ export function EmployerSettingsPage() {
                 }
                 if (smtpPass.trim()) payload.smtpPass = smtpPass.trim()
                 const res = await fetch("/api/settings/ai", {
+        credentials: "include",
                   method: "PUT",
                   headers: {
                     "Content-Type": "application/json",
-                    Authorization: `Bearer ${token}`,
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
                   },
                   body: JSON.stringify(payload),
                 })
@@ -1091,15 +1095,15 @@ export function EmployerSettingsPage() {
                 <Button
                   disabled={savingAlgoConfig || !weightsValid || !thresholdsValid}
                   onClick={async () => {
-                    if (!token) return
                     setSavingAlgoConfig(true)
                     setAlgoConfigMsg("")
                     try {
                       const res = await fetch("/api/intelligence/config", {
+        credentials: "include",
                         method: "PUT",
                         headers: {
                           "Content-Type": "application/json",
-                          Authorization: `Bearer ${token}`,
+                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
                         },
                         body: JSON.stringify({
                           skillWeight,
@@ -1213,10 +1217,11 @@ export function EmployerSettingsPage() {
                   try {
                     const current = emailTemplates.find((t) => t.key === selectedTemplateKey)
                     const res = await fetch(`/api/email/templates/${encodeURIComponent(selectedTemplateKey)}`, {
+        credentials: "include",
                       method: "PUT",
                       headers: {
                         "Content-Type": "application/json",
-                        Authorization: `Bearer ${token}`,
+                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
                       },
                       body: JSON.stringify({
                         name: current?.name || selectedTemplateKey,

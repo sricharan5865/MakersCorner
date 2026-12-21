@@ -161,18 +161,13 @@ export function EmployerComparePage() {
 
   const fetchComparisonData = async () => {
     const token = getToken()
-    if (!token) {
-      setLoading(false)
-      setError("Sign in as an employer to compare live applicants.")
-      return
-    }
     setLoading(true)
     setError("")
     try {
-      const headers = { Authorization: `Bearer ${token}` }
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
       const [jobsRes, appsRes] = await Promise.all([
-        fetch("/api/jobs", { headers }),
-        fetch("/api/applications?limit=100", { headers }),
+        fetch("/api/jobs", { credentials: "include", headers }),
+        fetch("/api/applications?limit=100", { credentials: "include", headers }),
       ])
 
       if (!jobsRes.ok || !appsRes.ok) {

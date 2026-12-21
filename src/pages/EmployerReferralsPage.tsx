@@ -147,21 +147,17 @@ export function EmployerReferralsPage() {
 
   useEffect(() => {
     const token = getToken()
-    if (!token) {
-      setLoading(false)
-      return
-    }
     let active = true
     setLoading(true)
     setError("")
-    const headers = { Authorization: `Bearer ${token}` }
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
 
     Promise.all([
-      fetch("/api/referrals", { headers }).then(async (res) => {
+      fetch("/api/referrals", { credentials: "include", headers }).then(async (res) => {
         if (!res.ok) throw new Error(`Failed to load referrals (${res.status})`)
         return res.json()
       }),
-      fetch("/api/referrals/analytics", { headers })
+      fetch("/api/referrals/analytics", { credentials: "include", headers })
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null),
       fetch("/api/jobs?limit=50", { headers })
@@ -290,14 +286,14 @@ export function EmployerReferralsPage() {
     e.preventDefault()
     if (!editing) return
     const token = getToken()
-    if (!token) return
     setSavingEdit(true)
     try {
       const res = await fetch(`/api/referrals/${encodeURIComponent(editing.id)}`, {
         method: "PATCH",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           status: editStatus,
@@ -322,14 +318,14 @@ export function EmployerReferralsPage() {
   const handleCreateReferral = async (e: FormEvent) => {
     e.preventDefault()
     const token = getToken()
-    if (!token) return
     setCreating(true)
     try {
       const res = await fetch("/api/referrals", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           jobId: newJobId || undefined,

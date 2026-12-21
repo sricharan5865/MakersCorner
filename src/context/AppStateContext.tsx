@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react"
 import { useAuth } from "./AuthContext"
+import { apiClient } from "../lib/apiClient"
 import { getToken as getAuthToken } from "../lib/authToken"
 
 export interface ResumeVersion {
@@ -40,7 +41,11 @@ export interface ManagedJob {
   salary: string
   type?: "hot" | "smb" | "internship" | "standard"
   workMode?: string
+  employmentType?: string
+  salaryMin?: number
+  createdAt?: string
   experience?: string
+  openings?: number
   skills?: string[]
   description?: string
   hiringManager?: string
@@ -50,6 +55,7 @@ export interface ManagedJob {
 
 export interface ManagedCandidate {
   id: string
+  applicationId?: string
   name: string
   role: string
   city: string
@@ -74,6 +80,20 @@ export interface ManagedCandidate {
 
 export interface CandidateApplication {
   id: string
+  jobId?: string
+  rawStage?: string
+  stageChangedAt?: string
+  candidateSkills?: string[]
+  notes?: string[]
+  organizationId?: string
+  candidateId?: string
+  candidateName?: string
+  candidateExperience?: string
+  candidateCurrentCtc?: string
+  candidateExpectedCtc?: string
+  candidateNotice?: string
+  candidateCity?: string
+  matchScore?: number
   jobTitle: string
   company: string
   companyInitials: string
@@ -124,37 +144,14 @@ async function apiRequest<T>(
   path: string,
   options: RequestInit,
 ): Promise<ApiResult<T>> {
-  const token = getAuthToken()
-  if (!token) return { data: null, error: "Not authenticated", status: 401 }
-  try {
-    const res = await fetch(path, {
-      ...options,
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-        ...(options.headers || {}),
-      },
-    })
-    const rawText = await res.text()
-    if (!res.ok) {
-      let message = `Request failed (HTTP ${res.status})`
-      try {
-        const body = rawText ? (JSON.parse(rawText) as { error?: string }) : {}
-        if (body?.error) message = body.error
-      } catch {
-        // ignore non-JSON error body
-      }
-      return { data: null, error: message, status: res.status }
-    }
-    if (!rawText) return { data: {} as T, error: null, status: res.status }
-    return { data: JSON.parse(rawText) as T, error: null, status: res.status }
-  } catch (err) {
-    return {
-      data: null,
-      error: err instanceof Error ? err.message : "Network error",
-    }
+  const res = await apiClient<T>(path, {
+    ...options,
+    body: options.body,
+  })
+  if (!res.ok) {
+    return { data: null, error: res.error, status: res.status || undefined }
   }
+  return { data: (res.data ?? ({} as T)) as T, error: null, status: res.status }
 }
 
 const defaultJobs: ManagedJob[] = []
@@ -184,6 +181,9 @@ interface ApiJobRecord {
   location?: string | null
   workMode?: string | null
   salaryDisplay?: string | null
+  salaryMin?: number | null
+  experience?: string | null
+  openings?: number | null
   type?: string | null
   status?: string | null
   description?: string | null
@@ -210,6 +210,7 @@ interface ApiCandidateRecord {
   user?: { id: string; fullName?: string | null; email?: string | null } | null
   resumes?: { fileName?: string | null }[] | null
   applications?: {
+    id?: string
     stage?: string | null
     matchScore?: number | null
     notes?: string[] | null
@@ -220,15 +221,30 @@ interface ApiCandidateRecord {
 
 interface ApiApplicationRecord {
   id: string
+  notesJson?: unknown[] | null
+  statusHistory?: Array<{ toStage: string; createdAt: string }> | null
+  candidateId?: string | null
+  matchScore?: number | null
+  candidate?: {
+    id?: string
+    experienceYears?: number | null
+    currentCtc?: string | null
+    expectedCtc?: string | null
+    noticePeriod?: string | null
+    city?: string | null
+    skills?: string[] | null
+    user?: { fullName?: string | null } | null
+  } | null
   stage?: string | null
   coverNote?: string | null
   createdAt?: string | null
   updatedAt?: string | null
   job?: {
+    id?: string | null
     title?: string | null
     location?: string | null
     salaryDisplay?: string | null
-    organization?: { name?: string | null } | null
+    organization?: { id?: string | null; name?: string | null } | null
   } | null
   resume?: { title?: string | null; fileName?: string | null } | null
 }
@@ -287,12 +303,14 @@ function mapApiJob(j: ApiJobRecord): ManagedJob {
   const ageDays = created
     ? Math.max(0, Math.floor((Date.now() - created.getTime()) / (1000 * 60 * 60 * 24)))
     : 0
+  const [workMode, employmentType] = (j.workMode || "").split(" · ").map((part) => part.trim())
+  const location = (j.location || "").replace(/\s*·\s*(Remote|Hybrid|On-site)\s*$/i, "")
   return {
     id: j.id,
     title: j.title,
     company: j.organization?.name || "",
     department: j.department || "",
-    location: j.location || "",
+    location,
     applicants: j._count?.applications ?? 0,
     // Read the real shortlist count instead of hardcoding zero (#71).
     shortlisted: j.shortlistedCount ?? 0,
@@ -300,7 +318,12 @@ function mapApiJob(j: ApiJobRecord): ManagedJob {
     age: ageDays === 0 ? "Today" : `${ageDays}d`,
     salary: j.salaryDisplay || "",
     type: mapJobType(j.type),
-    workMode: j.workMode || "",
+    workMode,
+    employmentType: employmentType || undefined,
+    salaryMin: j.salaryMin ?? undefined,
+    experience: j.experience || undefined,
+    openings: j.openings ?? undefined,
+    createdAt: j.createdAt || undefined,
     skills: j.skills || [],
     description: j.description || "",
     screeningQuestions: j.screeningQuestions || [],
@@ -339,6 +362,7 @@ function mapApiCandidate(c: ApiCandidateRecord): ManagedCandidate {
   const match = latestApp?.matchScore ?? 0
   return {
     id: c.id,
+    applicationId: latestApp?.id,
     name: c.user?.fullName || "Candidate",
     role: c.headline || latestApp?.job?.title || "Candidate",
     city: c.city || "",
@@ -394,6 +418,20 @@ function mapApiApplication(a: ApiApplicationRecord): CandidateApplication {
     : ""
   return {
     id: a.id,
+    jobId: a.job?.id || undefined,
+    rawStage: a.stage || undefined,
+    stageChangedAt: a.statusHistory?.[0]?.createdAt || a.createdAt || undefined,
+    candidateSkills: a.candidate?.skills || [],
+    notes: normalizeNotesList(a.notesJson),
+    organizationId: a.job?.organization?.id || undefined,
+    candidateId: a.candidateId || a.candidate?.id || undefined,
+    candidateName: a.candidate?.user?.fullName || undefined,
+    candidateExperience: a.candidate?.experienceYears != null ? `${a.candidate.experienceYears} years` : undefined,
+    candidateCurrentCtc: a.candidate?.currentCtc || undefined,
+    candidateExpectedCtc: a.candidate?.expectedCtc || undefined,
+    candidateNotice: a.candidate?.noticePeriod || undefined,
+    candidateCity: a.candidate?.city || undefined,
+    matchScore: a.matchScore ?? undefined,
     jobTitle: a.job?.title || "Role",
     company,
     companyInitials: initials || "TN",
@@ -444,6 +482,8 @@ interface AppStateContextValue {
   candidatesList: ManagedCandidate[]
   addCandidate: (cand: Omit<ManagedCandidate, "id" | "compatibilityScores" | "evidenceCards" | "timeline" | "notes" | "folders">) => ManagedCandidate | null
   updateCandidateStage: (id: string, stage: string) => void
+  updateApplicationStage: (applicationId: string, stage: string) => Promise<boolean>
+  addApplicationNote: (candidateId: string, applicationId: string, note: string) => Promise<boolean>
   addCandidateNote: (id: string, note: string) => void
   toggleCandidateFolder: (id: string, folder: string) => void
   applicationsList: CandidateApplication[]
@@ -456,12 +496,16 @@ interface AppStateContextValue {
     resumeId?: string
     resumeUsed: string
     coverNote?: string
-  }) => CandidateApplication
+    screeningAnswers?: string[]
+  }) => Promise<CandidateApplication | null>
   withdrawApplication: (id: string) => void
   resumeVersions: ResumeVersion[]
   setResumeVersions: (versions: ResumeVersion[]) => void
   candidateProfile: CandidateSelfProfile
-  updateCandidateProfile: (patch: Partial<CandidateSelfProfile>) => void
+  updateCandidateProfile: (
+    patch: Partial<CandidateSelfProfile>,
+    options?: { immediate?: boolean },
+  ) => Promise<{ ok: boolean; error?: string }>
 }
 
 const AppStateContext = createContext<AppStateContextValue | null>(null)
@@ -497,6 +541,28 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     user?.id ? readScopedJson(`${STORAGE_KEY}-${user.id}-resumes`, initialResumeVersions) : initialResumeVersions,
   )
   const [syncError, setSyncError] = useState<string | null>(null)
+  const [refreshVersion, setRefreshVersion] = useState(0)
+  const updateChannel = useRef<BroadcastChannel | null>(null)
+  useEffect(() => {
+    if (!user?.id) return
+    const refresh = () => setRefreshVersion(value => value + 1)
+    const onVisible = () => { if (document.visibilityState === "visible") refresh() }
+    const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("talent-workflow-updates") : null
+    updateChannel.current = channel
+    const stream = new EventSource("/api/notifications/changes")
+    stream.onmessage = () => {
+      refresh()
+      window.dispatchEvent(new Event("portal-data-changed"))
+    }
+    if (channel) channel.onmessage = refresh
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible)
+      stream.close()
+      channel?.close()
+      updateChannel.current = null
+    }
+  }, [user?.id])
   const clearSyncError = () => setSyncError(null)
   const [candidateProfile, setCandidateProfile] = useState<CandidateSelfProfile>(() =>
     user?.id
@@ -522,6 +588,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // Fields edited during the debounce window accumulate here; the previous
   // code sent only the latest patch, silently dropping earlier edits.
   const pendingProfilePatch = useRef<Record<string, unknown>>({})
+  const pendingProfileRollback = useRef<Record<string, unknown>>({})
+
+  useEffect(() => {
+    return () => {
+      if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current)
+    }
+  }, [])
 
   useEffect(() => {
     if (!user?.id) return
@@ -564,6 +637,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     prevUserIdRef.current = user?.id
 
     if (switchedUser) {
+      // Cancel any pending debounced profile save from the previous user session.
+      if (profileSaveTimer.current) {
+        clearTimeout(profileSaveTimer.current)
+        profileSaveTimer.current = null
+      }
+      pendingProfilePatch.current = {}
+      pendingProfileRollback.current = {}
       if (user?.id) {
         setJobsList(readScopedJson(`${STORAGE_KEY}-${user.id}-jobs`, defaultJobs))
         setCandidatesList(readScopedJson(`${STORAGE_KEY}-${user.id}-candidates`, defaultCandidates))
@@ -596,20 +676,47 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         const headers: Record<string, string> = token
           ? { Authorization: `Bearer ${token}` }
           : {}
-        const res = await fetch("/api/jobs", { headers })
-        if (res.ok) {
-          const data = (await res.json()) as { jobs?: ApiJobRecord[] }
-          if (active && Array.isArray(data.jobs)) {
-            setJobsList(data.jobs.map(mapApiJob))
+        const allJobs: ApiJobRecord[] = []
+        let gotJobsResponse = false
+        let jobsPageFailed = false
+        const pageSize = 100
+        for (let page = 1; active; page += 1) {
+          const res = await fetch(`/api/jobs?page=${page}&limit=${pageSize}`, {
+            credentials: "include",
+            headers,
+          })
+          if (!res.ok) {
+            jobsPageFailed = true
+            break
           }
+          const data = (await res.json()) as {
+            jobs?: ApiJobRecord[]
+            total?: number
+          }
+          if (!Array.isArray(data.jobs)) {
+            jobsPageFailed = true
+            break
+          }
+          gotJobsResponse = true
+          allJobs.push(...data.jobs)
+          if (
+            data.jobs.length < pageSize ||
+            (typeof data.total === "number" && allJobs.length >= data.total)
+          ) {
+            break
+          }
+        }
+        // Keep the previous complete jobs list if any page failed mid-pagination (F21).
+        if (active && gotJobsResponse && !jobsPageFailed) {
+          setJobsList(allJobs.map(mapApiJob))
         }
       } catch {
         // API or PostgreSQL offline
       }
 
-      if (!token) return
+      if (!user) return
 
-      if (user?.role === "CANDIDATE") {
+      if (user.role === "CANDIDATE") {
         void apiRequest<{ profile?: Partial<CandidateSelfProfile> }>("/api/candidates/me", {
           method: "GET",
         }).then((meRes) => {
@@ -626,9 +733,60 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         })
       }
 
+      const fetchAllApplications = async () => {
+        const collected: ApiApplicationRecord[] = []
+        const pageSize = 100
+        let lastRes: {
+          data: { applications?: ApiApplicationRecord[]; total?: number } | null
+          error: string | null
+          status?: number
+        } = { data: null, error: null, status: 200 }
+        for (let page = 1; active; page += 1) {
+          lastRes = await apiRequest<{
+            applications?: ApiApplicationRecord[]
+            total?: number
+          }>(`/api/applications?page=${page}&limit=${pageSize}`, {
+            method: "GET",
+          })
+          if (lastRes.error || lastRes.status === 401 || lastRes.status === 403) {
+            break
+          }
+          const batch = lastRes.data?.applications
+          if (!Array.isArray(batch)) break
+          collected.push(...batch)
+          if (
+            batch.length < pageSize ||
+            (typeof lastRes.data?.total === "number" &&
+              collected.length >= lastRes.data.total)
+          ) {
+            break
+          }
+        }
+        return {
+          ...lastRes,
+          data: lastRes.error ? null : { applications: collected },
+        }
+      }
+
+      const fetchAllCandidates = async () => {
+        const candidates: ApiCandidateRecord[] = []
+        const pageSize = 100
+        let lastRes: { data: { candidates?: ApiCandidateRecord[]; total?: number } | null; error: string | null; status?: number } =
+          { data: null, error: null, status: 200 }
+        for (let page = 1; active; page += 1) {
+          lastRes = await apiRequest(`/api/candidates?page=${page}&limit=${pageSize}`, { method: "GET" })
+          if (lastRes.error || !Array.isArray(lastRes.data?.candidates)) break
+          candidates.push(...lastRes.data.candidates)
+          if (lastRes.data.candidates.length < pageSize || candidates.length >= (lastRes.data.total ?? Infinity)) break
+        }
+        return { ...lastRes, data: lastRes.error ? null : { candidates } }
+      }
+
       const [candsRes, appsRes, resumesRes] = await Promise.all([
-        apiRequest<{ candidates?: ApiCandidateRecord[] }>("/api/candidates", { method: "GET" }),
-        apiRequest<{ applications?: ApiApplicationRecord[] }>("/api/applications", { method: "GET" }),
+        user.role === "CANDIDATE"
+          ? Promise.resolve({ data: null, error: null, status: 200 })
+          : fetchAllCandidates(),
+        fetchAllApplications(),
         apiRequest<{ resumes?: ApiResumeRecord[] }>("/api/resumes", { method: "GET" }),
       ])
 
@@ -674,7 +832,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false
     }
-  }, [user?.id, token, logout])
+  }, [user?.id, token, logout, refreshVersion])
 
   const addJob: AppStateContextValue["addJob"] = async (job) => {
     // Await the server before reporting success: the caller used to show a
@@ -685,9 +843,10 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         title: job.title,
         department: job.department,
         location: job.location,
-        workMode: job.workMode,
+        workMode: job.employmentType ? `${job.workMode || ""} · ${job.employmentType}` : job.workMode,
         salaryDisplay: job.salary,
         experience: job.experience,
+        openings: job.openings,
         hiringManager: job.hiringManager,
         type: job.type,
         status: job.status,
@@ -818,13 +977,56 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     Applied: "Applied",
     "Under review": "Under review",
     Screening: "Under review",
+    Assessment: "Assessment",
     Shortlisted: "Shortlisted",
     Interview: "Interview",
     Offer: "Offer Released",
+    "Offer Released": "Offer Released",
+    Hired: "Hired",
+    Joined: "Joined",
+    Rejected: "Rejected",
+    Withdrawn: "Withdrawn",
+  }
+
+  const updateApplicationStage = async (applicationId: string, stage: string) => {
+    const apiStage = STAGE_TO_API[stage] ?? stage
+    const res = await apiRequest<{ application?: { stage: string } }>(
+      `/api/applications/${encodeURIComponent(applicationId)}/stage`,
+      { method: "PATCH", body: JSON.stringify({ stage: apiStage }) },
+    )
+    if (!res.data?.application) {
+      setSyncError(`Failed to update application: ${res.error || "Unknown error"}`)
+      return false
+    }
+    updateChannel.current?.postMessage("refresh")
+    const savedStage = res.data.application.stage
+    setApplicationsList((prev) => prev.map((app) => app.id === applicationId
+      ? { ...app, rawStage: savedStage, stageChangedAt: new Date().toISOString(), stage: mapApplicationStage(savedStage), updatedText: `Stage: ${savedStage}`, updatedAgo: "Updated just now" }
+      : app))
+    setCandidatesList((prev) => prev.map((candidate) => candidate.applicationId === applicationId
+      ? { ...candidate, stage: formatStageLabel(savedStage) }
+      : candidate))
+    return true
+  }
+
+  const addApplicationNote = async (candidateId: string, applicationId: string, note: string) => {
+    if (!note.trim()) return false
+    const res = await apiRequest<{ notes?: unknown[] }>(`/api/candidates/${encodeURIComponent(candidateId)}/notes`, {
+      method: "POST", body: JSON.stringify({ applicationId, note: note.trim() }),
+    })
+    if (!Array.isArray(res.data?.notes)) {
+      setSyncError(`Failed to save note: ${res.error || "Unknown error"}`)
+      return false
+    }
+    const notes = normalizeNotesList(res.data.notes)
+    setApplicationsList((prev) => prev.map((app) => app.id === applicationId ? { ...app, notes } : app))
+    setCandidatesList((prev) => prev.map((candidate) => candidate.applicationId === applicationId ? { ...candidate, notes } : candidate))
+    return true
   }
 
   const updateCandidateStage = (id: string, stage: string) => {
     const previous = candidatesRef.current.find((c) => c.id === id)?.stage
+    const applicationId = candidatesRef.current.find((c) => c.id === id)?.applicationId
     setCandidatesList((prev) =>
       prev.map((c) => (c.id === id ? { ...c, stage } : c)),
     )
@@ -832,13 +1034,18 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (!id.startsWith("cand-")) {
       void apiRequest(`/api/candidates/${encodeURIComponent(id)}/stage`, {
         method: "PATCH",
-        body: JSON.stringify({ stage: STAGE_TO_API[stage] ?? stage }),
+        body: JSON.stringify({ stage: STAGE_TO_API[stage] ?? stage, applicationId }),
       }).then((res) => {
         if (res.error && previous !== undefined) {
           setSyncError(`Failed to update stage: ${res.error}`)
           setCandidatesList((prev) =>
             prev.map((c) => (c.id === id ? { ...c, stage: previous } : c)),
           )
+        } else if (!res.error && applicationId) {
+          const savedStage = STAGE_TO_API[stage] ?? stage
+          setApplicationsList((prev) => prev.map((app) => app.id === applicationId
+            ? { ...app, rawStage: savedStage, stage: mapApplicationStage(savedStage), stageChangedAt: new Date().toISOString() }
+            : app))
         }
       })
     }
@@ -847,6 +1054,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const addCandidateNote = (id: string, note: string) => {
     if (!note.trim()) return
     const trimmed = note.trim()
+    const applicationId = candidatesRef.current.find((c) => c.id === id)?.applicationId
     setCandidatesList((prev) =>
       prev.map((c) =>
         c.id === id ? { ...c, notes: [trimmed, ...c.notes] } : c,
@@ -856,7 +1064,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     if (!id.startsWith("cand-")) {
       void apiRequest(`/api/candidates/${encodeURIComponent(id)}/notes`, {
         method: "POST",
-        body: JSON.stringify({ note: trimmed }),
+        body: JSON.stringify({ note: trimmed, applicationId }),
       }).then((res) => {
         if (res.error) {
           setSyncError(`Failed to save note: ${res.error}`)
@@ -875,6 +1083,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               return { ...c, notes: c.notes.slice(1) }
             }),
           )
+        } else if (applicationId) {
+          setApplicationsList((prev) => prev.map((app) => app.id === applicationId
+            ? { ...app, notes: [trimmed, ...(app.notes || [])] } : app))
         }
       })
     }
@@ -895,7 +1106,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     )
   }
 
-  const submitApplication: AppStateContextValue["submitApplication"] = ({
+  const submitApplication: AppStateContextValue["submitApplication"] = async ({
     jobId,
     jobTitle,
     company,
@@ -904,6 +1115,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     resumeId,
     resumeUsed,
     coverNote,
+    screeningAnswers,
   }) => {
     const initials = company
       .split(" ")
@@ -914,6 +1126,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const tempId = `app-${Date.now()}`
     const created: CandidateApplication = {
       id: tempId,
+      jobId,
       jobTitle,
       company,
       companyInitials: initials || "TN",
@@ -926,10 +1139,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       resumeUsed,
       coverNote,
     }
-    const matchedJob = jobsList.find(
-      (j) => (jobId && j.id === jobId) || (!jobId && j.title.toLowerCase() === jobTitle.toLowerCase()),
-    )
+    const matchingJobs = jobsList.filter((j) => jobId
+      ? j.id === jobId
+      : j.title.toLowerCase() === jobTitle.toLowerCase() && j.company.toLowerCase() === company.toLowerCase())
+    const matchedJob = matchingJobs.length === 1 ? matchingJobs[0] : undefined
     const targetJobId = jobId || matchedJob?.id
+    if (!targetJobId || targetJobId.startsWith("job-")) {
+      setSyncError("Select a saved job before submitting an application.")
+      return null
+    }
     setApplicationsList((prev) => [created, ...prev])
     setJobsList((prev) =>
       prev.map((j) =>
@@ -937,7 +1155,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       ),
     )
 
-    void apiRequest<{ application?: { id: string } }>("/api/applications", {
+    const res = await apiRequest<{ application?: { id: string } }>("/api/applications", {
       method: "POST",
       body: JSON.stringify({
         jobId:
@@ -948,16 +1166,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         jobTitle,
         resumeId: resumeId && !resumeId.startsWith("cv-ver-") ? resumeId : undefined,
         coverNote,
+        screeningAnswers,
       }),
-    }).then((res) => {
+    })
       if (res.data?.application?.id) {
         setApplicationsList((prev) =>
           prev.map((a) =>
             a.id === tempId ? { ...a, id: res.data!.application!.id } : a,
           ),
         )
-      } else if (res.error) {
-        setSyncError(`Application failed: ${res.error}`)
+        updateChannel.current?.postMessage("refresh")
+        return { ...created, id: res.data.application.id, jobId: targetJobId }
+      } else {
+        setSyncError(`Application failed: ${res.error || "Unknown error"}`)
         setApplicationsList((prev) => prev.filter((a) => a.id !== tempId))
         setJobsList((prev) =>
           prev.map((j) =>
@@ -969,47 +1190,40 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           ),
         )
       }
-    })
-
-    return created
+    return null
   }
 
   const withdrawApplication = (id: string) => {
-    const removedIndex = applicationsRef.current.findIndex((a) => a.id === id)
-    const removed =
-      removedIndex >= 0 ? applicationsRef.current[removedIndex] : undefined
-    setApplicationsList((prev) => prev.filter((a) => a.id !== id))
-
-    if (!id.startsWith("app-")) {
-      void apiRequest(`/api/applications/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      }).then((res) => {
-        if (res.error && removed) {
-          setSyncError(`Failed to withdraw application: ${res.error}`)
-          setApplicationsList((prev) => {
-            if (prev.some((a) => a.id === removed.id)) return prev
-            const copy = [...prev]
-            // removedIndex is -1 when the row was already gone; clamping it to
-            // copy.length re-inserted the application at the end (#85).
-            const insertAt = removedIndex < 0 ? 0 : Math.min(removedIndex, copy.length)
-            copy.splice(insertAt, 0, removed)
-            return copy
-          })
-        }
-      })
+    if (id.startsWith("app-")) {
+      setSyncError("Wait for this application to finish saving before withdrawing it.")
+      return
     }
+    void apiRequest(`/api/applications/${encodeURIComponent(id)}`, { method: "DELETE" }).then((res) => {
+      if (res.error) {
+        setSyncError(`Failed to withdraw application: ${res.error}`)
+        return
+      }
+      updateChannel.current?.postMessage("refresh")
+      setApplicationsList((prev) => prev.map((app) => app.id === id
+        ? { ...app, rawStage: "Withdrawn", stage: "Withdrawn", stageChangedAt: new Date().toISOString(), updatedText: "Application withdrawn", updatedAgo: "Updated just now" }
+        : app))
+    })
   }
 
-  const updateCandidateProfile = (patch: Partial<CandidateSelfProfile>) => {
-    if (!token || user?.role !== "CANDIDATE") {
+  const updateCandidateProfile = async (
+    patch: Partial<CandidateSelfProfile>,
+    options?: { immediate?: boolean },
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (user?.role !== "CANDIDATE") {
       setCandidateProfile((prev) => ({ ...prev, ...patch }))
-      return
+      return { ok: true }
     }
 
     // Only persist fields the profile endpoint accepts; the old code PATCHed
-    // the whole draft (including `email` and unrelated tab state) (#80).
+    // the whole draft (including unrelated tab state) (#80).
     const PROFILE_FIELDS: Array<keyof CandidateSelfProfile> = [
       "fullName",
+      "email",
       "headline",
       "phone",
       "city",
@@ -1024,38 +1238,61 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     for (const field of PROFILE_FIELDS) {
       if (patch[field] !== undefined) payload[field] = patch[field]
     }
-    if (Object.keys(payload).length === 0) return
+    if (Object.keys(payload).length === 0) return { ok: true }
 
     const previous = profileRef.current
+    for (const key of Object.keys(payload)) {
+      // Preserve the first pre-edit value for each key during the debounce window
+      if (!(key in pendingProfileRollback.current)) {
+        pendingProfileRollback.current[key] = previous[key as keyof CandidateSelfProfile]
+      }
+    }
     setCandidateProfile((prev) => ({ ...prev, ...patch }))
 
     pendingProfilePatch.current = { ...pendingProfilePatch.current, ...payload }
 
+    const flush = async (): Promise<{ ok: boolean; error?: string }> => {
+      const merged = pendingProfilePatch.current
+      const rollbackSnapshot = pendingProfileRollback.current
+      pendingProfilePatch.current = {}
+      pendingProfileRollback.current = {}
+      if (Object.keys(merged).length === 0) return { ok: true }
+      const res = await apiRequest<{ profile?: Partial<CandidateSelfProfile> }>("/api/candidates/me", {
+        method: "PATCH",
+        body: JSON.stringify(merged),
+      })
+      if (res.error) {
+        // Restore each failed field to its original pre-debounce value (#81).
+        setSyncError(`Failed to save profile: ${res.error}`)
+        setCandidateProfile((current) => ({
+          ...current,
+          ...Object.fromEntries(
+            Object.keys(merged).map((key) => [key, rollbackSnapshot[key]]),
+          ),
+        }))
+        return { ok: false, error: res.error }
+      }
+      updateChannel.current?.postMessage("refresh")
+      if (res.data?.profile) {
+        setCandidateProfile((current) => ({ ...current, ...res.data!.profile }))
+      }
+      return { ok: true }
+    }
+
+    if (options?.immediate) {
+      if (profileSaveTimer.current) {
+        clearTimeout(profileSaveTimer.current)
+        profileSaveTimer.current = null
+      }
+      return flush()
+    }
+
     // Debounce keystroke-level saves so a typing burst is one request.
     if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current)
     profileSaveTimer.current = setTimeout(() => {
-      const merged = pendingProfilePatch.current
-      pendingProfilePatch.current = {}
-      void apiRequest("/api/candidates/me", {
-        method: "PATCH",
-        body: JSON.stringify(merged),
-      }).then((res) => {
-        if (res.error) {
-          // Previously the UI kept showing the unsaved value while only
-          // recording syncError (#81).
-          setSyncError(`Failed to save profile: ${res.error}`)
-          setCandidateProfile((current) => ({
-            ...current,
-            ...Object.fromEntries(
-              Object.keys(merged).map((key) => [
-                key,
-                previous[key as keyof CandidateSelfProfile],
-              ]),
-            ),
-          }))
-        }
-      })
+      void flush()
     }, 500)
+    return { ok: true }
   }
 
   return (
@@ -1069,6 +1306,8 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         candidatesList,
         addCandidate,
         updateCandidateStage,
+        updateApplicationStage,
+        addApplicationNote,
         addCandidateNote,
         toggleCandidateFolder,
         applicationsList,

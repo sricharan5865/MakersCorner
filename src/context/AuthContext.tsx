@@ -51,6 +51,8 @@ interface AuthContextValue {
   authError: string | null
   clearAuthError: () => void
   login: (email: string, password: string) => Promise<AuthUser>
+  requestLoginOtp: (email: string) => Promise<string>
+  loginWithOtp: (email: string, code: string) => Promise<AuthUser>
   register: (payload: RegisterPayload) => Promise<RegisterResult>
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>
   logout: () => void
@@ -137,6 +139,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const persistSession = useCallback((nextToken: string, nextUser: AuthUser) => {
     if (currentUserIdRef.current && currentUserIdRef.current !== nextUser.id) {
       clearUserScopedCache()
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const key = sessionStorage.key(i)
+        if (key?.startsWith("tn-profile-nudge-")) {
+          sessionStorage.removeItem(key)
+        }
+      }
+    } catch {
+      // ignore
+    }
     }
     currentUserIdRef.current = nextUser.id
     setMemoryToken(nextToken)
@@ -146,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
       localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(nextUser))
+      sessionStorage.removeItem(`tn-profile-nudge-${nextUser.id}`)
     } catch {
       // Ignore storage quota / private mode errors
     }
@@ -158,6 +171,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null)
     setAuthError(errorMessage)
     clearUserScopedCache()
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const key = sessionStorage.key(i)
+        if (key?.startsWith("tn-profile-nudge-")) {
+          sessionStorage.removeItem(key)
+        }
+      }
+    } catch {
+      // ignore
+    }
     clearAuthStorage()
   }, [])
 
@@ -217,6 +240,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return data.user
       }
       if (data.user) {
+        const prevUserId = currentUserIdRef.current
+        if (prevUserId && prevUserId !== data.user.id) {
+          clearUserScopedCache()
+        }
+        currentUserIdRef.current = data.user.id
+        userRef.current = data.user
+        try {
+          window.localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(data.user))
+        } catch {
+          // ignore storage quota errors
+        }
         setUser(data.user)
         return data.user
       }
@@ -363,16 +397,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [token, user, persistSession, refreshMe],
   )
 
+  const requestLoginOtp = useCallback(async (email: string): Promise<string> => {
+    const res = await fetch("/api/auth/otp/request", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: email.trim() }),
+    })
+    const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+    if (!res.ok) {
+      throw new Error(data.error || "Unable to send login code")
+    }
+    return data.message || "If a candidate account exists for this email, a 6-digit login code has been sent."
+  }, [])
+
+  const loginWithOtp = useCallback(
+    async (email: string, code: string): Promise<AuthUser> => {
+      const res = await fetch("/api/auth/otp/verify", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), code: code.trim() }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        token?: string
+        user?: AuthUser
+        error?: string
+      }
+      if (!res.ok || !data.token || !data.user) {
+        throw new Error(data.error || "Invalid or expired login code")
+      }
+      persistSession(data.token, data.user)
+      return data.user
+    },
+    [persistSession],
+  )
+
   return (
     <AuthContext.Provider
       value={{
         user,
         token,
-        isAuthenticated: Boolean(token && user),
+        isAuthenticated: Boolean(user),
         isLoading,
         authError,
         clearAuthError,
         login,
+        requestLoginOtp,
+        loginWithOtp,
         register,
         changePassword,
         logout,

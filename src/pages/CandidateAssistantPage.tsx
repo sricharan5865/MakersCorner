@@ -70,8 +70,10 @@ export function CandidateAssistantPage() {
   }, [journalKey])
 
   useEffect(() => {
-    if (!token) return
-    void fetch("/api/ai/status", { headers: { Authorization: `Bearer ${token}` } })
+    void fetch("/api/ai/status", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { configured?: boolean; provider?: string } | null) => {
         if (!data) return
@@ -108,6 +110,7 @@ export function CandidateAssistantPage() {
     try {
       const res = await fetch("/api/ai/career-assistant", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),

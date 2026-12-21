@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { Prisma } from "@prisma/client";
 import bcrypt from "bcryptjs";
@@ -16,6 +17,8 @@ import {
   type AuthUserPayload,
 } from "../middleware/auth";
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
+import { getEffectiveAISettings } from "../services/aiProvider";
+import { sendDirectEmail } from "../services/emailAutomation";
 
 const router = Router();
 
@@ -99,6 +102,33 @@ const changePasswordLimiter = createRateLimiter({
   keyGenerator: (req) => `auth:password:${req.user?.id ?? getClientIp(req)}`,
 });
 
+const otpRequestLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many OTP requests. Please wait a few minutes before trying again.",
+  keyGenerator: (req) => {
+    const rawEmail =
+      typeof req.body?.email === "string" ? req.body.email.toLowerCase().trim() : "unknown";
+    return `auth:otp:req:${getClientIp(req)}:${rawEmail || "unknown"}`;
+  },
+});
+
+const otpVerifyLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  message: "Too many OTP verification attempts. Please request a new code.",
+  keyGenerator: (req) => {
+    const rawEmail =
+      typeof req.body?.email === "string" ? req.body.email.toLowerCase().trim() : "unknown";
+    return `auth:otp:ver:${getClientIp(req)}:${rawEmail || "unknown"}`;
+  },
+});
+
+function hashOtpCode(code: string): string {
+  return crypto.createHash("sha256").update(code).digest("hex");
+}
+
 function setNoStore(res: Response): void {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
   res.setHeader("Pragma", "no-cache");
@@ -142,7 +172,7 @@ const registerSchema = z
     city: z.string().trim().max(80).optional(),
     headline: z.string().trim().max(160).optional(),
     noticePeriod: z.string().trim().max(40).optional(),
-    skills: z.array(z.string().trim().max(60)).max(30).optional(),
+    skills: z.array(z.string().trim().min(1, "Skill cannot be blank").max(60)).max(30).optional(),
   })
   .superRefine((data, ctx) => {
     if (data.portal === "employer") {
@@ -165,11 +195,17 @@ const registerSchema = z
 
 const loginSchema = z.object({
   email: z.string().trim().email("Enter a valid email address").max(254),
-  password: z.string().min(1, "Password is required").max(72, "Password cannot exceed 72 characters"),
+  password: z
+    .string()
+    .min(1, "Password is required")
+    .refine((v) => Buffer.byteLength(v, "utf8") <= 72, "Password cannot exceed 72 UTF-8 bytes"),
 });
 
 const changePasswordSchema = z.object({
-  currentPassword: z.string().min(1, "Current password is required").max(72),
+  currentPassword: z
+    .string()
+    .min(1, "Current password is required")
+    .refine((v) => Buffer.byteLength(v, "utf8") <= 72, "Password cannot exceed 72 UTF-8 bytes"),
   newPassword: passwordField("New password"),
 });
 
@@ -316,6 +352,16 @@ router.post("/register", registerRateLimiter, async (req: Request, res: Response
       tokenVersion: createdUser.tokenVersion,
     });
     setSessionCookie(res, req, token);
+
+    // Send welcome email asynchronously without blocking registration.
+    void sendDirectEmail({
+      organizationId: null,
+      toEmail: createdUser.email,
+      subject: "Welcome to MakersCorner",
+      body: `Hi ${createdUser.fullName},\n\nYour MakersCorner candidate account is ready.\n\nComplete your career record and upload your resume so hiring teams can discover your profile in Open Talent Search.\n\nBest,\nMakersCorner Team`,
+      templateKey: "candidate_welcome",
+    }).catch(() => undefined);
+
     res.status(201).json({ token, user: userPayload });
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
@@ -436,6 +482,25 @@ router.post("/login", loginIpLimiter, loginAccountLimiter, async (req: Request, 
         });
         res.status(403).json({
           error: "Your organization access has been suspended. Please contact support.",
+        });
+        return;
+      }
+      if (user.organization.status === "REJECTED") {
+        writeLoginAuditAsync({
+          actorId: user.id,
+          action: "USER_LOGIN_FAILED",
+          targetId: user.id,
+          metadata: {
+            email: normalizedEmail,
+            reason: "ORG_REJECTED",
+            role: user.role,
+            organizationId: user.organizationId,
+            ip: clientIp,
+            userAgent,
+          },
+        });
+        res.status(403).json({
+          error: "Your organization registration was rejected. Please contact support.",
         });
         return;
       }
@@ -590,6 +655,490 @@ router.get("/me", requireAuth, async (req: Request, res: Response) => {
     // Express 4 does not catch rejected async handlers: without this the
     // request would hang instead of returning an error.
     handleRouteError(res, err, "auth/me");
+  }
+});
+
+const otpRequestSchema = z.object({
+  email: z.string().trim().email("Enter a valid email address").max(254),
+});
+
+const otpVerifySchema = z.object({
+  email: z.string().trim().email("Enter a valid email address").max(254),
+  code: z.string().trim().regex(/^\d{6}$/, "Enter the 6-digit login code"),
+});
+
+router.post("/otp/request", otpRequestLimiter, async (req: Request, res: Response) => {
+  setNoStore(res);
+  const parsed = otpRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Valid email is required" });
+    return;
+  }
+
+  try {
+    const mailCfg = await getEffectiveAISettings(null);
+    const hasGlobalSmtp =
+      Boolean(mailCfg.smtpHost && mailCfg.smtpUser && mailCfg.smtpPass) ||
+      Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim());
+
+    if (!hasGlobalSmtp) {
+      res.status(503).json({
+        error: "Email delivery is not configured yet. Ask an administrator to connect Google or Outlook in Admin Settings, or sign in with your password.",
+      });
+      return;
+    }
+
+    const normalizedEmail = parsed.data.email.toLowerCase().trim();
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: { id: true, email: true, fullName: true, role: true, isActive: true },
+    });
+
+    const genericMessage = "If a candidate account exists for this email, a 6-digit login code has been sent.";
+    if (!user || user.role !== "CANDIDATE" || !user.isActive) {
+      res.status(200).json({ message: genericMessage });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = hashOtpCode(`login:${code}`);
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+    const createdOtp = await prisma.$transaction(async (tx) => {
+      await tx.loginOtp.updateMany({
+        where: { userId: user.id, consumedAt: null },
+        data: { consumedAt: new Date() },
+      });
+      return tx.loginOtp.create({
+        data: {
+          userId: user.id,
+          codeHash,
+          expiresAt,
+        },
+        select: { id: true },
+      });
+    });
+
+    const sendResult = await sendDirectEmail({
+      organizationId: null,
+      toEmail: user.email,
+      subject: `Your MakersCorner login code: ${code}`,
+      body: `Hi ${user.fullName},\n\nUse this 6-digit code to sign in to MakersCorner:\n\n${code}\n\nThis code expires in 10 minutes. If you did not request this, you can safely ignore this email.`,
+      templateKey: "candidate_login_otp",
+    });
+
+    if (!sendResult.ok) {
+      await prisma.loginOtp.update({
+        where: { id: createdOtp.id },
+        data: { consumedAt: new Date() },
+      }).catch(() => undefined);
+      console.error("[auth/otp/request] Email delivery failed for user:", user.id);
+      res.status(200).json({ message: genericMessage });
+      return;
+    }
+
+    res.status(200).json({ message: genericMessage });
+  } catch (err) {
+    console.error("[auth/otp/request] Error:", err);
+    res.status(500).json({ error: "Unable to send login code right now" });
+  }
+});
+
+router.post("/otp/verify", otpVerifyLimiter, async (req: Request, res: Response) => {
+  setNoStore(res);
+  const parsed = otpVerifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid verification payload" });
+    return;
+  }
+
+  const normalizedEmail = parsed.data.email.toLowerCase().trim();
+  const clientIp = getClientIp(req);
+  const userAgent = req.get("user-agent") ?? null;
+
+  try {
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      include: { organization: true },
+    });
+
+    if (!user || !user.isActive || user.role !== "CANDIDATE") {
+      res.status(401).json({ error: "Invalid or expired login code" });
+      return;
+    }
+
+    const otpOutcome = await prisma.$transaction(async (tx) => {
+      const otpRecord = await tx.loginOtp.findFirst({
+        where: {
+          userId: user.id,
+          consumedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+
+      if (!otpRecord || otpRecord.attempts >= 5) {
+        return "invalid" as const;
+      }
+
+      const providedHash = Buffer.from(hashOtpCode(`login:${parsed.data.code}`), "hex");
+      const expectedHash = Buffer.from(otpRecord.codeHash, "hex");
+      const matches =
+        providedHash.length === expectedHash.length &&
+        crypto.timingSafeEqual(providedHash, expectedHash);
+
+      if (!matches) {
+        const incremented = await tx.loginOtp.updateMany({
+          where: { id: otpRecord.id, consumedAt: null, attempts: { lt: 5 } },
+          data: { attempts: { increment: 1 } },
+        });
+        if (incremented.count === 1) {
+          await tx.loginOtp.updateMany({
+            where: { id: otpRecord.id, attempts: { gte: 5 }, consumedAt: null },
+            data: { consumedAt: new Date() },
+          });
+        }
+        return "invalid" as const;
+      }
+
+      const consumed = await tx.loginOtp.updateMany({
+        where: { id: otpRecord.id, consumedAt: null },
+        data: { consumedAt: new Date() },
+      });
+      return consumed.count === 1 ? ("ok" as const) : ("invalid" as const);
+    });
+
+    if (otpOutcome !== "ok") {
+      writeLoginAuditAsync({
+        actorId: user.id,
+        action: "USER_LOGIN_FAILED",
+        targetId: user.id,
+        metadata: {
+          email: normalizedEmail,
+          reason: "INVALID_OTP",
+          role: user.role,
+          ip: clientIp,
+          userAgent,
+        },
+      });
+      res.status(401).json({ error: "Invalid or expired login code" });
+      return;
+    }
+
+    const userPayload: AuthUserPayload = {
+      id: user.id,
+      email: user.email,
+      fullName: user.fullName,
+      role: user.role,
+      organizationId: user.organizationId,
+      organizationName: user.organization?.name ?? null,
+    };
+
+    const token = signAuthToken({
+      id: user.id,
+      role: user.role,
+      organizationId: user.organizationId,
+      tokenVersion: user.tokenVersion,
+    });
+
+    writeLoginAuditAsync({
+      actorId: user.id,
+      action: "USER_LOGIN_SUCCEEDED",
+      targetId: user.id,
+      metadata: {
+        email: normalizedEmail,
+        method: "EMAIL_OTP",
+        role: user.role,
+        ip: clientIp,
+        userAgent,
+      },
+    });
+
+    setSessionCookie(res, req, token);
+    res.status(200).json({ token, user: userPayload });
+  } catch (err) {
+    console.error("[auth/otp/verify] Error:", err);
+    res.status(500).json({ error: "Unable to verify login code right now" });
+  }
+});
+
+// POST /api/auth/google — verifies Google ID token when GOOGLE_CLIENT_ID is configured
+router.post("/google", otpVerifyLimiter, async (req: Request, res: Response) => {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  if (!clientId) {
+    res.status(501).json({
+      error: "Google OAuth is not configured on this server (set GOOGLE_CLIENT_ID in server/.env). Use Email OTP or Password login.",
+    });
+    return;
+  }
+  const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
+  if (!idToken) {
+    res.status(400).json({ error: "Google idToken is required" });
+    return;
+  }
+  try {
+    const verifyRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+      { signal: AbortSignal.timeout(8_000) },
+    );
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: "Invalid Google ID token" });
+      return;
+    }
+    const info = (await verifyRes.json()) as {
+      aud?: string;
+      email?: string;
+      email_verified?: string | boolean;
+      name?: string;
+    };
+    if (info.aud !== clientId || !info.email || (info.email_verified !== true && info.email_verified !== "true")) {
+      res.status(401).json({ error: "Google account verification failed" });
+      return;
+    }
+    const email = info.email.toLowerCase().trim();
+    let user = await prisma.user.findUnique({
+      where: { email },
+      include: { organization: { select: { name: true, status: true } } },
+    });
+    if (!user) {
+      const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10);
+      try {
+        user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: randomPasswordHash,
+            fullName: info.name?.trim() || email.split("@")[0],
+            role: "CANDIDATE",
+            candidateProfile: {
+              create: { headline: "Open to opportunities", city: "", noticePeriod: "", skills: [] },
+            },
+          },
+          include: { organization: { select: { name: true, status: true } } },
+        });
+      } catch (createErr) {
+        const code = (createErr as { code?: string })?.code;
+        if (code !== "P2002") throw createErr;
+        user = await prisma.user.findUnique({
+          where: { email },
+          include: { organization: { select: { name: true, status: true } } },
+        });
+        if (!user) throw createErr;
+      }
+    }
+    if (!user.isActive) {
+      res.status(403).json({ error: "Account is deactivated" });
+      return;
+    }
+    if (user.role !== "CANDIDATE" && user.role !== "SUPER_ADMIN") {
+      if (!user.organizationId || !user.organization) {
+        res.status(403).json({ error: "Your account is not linked to an active organization." });
+        return;
+      }
+      if (user.organization.status !== "ACTIVE" && user.organization.status !== "TRIAL") {
+        res.status(403).json({ error: "Your organization account is pending approval or suspended." });
+        return;
+      }
+    }
+    const token = signAuthToken({
+      id: user.id,
+      role: user.role,
+      organizationId: user.organizationId,
+      tokenVersion: user.tokenVersion,
+    });
+    setSessionCookie(res, req, token);
+    res.status(200).json({
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        fullName: user.fullName,
+        role: user.role,
+        organizationId: user.organizationId,
+        organizationName: user.organization?.name ?? null,
+      },
+    });
+  } catch (err) {
+    handleRouteError(res, err, "auth/google");
+  }
+});
+
+// DELETE /api/auth/me — Candidate/user account & data deletion (DPDP right to erasure)
+router.delete("/me", requireAuth, async (req: Request, res: Response) => {
+  setNoStore(res);
+  try {
+    const userId = req.user!.id;
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true, email: true } });
+    if (!user) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    if (user.role === "SUPER_ADMIN") {
+      res.status(403).json({ error: "Super Admin accounts cannot be self-deleted" });
+      return;
+    }
+
+    await prisma.auditLog.create({
+      data: {
+        actorId: userId,
+        action: "ACCOUNT_DELETED",
+        targetType: "User",
+        targetId: userId,
+        metadata: { email: user.email, role: user.role },
+      },
+    }).catch(() => undefined);
+
+    if (user.role === "CANDIDATE") {
+      const resumeFiles = await prisma.resumeVersion.findMany({
+        where: { candidate: { userId } },
+        select: { fileUrl: true },
+      });
+      await prisma.user.delete({ where: { id: userId } });
+      // Best-effort DPDP disk cleanup for uploaded resumes
+      const fs = await import("fs");
+      const path = await import("path");
+      const uploadsDir = path.resolve(__dirname, "../../uploads");
+      for (const r of resumeFiles) {
+        if (r.fileUrl && r.fileUrl.startsWith("/uploads/")) {
+          const filePath = path.resolve(uploadsDir, path.basename(r.fileUrl));
+          if (filePath.startsWith(uploadsDir + path.sep)) {
+            await fs.promises.unlink(filePath).catch(() => undefined);
+          }
+        }
+      }
+    } else {
+      const existingOrg = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { organizationId: true },
+      });
+      await prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: userId },
+          data: { isActive: false, tokenVersion: { increment: 1 } },
+        });
+        if (existingOrg?.organizationId) {
+          const activeCount = await tx.user.count({
+            where: { organizationId: existingOrg.organizationId, isActive: true },
+          });
+          await tx.organization.update({
+            where: { id: existingOrg.organizationId },
+            data: { seatsUsed: activeCount },
+          });
+        }
+      });
+    }
+
+    clearSessionCookie(res, req);
+    res.status(200).json({ ok: true, deleted: true });
+  } catch (err) {
+    handleRouteError(res, err, "auth/delete-me");
+  }
+});
+
+// POST /api/auth/forgot-password — Send 6-digit password reset code (non-enumerating, #5)
+router.post("/forgot-password", otpRequestLimiter, async (req: Request, res: Response) => {
+  setNoStore(res);
+  const emailParsed = z.string().trim().email("Please enter a valid email address").max(254).safeParse(req.body?.email);
+  if (!emailParsed.success) {
+    res.status(400).json({ error: "Please enter a valid email address" });
+    return;
+  }
+  const email = emailParsed.data.toLowerCase();
+  const genericMsg = "If an active account exists for this email, a 6-digit reset code has been sent.";
+  try {
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, email: true, fullName: true, isActive: true },
+    });
+    if (!user || !user.isActive) {
+      res.status(200).json({ message: genericMsg });
+      return;
+    }
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = hashOtpCode(`reset:${code}`);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+    const createdOtp = await prisma.$transaction(async (tx) => {
+      await tx.loginOtp.updateMany({ where: { userId: user.id, consumedAt: null }, data: { consumedAt: new Date() } });
+      return tx.loginOtp.create({ data: { userId: user.id, codeHash, expiresAt }, select: { id: true } });
+    });
+    const sendResult = await sendDirectEmail({
+      organizationId: null,
+      toEmail: user.email,
+      subject: `MakersCorner password reset code: ${code}`,
+      body: `Hi ${user.fullName},\n\nUse this 6-digit code to reset your MakersCorner password:\n\n${code}\n\nThis code expires in 15 minutes. If you did not request this, ignore this email.`,
+      templateKey: "password_reset_otp",
+    });
+    if (!sendResult.ok) {
+      await prisma.loginOtp.update({ where: { id: createdOtp.id }, data: { consumedAt: new Date() } }).catch(() => undefined);
+      console.error("[auth/forgot-password] Email delivery failed for user:", user.id);
+      res.status(200).json({ message: genericMsg });
+      return;
+    }
+    res.status(200).json({ message: genericMsg });
+  } catch (err) {
+    handleRouteError(res, err, "auth/forgot-password");
+  }
+});
+
+// POST /api/auth/reset-password — Verify reset code & set new password atomically (#5)
+router.post("/reset-password", otpVerifyLimiter, async (req: Request, res: Response) => {
+  setNoStore(res);
+  const parsed = z.object({
+    email: z.string().trim().email().max(254),
+    code: z.string().trim().regex(/^\d{6}$/, "Reset code must be 6 digits"),
+    newPassword: passwordField("New password"),
+  }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid reset payload" });
+    return;
+  }
+  try {
+    const user = await prisma.user.findUnique({
+      where: { email: parsed.data.email.toLowerCase() },
+      select: { id: true, isActive: true },
+    });
+    if (!user || !user.isActive) {
+      res.status(400).json({ error: "Invalid or expired reset code" });
+      return;
+    }
+    const verifiedOtpId = await prisma.$transaction(async (tx) => {
+      const otp = await tx.loginOtp.findFirst({
+        where: { userId: user.id, consumedAt: null, expiresAt: { gt: new Date() } },
+        orderBy: { createdAt: "desc" },
+      });
+      if (!otp || otp.attempts >= 5) return null;
+      const provided = Buffer.from(hashOtpCode(`reset:${parsed.data.code}`), "hex");
+      const expected = Buffer.from(otp.codeHash, "hex");
+      if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+        const incremented = await tx.loginOtp.updateMany({
+          where: { id: otp.id, consumedAt: null, attempts: { lt: 5 } },
+          data: { attempts: { increment: 1 } },
+        });
+        if (incremented.count === 1) {
+          await tx.loginOtp.updateMany({
+            where: { id: otp.id, attempts: { gte: 5 }, consumedAt: null },
+            data: { consumedAt: new Date() },
+          });
+        }
+        return null;
+      }
+      const consumed = await tx.loginOtp.updateMany({ where: { id: otp.id, consumedAt: null }, data: { consumedAt: new Date() } });
+      return consumed.count === 1 ? otp.id : null;
+    });
+    if (!verifiedOtpId) {
+      res.status(400).json({ error: "Invalid or expired reset code" });
+      return;
+    }
+    const newHash = await bcrypt.hash(parsed.data.newPassword, 10);
+    await prisma.$transaction([
+      prisma.user.update({ where: { id: user.id }, data: { passwordHash: newHash, tokenVersion: { increment: 1 } } }),
+      prisma.auditLog.create({
+        data: { actorId: user.id, action: "PASSWORD_RESET", targetType: "User", targetId: user.id, metadata: { via: "EMAIL_OTP" } },
+      }),
+    ]);
+    clearSessionCookie(res, req);
+    res.status(200).json({ ok: true, message: "Password reset successfully. You can now sign in." });
+  } catch (err) {
+    handleRouteError(res, err, "auth/reset-password");
   }
 });
 

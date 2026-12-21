@@ -47,6 +47,7 @@ export interface TimeSlot {
 
 export interface InterviewerAvailability {
   id: string
+  organizationId?: string
   interviewerName: string
   interviewerRole: string
   company: string
@@ -94,14 +95,13 @@ async function apiRequest<T>(
   options: RequestInit = {},
 ): Promise<ApiResult<T>> {
   const token = getAuthToken()
-  if (!token) return { data: null, error: "Not authenticated" }
   try {
     const res = await fetch(path, {
       ...options,
       credentials: "include",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(options.headers || {}),
       },
     })
@@ -164,6 +164,7 @@ interface ApiTimeSlot {
 
 interface ApiAvailability {
   id: string
+  organizationId?: string
   interviewerName: string
   roleTitle: string
   roundType: string
@@ -264,6 +265,7 @@ function toAvailability(item: ApiAvailability): InterviewerAvailability {
   const [y, m, d] = item.date.split("-").map(Number)
   return {
     id: item.id,
+    organizationId: item.organizationId,
     interviewerName: item.interviewerName,
     interviewerRole: item.interviewer?.role || "Interviewer",
     company: item.organization?.name || "Organization",
@@ -378,20 +380,30 @@ interface InterviewCalendarContextValue {
   events: InterviewEvent[]
   availabilities: InterviewerAvailability[]
   feedbacks: InterviewFeedback[]
-  scheduleInterview: (payload: Omit<InterviewEvent, "id" | "timeLabel">) => InterviewEvent
+  scheduleInterview: (
+    payload: Omit<InterviewEvent, "id" | "timeLabel">,
+    onSettled?: (ok: boolean, error?: string) => void,
+  ) => InterviewEvent
   updateInterviewStatus: (
     id: string,
     status: InterviewEvent["status"],
     reschedulePatch?: Partial<Pick<InterviewEvent, "year" | "month" | "day" | "startTime" | "endTime" | "timeLabel" | "notes">>,
   ) => void
-  publishAvailability: (payload: Omit<InterviewerAvailability, "id" | "slots">) => InterviewerAvailability
+  publishAvailability: (
+    payload: Omit<InterviewerAvailability, "id" | "slots">,
+    onSettled?: (ok: boolean, error?: string) => void,
+  ) => InterviewerAvailability
   bookSlot: (
     availabilityId: string,
     slotId: string,
     candidate: { id: string; name: string },
-  ) => InterviewEvent | null
+    applicationId: string,
+  ) => Promise<InterviewEvent>
   releaseSlot: (slotId: string) => void
-  submitFeedback: (payload: Omit<InterviewFeedback, "id" | "submittedAt">) => InterviewFeedback
+  submitFeedback: (
+    payload: Omit<InterviewFeedback, "id" | "submittedAt">,
+    onSettled?: (ok: boolean, error?: string) => void,
+  ) => InterviewFeedback
 }
 
 const InterviewCalendarContext = createContext<InterviewCalendarContextValue | null>(null)
@@ -410,6 +422,12 @@ function readValidatedArray<T>(key: string): T[] {
 export function InterviewCalendarProvider({ children }: { children: ReactNode }) {
   const { user, token } = useAuth()
   const prevUserIdRef = useRef<string | null | undefined>(user?.id)
+  const [feedRevision, setFeedRevision] = useState(0)
+  useEffect(() => {
+    const refresh = () => setFeedRevision(value => value + 1)
+    window.addEventListener("portal-data-changed", refresh)
+    return () => window.removeEventListener("portal-data-changed", refresh)
+  }, [])
   const scopePrefix = user?.id ? `${STORAGE_KEY}-${user.id}` : null
   // Guards the write effects below: on a user switch they run once with the
   // new storage key and the previous user's arrays, which used to overwrite
@@ -467,7 +485,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       }
     }
 
-    if (!token) {
+    if (!user) {
       return () => {
         active = false
       }
@@ -495,9 +513,9 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       active = false
     }
     // scopePrefix was missing from the deps, leaving a stale storage scope (#90).
-  }, [user?.id, token, scopePrefix])
+  }, [user?.id, token, scopePrefix, feedRevision])
 
-  const scheduleInterview: InterviewCalendarContextValue["scheduleInterview"] = (payload) => {
+  const scheduleInterview: InterviewCalendarContextValue["scheduleInterview"] = (payload, onSettled) => {
     const tempId = `int-${Date.now()}`
     const tz = getLocalTzShort()
     const created: InterviewEvent = {
@@ -530,15 +548,17 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       if (res.data?.interview) {
         const mapped = toInterviewEvent(res.data.interview)
         setEvents((prev) => prev.map((ev) => (ev.id === tempId ? mapped : ev)))
-      } else if (res.error) {
+        onSettled?.(true)
+      } else {
         setEvents((prev) => prev.filter((ev) => ev.id !== tempId))
+        onSettled?.(false, res.error || "Unable to schedule interview")
       }
     })
 
     return created
   }
 
-  const releaseSlot = (slotId: string) => {
+  const releaseSlot = (slotId: string, syncWithServer = true) => {
     setAvailabilities((prev) =>
       prev.map((av) => ({
         ...av,
@@ -549,6 +569,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
         ),
       })),
     )
+    if (!syncWithServer) return
     // Re-sync with the server so a client-only release cannot drift from the
     // authoritative slot state (#92).
     void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then(
@@ -566,10 +587,9 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     reschedulePatch,
   ) => {
     const target = events.find((e) => e.id === id)
-    // The server only frees a slot on Cancelled. Treating a reschedule request
-    // as a release made the UI show a bookable slot the server still holds.
+    // Optimistically free locally without racing a GET ahead of the PATCH below.
     if (status === "Cancelled" && target?.slotId) {
-      releaseSlot(target.slotId)
+      releaseSlot(target.slotId, false)
     }
     setEvents((prev) =>
       prev.map((e) => (e.id === id ? { ...e, status, ...reschedulePatch } : e)),
@@ -587,8 +607,8 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
               reschedulePatch.year,
               reschedulePatch.month,
               reschedulePatch.day,
-              hh || 10,
-              mm || 0,
+              Number.isFinite(hh) ? hh : 10,
+              Number.isFinite(mm) ? mm : 0,
               0,
             ).toISOString()
           })()
@@ -604,18 +624,18 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     }).then((res) => {
       if (res.error && target) {
         setEvents((prev) => prev.map((e) => (e.id === id ? target : e)))
-        if (status === "Cancelled" && target.slotId) {
-          void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then((sync) => {
-            if (Array.isArray(sync.data?.availabilities)) {
-              setAvailabilities(sync.data.availabilities.map(toAvailability))
-            }
-          })
-        }
+      }
+      if (status === "Cancelled" && target?.slotId) {
+        void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then((sync) => {
+          if (Array.isArray(sync.data?.availabilities)) {
+            setAvailabilities(sync.data.availabilities.map(toAvailability))
+          }
+        })
       }
     })
   }
 
-  const publishAvailability: InterviewCalendarContextValue["publishAvailability"] = (payload) => {
+  const publishAvailability: InterviewCalendarContextValue["publishAvailability"] = (payload, onSettled) => {
     const tempId = `avail-${Date.now()}`
     const slots = sliceTimeWindow(
       tempId,
@@ -647,100 +667,49 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       if (res.data?.availability) {
         const mapped = toAvailability(res.data.availability)
         setAvailabilities((prev) => prev.map((a) => (a.id === tempId ? mapped : a)))
-      } else if (res.error) {
+        onSettled?.(true)
+      } else {
         setAvailabilities((prev) => prev.filter((a) => a.id !== tempId))
+        onSettled?.(false, res.error || "Unable to publish availability")
       }
     })
 
     return created
   }
 
-  const bookSlot: InterviewCalendarContextValue["bookSlot"] = (
+  const bookSlot: InterviewCalendarContextValue["bookSlot"] = async (
     availabilityId,
     slotId,
     candidate,
+    applicationId,
   ) => {
-    const avail = availabilities.find((a) => a.id === availabilityId)
-    const slot = avail?.slots.find((s) => s.id === slotId)
-    if (!avail || !slot || slot.status === "booked") return null
-
-    setAvailabilities((prev) =>
-      prev.map((a) =>
-        a.id !== availabilityId
-          ? a
-          : {
-              ...a,
-              slots: a.slots.map((s) =>
-                s.id === slotId
-                  ? {
-                      ...s,
-                      status: "booked",
-                      bookedByCandidateId: candidate.id,
-                      bookedByCandidateName: candidate.name,
-                    }
-                  : s,
-              ),
-            },
-      ),
-    )
-
-    const tempEventId = `int-${Date.now()}`
-    const tz = getLocalTzShort()
-    const createdEvent: InterviewEvent = {
-      id: tempEventId,
-      title: `${avail.roundType} · ${avail.interviewerName}`,
-      candidateId: candidate.id,
-      candidateName: candidate.name,
-      company: avail.company,
-      role: avail.roleTitle,
-      roundType: avail.roundType,
-      year: avail.year,
-      month: avail.month,
-      day: avail.day,
-      startTime: slot.startTime,
-      endTime: slot.endTime,
-      timeLabel: `${format12h(slot.startTime)} – ${format12h(slot.endTime)} ${tz}`,
-      durationMins: avail.slotDurationMins,
-      type: "interview",
-      format: avail.format,
-      // No fabricated meeting URL: a real one is attached when a
-      // conferencing integration creates it (#106).
-      meetingLink: "",
-      panelMembers: [`${avail.interviewerName} (${avail.interviewerRole})`],
-      status: "Scheduled",
-      slotId: slot.id,
-      availabilityId: avail.id,
-      notes: `Self-booked by ${candidate.name} from ${avail.interviewerName}'s open availability.`,
+    const availability = availabilities.find((item) => item.id === availabilityId)
+    const slot = availability?.slots.find((item) => item.id === slotId)
+    if (!availability || !slot || slot.status === "booked") {
+      throw new Error("This slot is no longer available. Please refresh the calendar.")
     }
-    setEvents((prev) => [createdEvent, ...prev])
 
-    void apiRequest<{ interview?: ApiInterview }>("/api/interviews/book-slot", {
+    const result = await apiRequest<{ interview?: ApiInterview }>("/api/interviews/book-slot", {
       method: "POST",
-      body: JSON.stringify({
-        slotId,
-        candidateName: candidate.name,
+      body: JSON.stringify({ slotId, applicationId, candidateName: candidate.name }),
+    })
+    if (!result.data?.interview) throw new Error(result.error || "Could not book this slot.")
+
+    const event = toInterviewEvent(result.data.interview)
+    setEvents((prev) => [event, ...prev.filter((item) => item.id !== event.id)])
+    setAvailabilities((prev) => prev.map((item) => item.id !== availabilityId ? item : {
+      ...item,
+      slots: item.slots.map((current) => current.id !== slotId ? current : {
+        ...current,
+        status: "booked",
+        bookedByCandidateId: event.candidateId,
         bookedByCandidateName: candidate.name,
       }),
-    }).then((res) => {
-      if (res.data?.interview) {
-        const mapped = toInterviewEvent(res.data.interview)
-        setEvents((prev) => prev.map((ev) => (ev.id === tempEventId ? mapped : ev)))
-      } else if (res.error) {
-        // Rollback slot booking & optimistic event on failure (e.g., 409 conflict)
-        releaseSlot(slotId)
-        setEvents((prev) => prev.filter((ev) => ev.id !== tempEventId))
-        void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then((sync) => {
-          if (Array.isArray(sync.data?.availabilities)) {
-            setAvailabilities(sync.data.availabilities.map(toAvailability))
-          }
-        })
-      }
-    })
-
-    return createdEvent
+    }))
+    return event
   }
 
-  const submitFeedback: InterviewCalendarContextValue["submitFeedback"] = (payload) => {
+  const submitFeedback: InterviewCalendarContextValue["submitFeedback"] = (payload, onSettled) => {
     const tempId = `fb-${Date.now()}`
     const created: InterviewFeedback = {
       ...payload,
@@ -784,7 +753,8 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
       if (res.data?.feedback) {
         const mapped = toFeedback(res.data.feedback)
         setFeedbacks((prev) => prev.map((fb) => (fb.id === tempId ? mapped : fb)))
-      } else if (res.error) {
+        onSettled?.(true)
+      } else {
         setFeedbacks((prev) => prev.filter((fb) => fb.id !== tempId))
         if (payload.reviewerRole !== "Candidate" && previousStatus) {
           setEvents((prev) =>
@@ -793,6 +763,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
             ),
           )
         }
+        onSettled?.(false, res.error || "Unable to save feedback")
       }
     })
 

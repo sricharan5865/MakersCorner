@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react"
 import { useAuth } from "../context/AuthContext"
+import { getToken } from "../lib/authToken"
 import {
   Building2,
   CheckCircle2,
   Globe,
+  Mail,
   Pencil,
   Plus,
   Search,
+  Send,
   Settings,
   ShieldCheck,
   Trash2,
@@ -119,12 +122,13 @@ export function AdminOrganizationsPage() {
   const [actionError, setActionError] = useState("")
 
   useEffect(() => {
-    if (!token || token.startsWith("demo-local-") || user?.role !== "SUPER_ADMIN") return
+    if ((token && token.startsWith("demo-local-")) || user?.role !== "SUPER_ADMIN") return
     let active = true
     void (async () => {
       try {
         const res = await fetch("/api/admin/organizations", {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) return
         const data = (await res.json()) as { organizations?: ApiOrganization[] }
@@ -140,12 +144,12 @@ export function AdminOrganizationsPage() {
   }, [token, user?.role])
 
   const handleDecision = async (orgId: string, decision: "approve" | "reject") => {
-    if (!token) return
     setActionError("")
     try {
       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(orgId)}/${decision}`, {
         method: "PATCH",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
@@ -188,15 +192,16 @@ export function AdminOrganizationsPage() {
   }
 
   const handleSaveOrganization = async () => {
-    if (!editingOrg || !token || !editName.trim()) return
+    if (!editingOrg || !editName.trim()) return
     setActionError("")
     setSavingEdit(true)
     try {
       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(editingOrg.id)}`, {
         method: "PATCH",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           name: editName.trim(),
@@ -227,7 +232,6 @@ export function AdminOrganizationsPage() {
   }
 
   const handleDeleteOrganization = async (orgId: string, orgName: string) => {
-    if (!token) return
     if (!window.confirm(`Delete organization "${orgName}"? This will permanently remove the tenant and its workspace data.`)) {
       return
     }
@@ -236,7 +240,8 @@ export function AdminOrganizationsPage() {
     try {
       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(orgId)}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
@@ -404,14 +409,15 @@ export function AdminOrganizationsPage() {
             <Button variant="secondary" onClick={() => setProvisionOpen(false)}>Cancel</Button>
             <Button
               onClick={async () => {
-                if (!newName.trim() || !token) return
+                if (!newName.trim()) return
                 setActionError("")
                 try {
                   const res = await fetch("/api/admin/organizations", {
                     method: "POST",
+                    credentials: "include",
                     headers: {
                       "Content-Type": "application/json",
-                      Authorization: `Bearer ${token}`,
+                      ...(token ? { Authorization: `Bearer ${token}` } : {}),
                     },
                     body: JSON.stringify({
                       name: newName.trim(),
@@ -587,12 +593,13 @@ export function AdminSubscriptionsPage() {
   const [boostId, setBoostId] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!token || token.startsWith("demo-local-") || user?.role !== "SUPER_ADMIN") return
+    if ((token && token.startsWith("demo-local-")) || user?.role !== "SUPER_ADMIN") return
     let active = true
     void (async () => {
       try {
         const res = await fetch("/api/admin/organizations", {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) return
         const data = (await res.json()) as { organizations?: ApiOrganization[] }
@@ -681,13 +688,13 @@ export function AdminSubscriptionsPage() {
                 <Button
                   variant="secondary"
                   onClick={async () => {
-                    if (!token) return
                     try {
                       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(q.id)}/credits`, {
                         method: "POST",
+                        credentials: "include",
                         headers: {
                           "Content-Type": "application/json",
-                          Authorization: `Bearer ${token}`,
+                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
                         },
                         body: JSON.stringify({ addCredits: 5000 }),
                       })
@@ -765,6 +772,131 @@ export function AdminGlobalSettingsPage() {
   })
   const [saved, setSaved] = useState(false)
 
+  // Global Platform Mail (Google / Outlook SMTP)
+  const [mailProvider, setMailProvider] = useState<"google" | "outlook" | "custom">("google")
+  const [smtpHost, setSmtpHost] = useState("smtp.gmail.com")
+  const [smtpPort, setSmtpPort] = useState("587")
+  const [smtpSecure, setSmtpSecure] = useState(false)
+  const [smtpUser, setSmtpUser] = useState("")
+  const [smtpPass, setSmtpPass] = useState("")
+  const [smtpFrom, setSmtpFrom] = useState("")
+  const [hasSmtpPass, setHasSmtpPass] = useState(false)
+  const [smtpConnected, setSmtpConnected] = useState(false)
+  const [mailSaving, setMailSaving] = useState(false)
+  const [mailTesting, setMailTesting] = useState(false)
+  const [testRecipient, setTestRecipient] = useState("")
+  const [mailStatus, setMailStatus] = useState<{ ok: boolean; msg: string } | null>(null)
+
+  useEffect(() => {
+    const token = getToken()
+    fetch("/api/settings/ai", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const s = data?.settings
+        if (!s) return
+        const host = String(s.smtpHost || "")
+        if (host.includes("gmail")) setMailProvider("google")
+        else if (host.includes("office365") || host.includes("outlook")) setMailProvider("outlook")
+        else if (host) setMailProvider("custom")
+        if (host) setSmtpHost(host)
+        if (s.smtpPort) setSmtpPort(String(s.smtpPort))
+        setSmtpSecure(Boolean(s.smtpSecure))
+        if (s.smtpUser) setSmtpUser(String(s.smtpUser))
+        if (s.smtpFrom) setSmtpFrom(String(s.smtpFrom))
+        setHasSmtpPass(Boolean(s.hasSmtpPass))
+        setSmtpConnected(Boolean(s.smtpConnected))
+      })
+      .catch(() => undefined)
+  }, [])
+
+  const applyMailPreset = (preset: "google" | "outlook") => {
+    setMailProvider(preset)
+    if (preset === "google") {
+      setSmtpHost("smtp.gmail.com")
+      setSmtpPort("587")
+      setSmtpSecure(false)
+    } else {
+      setSmtpHost("smtp.office365.com")
+      setSmtpPort("587")
+      setSmtpSecure(false)
+    }
+    setMailStatus(null)
+  }
+
+  const handleSaveMail = async () => {
+    if (mailSaving) return
+    setMailSaving(true)
+    setMailStatus(null)
+    try {
+      const token = getToken()
+      const res = await fetch("/api/settings/ai", {
+        method: "PUT",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          smtpHost: smtpHost.trim(),
+          smtpPort: Number(smtpPort) || 587,
+          smtpSecure,
+          smtpUser: smtpUser.trim(),
+          ...(smtpPass.trim() ? { smtpPass: smtpPass.trim() } : {}),
+          smtpFrom: smtpFrom.trim() || smtpUser.trim(),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setMailStatus({ ok: false, msg: data.error || "Unable to save mail settings." })
+        return
+      }
+      setSmtpPass("")
+      setHasSmtpPass(Boolean(data.settings?.hasSmtpPass))
+      setSmtpConnected(Boolean(data.settings?.smtpConnected))
+      setMailStatus({ ok: true, msg: "Mail settings saved securely (encrypted at rest)." })
+    } catch {
+      setMailStatus({ ok: false, msg: "Network error while saving mail settings." })
+    } finally {
+      setMailSaving(false)
+    }
+  }
+
+  const handleTestMail = async () => {
+    if (mailTesting) return
+    setMailTesting(true)
+    setMailStatus(null)
+    try {
+      const token = getToken()
+      const res = await fetch("/api/settings/smtp/test", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          ...(testRecipient.trim() ? { toEmail: testRecipient.trim() } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setMailStatus({ ok: false, msg: data.error || "SMTP test failed." })
+        return
+      }
+      setMailStatus({
+        ok: true,
+        msg: data.message || `Test email sent${testRecipient.trim() ? ` to ${testRecipient.trim()}` : ""}.`,
+      })
+    } catch {
+      setMailStatus({ ok: false, msg: "Network error while testing SMTP." })
+    } finally {
+      setMailTesting(false)
+    }
+  }
+
   const handleSavePolicy = () => {
     try {
       localStorage.setItem(POLICY_KEY, JSON.stringify({ flags, retentionDays, defaultRegion }))
@@ -780,7 +912,7 @@ export function AdminGlobalSettingsPage() {
           <h1>Global Platform Settings</h1>
           <p>Configure platform-wide feature flags, data retention policies, and regional defaults.</p>
         </div>
-        <Button onClick={handleSavePolicy}>Save Global Policy</Button>
+        <Button onClick={handleSavePolicy}>Save Policy Draft (Local)</Button>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -840,6 +972,134 @@ export function AdminGlobalSettingsPage() {
           </div>
         </Card>
       </div>
+
+      {/* Platform Mail Delivery: Google & Outlook */}
+      <Card className="p-6 space-y-5">
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Mail size={18} />
+            <div>
+              <h2 className="text-base font-bold">Platform Mail Delivery (Google &amp; Outlook)</h2>
+              <p className="text-xs text-gray-500">
+                Used for candidate registration welcome emails, 6-digit login OTPs, and platform notifications.
+              </p>
+            </div>
+          </div>
+          <Badge tone={smtpConnected ? "green" : "amber"}>
+            {smtpConnected ? "Connected" : "Not configured"}
+          </Badge>
+        </div>
+
+        {/* Side-by-side Google & Outlook Presets */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <button
+            type="button"
+            onClick={() => applyMailPreset("google")}
+            className={`p-4 rounded-xl border text-left transition cursor-pointer ${
+              mailProvider === "google"
+                ? "border-[var(--primary)] bg-[var(--primary-soft)]"
+                : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)]"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <strong className="text-sm text-[var(--ink)]">Google (Gmail / Workspace)</strong>
+              {mailProvider === "google" && <Badge tone="blue">Selected</Badge>}
+            </div>
+            <p className="text-[var(--muted)] mt-1">
+              Host: <code>smtp.gmail.com</code> · Port <code>587</code> (STARTTLS). Use a 16-char Google App Password with 2-Step Verification.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => applyMailPreset("outlook")}
+            className={`p-4 rounded-xl border text-left transition cursor-pointer ${
+              mailProvider === "outlook"
+                ? "border-[var(--primary)] bg-[var(--primary-soft)]"
+                : "border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-2)]"
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <strong className="text-sm text-[var(--ink)]">Microsoft Outlook / 365</strong>
+              {mailProvider === "outlook" && <Badge tone="blue">Selected</Badge>}
+            </div>
+            <p className="text-[var(--muted)] mt-1">
+              Host: <code>smtp.office365.com</code> · Port <code>587</code> (STARTTLS). Supports Outlook.com and Microsoft 365 SMTP AUTH.
+            </p>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <label className="block font-semibold">
+            {mailProvider === "google" ? "Gmail / Workspace Email" : mailProvider === "outlook" ? "Outlook / Microsoft 365 Email" : "SMTP Username"}
+            <Input
+              type="email"
+              value={smtpUser}
+              onChange={(e) => setSmtpUser(e.target.value)}
+              placeholder={mailProvider === "outlook" ? "you@outlook.com" : "you@gmail.com"}
+              className="mt-1"
+            />
+          </label>
+          <label className="block font-semibold">
+            {mailProvider === "google" ? "Google App Password" : "SMTP / App Password"}
+            <Input
+              type="password"
+              value={smtpPass}
+              onChange={(e) => setSmtpPass(e.target.value)}
+              placeholder={hasSmtpPass ? "•••••••••••• (saved — leave blank to keep)" : "Enter app password"}
+              className="mt-1"
+            />
+          </label>
+          <label className="block font-semibold">
+            Display From Address
+            <Input
+              value={smtpFrom}
+              onChange={(e) => setSmtpFrom(e.target.value)}
+              placeholder="MakersCorner <you@gmail.com>"
+              className="mt-1"
+            />
+          </label>
+          <label className="block font-semibold">
+            SMTP Host
+            <Input value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} className="mt-1" />
+          </label>
+          <label className="block font-semibold">
+            Port
+            <Input value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} className="mt-1" />
+          </label>
+          <label className="block font-semibold">
+            Test Recipient Email
+            <Input
+              type="email"
+              value={testRecipient}
+              onChange={(e) => setTestRecipient(e.target.value)}
+              placeholder="recipient@example.com"
+              className="mt-1"
+            />
+          </label>
+        </div>
+
+        {mailStatus && (
+          <div
+            className={`p-3 rounded-lg border text-xs font-medium ${
+              mailStatus.ok
+                ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                : "bg-rose-50 border-rose-200 text-rose-700"
+            }`}
+          >
+            {mailStatus.msg}
+          </div>
+        )}
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button disabled={mailSaving} onClick={() => void handleSaveMail()}>
+            {mailSaving ? "Saving…" : "Save Mail Settings"}
+          </Button>
+          <Button variant="secondary" disabled={mailTesting} onClick={() => void handleTestMail()}>
+            <Send size={14} /> {mailTesting ? "Sending Test…" : "Send Test Email"}
+          </Button>
+        </div>
+      </Card>
 
       <Modal open={saved} onClose={() => setSaved(false)} title="Global Policy Updated">
         <div className="flex items-center gap-2 text-sm">

@@ -196,7 +196,7 @@ type AgentRunTelemetry = {
 }
 
 export function AgentControlCenterPage() {
-  const { token } = useAuth()
+  const { user, token } = useAuth()
   const [agents, setAgents] = useState(autonomousAgents)
   const [telemetry, setTelemetry] = useState<AgentRunTelemetry | null>(null)
   const [activeTab, setActiveTab] = useState<"registry" | "approvals" | "traces" | "guardrails" | "telemetry">("registry")
@@ -204,12 +204,13 @@ export function AgentControlCenterPage() {
   const [toast, setToast] = useState("")
 
   useEffect(() => {
-    if (!token || token.startsWith("demo-local-")) return
+    if (!user || (token && token.startsWith("demo-local-"))) return
     let active = true
     void (async () => {
       try {
         const res = await fetch("/api/admin/agent-runs?days=1", {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) return
         const data = (await res.json()) as AgentRunTelemetry
@@ -221,7 +222,7 @@ export function AgentControlCenterPage() {
     return () => {
       active = false
     }
-  }, [token])
+  }, [user, token])
 
   const hasTelemetry = Boolean(telemetry && telemetry.summary.totalRuns > 0)
   const statsFor = (agentName: string) => telemetry?.byAgent.find((entry) => entry.agent === agentName)
@@ -241,15 +242,78 @@ export function AgentControlCenterPage() {
     }[]
   >([])
 
+  const [killSwitch, setKillSwitch] = useState(false)
+  const [spendCapUsd, setSpendCapUsd] = useState(500)
+
+  useEffect(() => {
+    let active = true
+    fetch("/api/admin/agents/control", { credentials: "include" })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as {
+          control?: { agentKillSwitch?: boolean; monthlySpendCapUsd?: number; pausedAgents?: string[] }
+        }
+        if (!active || !data.control) return
+        setKillSwitch(Boolean(data.control.agentKillSwitch))
+        if (typeof data.control.monthlySpendCapUsd === "number") {
+          setSpendCapUsd(data.control.monthlySpendCapUsd)
+        }
+        const pausedSet = new Set(data.control.pausedAgents ?? [])
+        setAgents((prev) =>
+          prev.map((a) => ({ ...a, status: pausedSet.has(a.id) ? "Paused" : "Active" })),
+        )
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const persistControl = async (patch: {
+    agentKillSwitch?: boolean
+    monthlySpendCapUsd?: number
+    pausedAgents?: string[]
+  }): Promise<boolean> => {
+    try {
+      const res = await fetch("/api/admin/agents/control", {
+        method: "PUT",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(patch),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setToast(body.error || `Only Super Admins can modify global agent controls (HTTP ${res.status}).`)
+        return false
+      }
+      return true
+    } catch {
+      setToast("Failed to save agent control setting.")
+      return false
+    }
+  }
+
   const toggleAgentStatus = (id: string) => {
-    setAgents(agents.map(a => {
+    const previousAgents = agents
+    let changedLabel = ""
+    const nextAgents = agents.map((a) => {
       if (a.id === id) {
-        const nextStatus = a.status === "Active" ? "Paused" : "Active"
-        setToast(`${a.name} is now ${nextStatus}`)
+        const nextStatus = (a.status === "Active" ? "Paused" : "Active") as "Active" | "Paused" | "Standby"
+        changedLabel = `${a.name} is now ${nextStatus}`
         return { ...a, status: nextStatus }
       }
       return a
-    }))
+    })
+    setAgents(nextAgents)
+    void persistControl({
+      pausedAgents: nextAgents.filter((a) => a.status === "Paused").map((a) => a.id),
+    }).then((ok) => {
+      if (ok && changedLabel) setToast(changedLabel)
+      if (!ok) setAgents(previousAgents)
+    })
   }
 
   const approveItem = (id: string, actionDesc: string) => {
@@ -268,42 +332,75 @@ export function AgentControlCenterPage() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-gray-200/80 pb-5">
         <div>
           <div className="flex items-center gap-2">
-            <span className="eyebrow text-purple-700">Autonomous multi-agent OS</span>
-            <Badge tone="purple">100% Agentic AI</Badge>
-            <Badge tone="green">DPDPA 2023 Compliant</Badge>
+            <span className="eyebrow text-purple-700">AI Governance</span>
+            <Badge tone="blue">Global Kill Switch &amp; Telemetry</Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
-            Agent Control Center
+            AI Controls &amp; Telemetry
           </h1>
           <p className="text-sm text-gray-600 mt-1 max-w-2xl">
-            Orchestrate, monitor, and govern India's first multi-agent autonomous recruitment operating system. High-impact hiring decisions strictly enforce human approval.
+            Manage the global AI kill switch, monthly spend cap ($0 pauses AI calls), and view recorded runtime executions.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
-          <Button variant="secondary" onClick={() => setActiveTab("approvals")}>
-            <ShieldCheck size={15} />
-            Approvals Queue ({approvals.length})
-          </Button>
-          <Button onClick={() => setToast(`All ${agents.length} agents synced with latest company knowledge base`)}>
-            <RefreshCw size={15} /> Sync Knowledge Base
+          <Button variant="secondary" onClick={() => setActiveTab("telemetry")}>
+            <Terminal size={15} />
+            View Telemetry
           </Button>
         </div>
       </div>
 
+      {/* Global Kill Switch & Monthly AI Spend Cap */}
+      <Card className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${killSwitch ? "border-rose-300 bg-rose-50/40" : "border-gray-200"}`}>
+        <div className="flex items-center gap-3 flex-wrap">
+          <Badge tone={killSwitch ? "red" : "green"}>
+            {killSwitch ? "KILL SWITCH ACTIVE · AI PAUSED" : "AI ENDPOINTS ENABLED"}
+          </Badge>
+          <span className="text-xs text-gray-600">
+            Monthly AI Spend Cap: <strong>${spendCapUsd}/mo</strong>
+          </span>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <input
+            type="number"
+            min={0}
+            value={spendCapUsd}
+            onChange={(e) => setSpendCapUsd(Math.max(0, Number(e.target.value) || 0))}
+            onBlur={() => {
+              void persistControl({ monthlySpendCapUsd: spendCapUsd })
+              setToast(`Saved monthly AI spend cap: $${spendCapUsd}`)
+            }}
+            className="w-24 h-8 px-2 rounded-lg border border-gray-300 text-xs bg-white"
+            aria-label="Monthly AI spend cap USD"
+          />
+          <Button
+            variant={killSwitch ? "primary" : "secondary"}
+            onClick={() => {
+              const next = !killSwitch
+              setKillSwitch(next)
+              void persistControl({ agentKillSwitch: next })
+              setToast(next ? "Emergency Kill Switch activated." : "Agents re-enabled.")
+            }}
+          >
+            {killSwitch ? "Resume All Agents" : "Emergency Kill Switch"}
+          </Button>
+        </div>
+      </Card>
+
       {/* KPI Overview Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
-        <Card className="p-4 border-l-4 border-l-purple-600">
-          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Autonomous Agents</span>
-          <div className="flex items-baseline justify-between mt-1">
-            <strong className="text-2xl font-extrabold text-gray-900">
-              {agents.filter(a => a.status === "Active").length} / {agents.length}
-            </strong>
-            <span className="text-xs text-emerald-600 font-bold">Active</span>
-          </div>
-          <small className="text-xs text-gray-500 mt-1 block">
-            High-impact actions require human approval
-          </small>
-        </Card>
+          <Card className="p-4 border-l-4 border-l-purple-600">
+            <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Planned Capabilities</span>
+            <div className="flex items-baseline justify-between mt-1">
+              <strong className="text-2xl font-extrabold text-gray-900">
+                {agents.length}
+              </strong>
+              <span className="text-xs text-gray-500 font-bold">Blueprint</span>
+            </div>
+            <small className="text-xs text-gray-500 mt-1 block">
+              Per-agent toggles are roadmap preview; use the global kill switch above to halt AI
+            </small>
+          </Card>
 
         <Card className="p-4 border-l-4 border-l-blue-600">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Executions Today</span>
@@ -481,9 +578,9 @@ export function AgentControlCenterPage() {
 
           {approvals.length === 0 ? (
             <Card className="p-10 text-center">
-              <CheckCircle2 size={36} className="text-emerald-500 mx-auto mb-2" />
-              <h3 className="text-base font-bold text-gray-900">All agent actions approved!</h3>
-              <p className="text-xs text-gray-500 mt-1">The queue is clean. Autonomous agents will signal when human sign-off is required.</p>
+              <ShieldCheck size={36} className="text-gray-400 mx-auto mb-2" />
+              <h3 className="text-base font-bold text-gray-900">Approval queue not connected</h3>
+              <p className="text-xs text-gray-500 mt-1">No backend workflow currently queues items here. Actions remain recruiter-initiated.</p>
             </Card>
           ) : (
             approvals.map((appr) => (
@@ -537,9 +634,12 @@ export function AgentControlCenterPage() {
               <Button
                 variant="ghost"
                 className="h-7 text-xs text-gray-300 hover:text-white"
-                onClick={() => setToast("Log buffer refreshed")}
+                onClick={() => {
+                  setTelemetry((prev) => (prev ? { ...prev, runs: [] } : null))
+                  setToast("Cleared view (database records unchanged)")
+                }}
               >
-                Clear buffer
+                Clear view
               </Button>
             </div>
           </div>

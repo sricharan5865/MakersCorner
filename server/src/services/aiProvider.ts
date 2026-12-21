@@ -1,4 +1,5 @@
 import prisma from "../lib/prisma";
+import { assertSafeServiceUrlResolved } from "../lib/urlSafety";
 import { decryptSecret } from "../lib/secrets";
 import { compressCandidateProfile } from "./ollamaOptimizer";
 
@@ -103,21 +104,21 @@ export async function getEffectiveAISettings(
     claudeApiKey:
       decryptSecret(dbSettings?.claudeApiKey) ||
       (useEnvKeys ? process.env.CLAUDE_API_KEY || "" : ""),
-    imapHost: dbSettings?.imapHost || process.env.IMAP_HOST || "",
-    imapPort: dbSettings?.imapPort || Number(process.env.IMAP_PORT || 993),
-    imapUser: dbSettings?.imapUser || process.env.IMAP_USER || "",
-    imapPass: decryptSecret(dbSettings?.imapPass) || process.env.IMAP_PASS || "",
-    smtpHost: dbSettings?.smtpHost || process.env.SMTP_HOST || "",
-    smtpPort: dbSettings?.smtpPort || Number(process.env.SMTP_PORT || 587),
+    imapHost: dbSettings?.imapHost || (useEnvKeys ? process.env.IMAP_HOST || "" : ""),
+    imapPort: dbSettings?.imapPort || (useEnvKeys ? Number(process.env.IMAP_PORT || 993) : 993),
+    imapUser: dbSettings?.imapUser || (useEnvKeys ? process.env.IMAP_USER || "" : ""),
+    imapPass: decryptSecret(dbSettings?.imapPass) || (useEnvKeys ? process.env.IMAP_PASS || "" : ""),
+    smtpHost: dbSettings?.smtpHost || (useEnvKeys ? process.env.SMTP_HOST || "" : ""),
+    smtpPort: dbSettings?.smtpPort || (useEnvKeys ? Number(process.env.SMTP_PORT || 587) : 587),
     smtpSecure:
       dbSettings?.smtpHost
         ? Boolean(dbSettings.smtpSecure)
-        : process.env.SMTP_SECURE !== undefined
+        : useEnvKeys && process.env.SMTP_SECURE !== undefined
           ? process.env.SMTP_SECURE.toLowerCase() === "true"
-          : (Number(process.env.SMTP_PORT || 587) === 465),
-    smtpUser: dbSettings?.smtpUser || process.env.SMTP_USER || "",
-    smtpPass: decryptSecret(dbSettings?.smtpPass) || process.env.SMTP_PASS || "",
-    smtpFrom: dbSettings?.smtpFrom || process.env.SMTP_FROM || "",
+          : (Number(dbSettings?.smtpPort || (useEnvKeys ? process.env.SMTP_PORT || 587 : 587)) === 465),
+    smtpUser: dbSettings?.smtpUser || (useEnvKeys ? process.env.SMTP_USER || "" : ""),
+    smtpPass: decryptSecret(dbSettings?.smtpPass) || (useEnvKeys ? process.env.SMTP_PASS || "" : ""),
+    smtpFrom: dbSettings?.smtpFrom || (useEnvKeys ? process.env.SMTP_FROM || "" : ""),
   };
 
   settingsCache.set(key, {
@@ -241,6 +242,18 @@ export async function callAIProvider(
   systemInstruction: string,
   settings: ResolvedAISettings,
 ): Promise<AIProviderResult> {
+  // Enforce global platform emergency Kill Switch & spend cap across every AI feature (#233, DF-02).
+  const globalKill = await prisma.aISettings.findFirst({
+    where: { organizationId: null },
+    select: { agentKillSwitch: true, monthlySpendCapUsd: true },
+  });
+  if (globalKill?.agentKillSwitch) {
+    throw new Error("AI features are temporarily paused by the platform administrator (Kill Switch active).");
+  }
+  if (typeof globalKill?.monthlySpendCapUsd === "number" && globalKill.monthlySpendCapUsd <= 0) {
+    throw new Error("AI features are paused because the monthly AI spend cap is set to $0.");
+  }
+
   const providersToTry: string[] = [settings.activeProvider];
   if (!providersToTry.includes("gemini") && settings.geminiApiKey) {
     providersToTry.push("gemini");
@@ -412,7 +425,11 @@ export async function callAIProvider(
       }
 
       if (provider === "ollama" && settings.ollamaConfigured) {
-        const base = settings.ollamaUrl.replace(/\/+$/, "");
+        const safeOllama = await assertSafeServiceUrlResolved(settings.ollamaUrl, {
+          label: "Ollama URL",
+          env: "OLLAMA_ALLOW_PRIVATE",
+        });
+        const base = safeOllama.url;
         const res = await fetchWithRetry(`${base}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -473,7 +490,7 @@ const SKILL_PATTERNS = KNOWN_SKILLS.map((skill) => ({
   ),
 }));
 
-function extractSkillsHeuristic(rawText: string): string[] {
+export function extractSkillsHeuristic(rawText: string): string[] {
   return SKILL_PATTERNS.filter(({ pattern }) => pattern.test(rawText)).map(
     ({ skill }) => skill,
   );

@@ -29,7 +29,7 @@ async function resolveCallerOrgId(req: Request): Promise<string> {
           : req.user?.organizationId;
     return resolveOrganizationId(requested);
   }
-  if (!req.user!.organizationId) {
+  if (!req.user!.organizationId || req.user!.organizationId.startsWith("demo-")) {
     throw new ForbiddenError("Organization membership is required");
   }
   return req.user!.organizationId;
@@ -418,6 +418,17 @@ router.post(
         return;
       }
 
+      const existingContact = await prisma.whatsAppContact.findUnique({
+        where: { organizationId_phone: { organizationId, phone } },
+        select: { id: true, stage: true, optedIn: true },
+      });
+      if (existingContact?.stage === "Opted Out" && parsed.data.optedIn === true) {
+        res.status(409).json({
+          error: "Contact has opted out of WhatsApp outreach and cannot be re-opted in via upsert",
+        });
+        return;
+      }
+
       const contact = await prisma.whatsAppContact.upsert({
         where: { organizationId_phone: { organizationId, phone } },
         update: {
@@ -436,7 +447,7 @@ router.post(
           stage: parsed.data.stage ?? "New",
           tags: parsed.data.tags ?? [],
           notes: parsed.data.notes ?? "",
-          optedIn: parsed.data.optedIn ?? true,
+          optedIn: parsed.data.optedIn ?? false,
         },
       });
 
@@ -482,16 +493,20 @@ router.post(
                 ? "Qualified"
                 : "New";
 
-        await prisma.whatsAppContact.upsert({
+        const existing = await prisma.whatsAppContact.findUnique({
           where: { organizationId_phone: { organizationId, phone } },
-          update: {},
-          create: {
+          select: { id: true },
+        });
+        if (existing) continue;
+        await prisma.whatsAppContact.create({
+          data: {
             organizationId,
             fullName: app.candidate.user.fullName || "Candidate",
             phone,
             email: app.candidate.user.email || "",
             stage: crmStage,
             tags: [app.job.title].filter(Boolean).slice(0, 2),
+            optedIn: false,
           },
         });
         imported += 1;

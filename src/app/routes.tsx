@@ -13,6 +13,8 @@ import { RegisterPage, SimpleAuthPage } from "../pages/AuthPages"
 import { PublicHomePage } from "../pages/PublicHomePage"
 
 const PublicJobPage = lazy(() => import("../pages/PublicJobPage").then((m) => ({ default: m.PublicJobPage })))
+const PublicCareerPage = lazy(() => import("../pages/PublicCareerPage").then((m) => ({ default: m.PublicCareerPage })))
+const PublicProfilePage = lazy(() => import("../pages/PublicProfilePage").then((m) => ({ default: m.PublicProfilePage })))
 const PublicApplyPage = lazy(() => import("../pages/PublicApplyPage").then((m) => ({ default: m.PublicApplyPage })))
 const PublicStatusPage = lazy(() => import("../pages/PublicStatusPage").then((m) => ({ default: m.PublicStatusPage })))
 const PublicReferPage = lazy(() => import("../pages/EmployerReferralsPage").then((m) => ({ default: m.PublicReferPage })))
@@ -46,15 +48,22 @@ const BillingPage = lazy(() => import("../pages/BillingPage").then((m) => ({ def
 const EnterprisePage = lazy(() => import("../pages/EnterprisePage").then((m) => ({ default: m.EnterprisePage })))
 const OutreachCampaignPage = lazy(() => import("../pages/OutreachCampaignPage").then((m) => ({ default: m.OutreachCampaignPage })))
 const CandidateResumeVaultPage = lazy(() => import("../pages/CandidateResumeVaultPage").then((m) => ({ default: m.CandidateResumeVaultPage })))
+const CandidateCvBuilderPage = lazy(() => import("../pages/CandidateCvBuilderPage").then((m) => ({ default: m.CandidateCvBuilderPage })))
+const CandidateCareerHubPage = lazy(() => import("../pages/CandidateCareerHubPage").then((m) => ({ default: m.CandidateCareerHubPage })))
 const CandidateAssistantPage = lazy(() => import("../pages/CandidateAssistantPage").then((m) => ({ default: m.CandidateAssistantPage })))
 const CandidateInterviewCenterPage = lazy(() => import("../pages/CandidateInterviewCenterPage").then((m) => ({ default: m.CandidateInterviewCenterPage })))
 const CandidateSettingsPage = lazy(() => import("../pages/CandidateSettingsPage").then((m) => ({ default: m.CandidateSettingsPage })))
+const CandidateToolkitPage = lazy(() => import("../pages/CandidateToolkitPage").then((m) => ({ default: m.CandidateToolkitPage })))
 const EmployerOffersPage = lazy(() => import("../pages/EmployerOffersPage").then((m) => ({ default: m.EmployerOffersPage })))
 const EmployerPlacementsPage = lazy(() => import("../pages/EmployerPlacementsPage").then((m) => ({ default: m.EmployerPlacementsPage })))
+const EmployerCommunityPage = lazy(() => import("../pages/EmployerCommunityPage").then((m) => ({ default: m.EmployerCommunityPage })))
 const EmployerComparePage = lazy(() => import("../pages/EmployerComparePage").then((m) => ({ default: m.EmployerComparePage })))
 const EmployerAutomationsPage = lazy(() => import("../pages/EmployerAutomationsPage").then((m) => ({ default: m.EmployerAutomationsPage })))
 const EmployerSettingsPage = lazy(() => import("../pages/EmployerSettingsPage").then((m) => ({ default: m.EmployerSettingsPage })))
 const WhatsAppCrmPage = lazy(() => import("../pages/WhatsAppCrmPage").then((m) => ({ default: m.WhatsAppCrmPage })))
+const AssessmentsPage = lazy(() => import("../pages/AssessmentsPage").then((m) => ({ default: m.AssessmentsPage })))
+const OnboardingPage = lazy(() => import("../pages/OnboardingPage").then((m) => ({ default: m.OnboardingPage })))
+const TalentPoolsPage = lazy(() => import("../pages/TalentPoolsPage").then((m) => ({ default: m.TalentPoolsPage })))
 const AdminAuditLogsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminAuditLogsPage })))
 const AdminIntegrationsPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminIntegrationsPage })))
 const AdminSecurityPage = lazy(() => import("../pages/AdminManagementPages").then((m) => ({ default: m.AdminSecurityPage })))
@@ -100,6 +109,15 @@ const EMPLOYER_ROLES = [
   "COMPANY_ADMIN",
   "SUPER_ADMIN",
 ]
+
+const EMPLOYER_OPS_ROLES = [
+  "RECRUITER",
+  "HIRING_MANAGER",
+  "COMPANY_ADMIN",
+  "SUPER_ADMIN",
+]
+
+const EMPLOYER_ADMIN_ROLES = ["COMPANY_ADMIN", "SUPER_ADMIN"]
 
 const CANDIDATE_ROLES = ["CANDIDATE", "SUPER_ADMIN"]
 
@@ -177,6 +195,8 @@ function RouteErrorPage() {
 export const router = createBrowserRouter([
   { path: "/", element: <PublicHomePage />, errorElement: <RouteErrorPage /> },
   { path: "/jobs/:id", element: <LazyRoute><PublicJobPage /></LazyRoute> },
+  { path: "/c/:slug", element: <LazyRoute><PublicCareerPage /></LazyRoute> },
+  { path: "/c/profile/:candidateId", element: <LazyRoute><PublicProfilePage /></LazyRoute> },
   { path: "/apply/:jobId", element: <LazyRoute><PublicApplyPage /></LazyRoute> },
   { path: "/status", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
   { path: "/status/:trackingId", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
@@ -199,14 +219,6 @@ export const router = createBrowserRouter([
   {
     path: "/candidate/forgot",
     element: <SimpleAuthPage kind="forgot" portal="candidate" />,
-  },
-  {
-    path: "/employer/onboarding",
-    element: <Navigate to="/employer" replace />,
-  },
-  {
-    path: "/candidate/onboarding",
-    element: <Navigate to="/candidate" replace />,
   },
   {
     path: "/enterprise",
@@ -242,20 +254,49 @@ export const router = createBrowserRouter([
       { path: "communication", element: <LazyRoute><CommunicationPage /></LazyRoute> },
       { path: "interviews", element: <LazyRoute><InterviewsPage /></LazyRoute> },
       { path: "calendar", element: <LazyRoute><InterviewsPage /></LazyRoute> },
-      { path: "agents", element: <LazyRoute><AgentControlCenterPage /></LazyRoute> },
-      { path: "billing", element: <LazyRoute><BillingPage /></LazyRoute> },
+      {
+        path: "agents",
+        element: (
+          <ProtectedRoute allowedRoles={EMPLOYER_OPS_ROLES} redirectTo="/employer">
+            <LazyRoute><AgentControlCenterPage /></LazyRoute>
+          </ProtectedRoute>
+        ),
+      },
+      {
+        path: "billing",
+        element: (
+          <ProtectedRoute allowedRoles={EMPLOYER_ADMIN_ROLES} redirectTo="/employer">
+            <LazyRoute><BillingPage /></LazyRoute>
+          </ProtectedRoute>
+        ),
+      },
       { path: "offers", element: <LazyRoute><EmployerOffersPage /></LazyRoute> },
       { path: "placements", element: <LazyRoute><EmployerPlacementsPage /></LazyRoute> },
+      { path: "community", element: <LazyRoute><EmployerCommunityPage /></LazyRoute> },
       { path: "compare", element: <LazyRoute><EmployerComparePage /></LazyRoute> },
       { path: "analytics", element: <LazyRoute><AnalyticsPage portal="employer" /></LazyRoute> },
       {
         path: "automations",
-        element: <LazyRoute><EmployerAutomationsPage /></LazyRoute>,
+        element: (
+          <ProtectedRoute allowedRoles={EMPLOYER_OPS_ROLES} redirectTo="/employer">
+            <LazyRoute><EmployerAutomationsPage /></LazyRoute>
+          </ProtectedRoute>
+        ),
       },
-      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      ...(import.meta.env.DEV ? [{ path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> }] : []),
       { path: "referrals", element: <LazyRoute><EmployerReferralsPage /></LazyRoute> },
       { path: "ingestion", element: <LazyRoute><EmployerIngestionPage /></LazyRoute> },
-      { path: "settings", element: <LazyRoute><EmployerSettingsPage /></LazyRoute> },
+      { path: "assessments", element: <LazyRoute><AssessmentsPage portal="employer" /></LazyRoute> },
+      { path: "onboarding", element: <LazyRoute><OnboardingPage portal="employer" /></LazyRoute> },
+      { path: "talent-pools", element: <LazyRoute><TalentPoolsPage /></LazyRoute> },
+      {
+        path: "settings",
+        element: (
+          <ProtectedRoute allowedRoles={EMPLOYER_ADMIN_ROLES} redirectTo="/employer">
+            <LazyRoute><EmployerSettingsPage /></LazyRoute>
+          </ProtectedRoute>
+        ),
+      },
     ],
   },
   {
@@ -278,10 +319,15 @@ export const router = createBrowserRouter([
       { path: "offers", element: <LazyRoute><CandidateOffersPage /></LazyRoute> },
       { path: "profile", element: <LazyRoute><CandidateProfileSelfPage /></LazyRoute> },
       { path: "resume", element: <LazyRoute><CandidateResumeVaultPage /></LazyRoute> },
+      { path: "cv-builder", element: <LazyRoute><CandidateCvBuilderPage /></LazyRoute> },
+      { path: "career-hub", element: <LazyRoute><CandidateCareerHubPage /></LazyRoute> },
       { path: "assistant", element: <LazyRoute><CandidateAssistantPage /></LazyRoute> },
       { path: "interviews", element: <LazyRoute><CandidateInterviewCenterPage /></LazyRoute> },
       { path: "calendar", element: <LazyRoute><CandidateInterviewCenterPage initialTab="calendar" /></LazyRoute> },
-      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "assessments", element: <LazyRoute><AssessmentsPage portal="candidate" /></LazyRoute> },
+      { path: "onboarding", element: <LazyRoute><OnboardingPage portal="candidate" /></LazyRoute> },
+      { path: "toolkit", element: <LazyRoute><CandidateToolkitPage /></LazyRoute> },
+      ...(import.meta.env.DEV ? [{ path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> }] : []),
       { path: "settings", element: <LazyRoute><CandidateSettingsPage /></LazyRoute> },
     ],
   },
@@ -307,7 +353,7 @@ export const router = createBrowserRouter([
       { path: "analytics", element: <LazyRoute><AnalyticsPage portal="admin" /></LazyRoute> },
       { path: "security", element: <LazyRoute><AdminSecurityPage /></LazyRoute> },
       { path: "audit", element: <LazyRoute><AdminAuditLogsPage /></LazyRoute> },
-      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      ...(import.meta.env.DEV ? [{ path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> }] : []),
       { path: "settings", element: <LazyRoute><AdminGlobalSettingsPage /></LazyRoute> },
     ],
   },

@@ -1,0 +1,20 @@
+# Production security override for Enterprise Search (Phase 3)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.enterprise.prod.yml --profile enterprise-search up -d
+#
+# Required env vars:
+#   OPENSEARCH_INITIAL_ADMIN_PASSWORD  (strong password, >= 8 chars w/ upper/lower/digit/symbol)
+#   QDRANT_API_KEY                     (long random API key)
+
+services:
+  opensearch:
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=false
+      - DISABLE_INSTALL_DEMO_CONFIG=false
+      - "OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_INITIAL_ADMIN_PASSWORD:?Set OPENSEARCH_INITIAL_ADMIN_PASSWORD}"
+      - "OPENSEARCH_JAVA_OPTS=-Xms2g -Xmx2g"
+
+  qdrant:
+    environment:
+      - "QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:?Set QDRANT_API_KEY}"

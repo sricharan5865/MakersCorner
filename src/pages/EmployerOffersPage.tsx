@@ -190,7 +190,12 @@ export function EmployerOffersPage() {
   const [annualCtcLpa, setAnnualCtcLpa] = useState(34)
   const [bonusPercent, setBonusPercent] = useState(10)
   const [esopVal, setEsopVal] = useState(10)
-  const [targetJoinDate, setTargetJoinDate] = useState("2026-12-01")
+  // Default to a future date; the API rejects past joining dates.
+  const [targetJoinDate, setTargetJoinDate] = useState(() => {
+    const d = new Date()
+    d.setDate(d.getDate() + 30)
+    return d.toISOString().slice(0, 10)
+  })
   const [offerLetterPreview, setOfferLetterPreview] = useState("")
 
   const selectedApplication = useMemo(
@@ -234,78 +239,114 @@ export function EmployerOffersPage() {
   }
 
   useEffect(() => {
+    // Cookie (`tn_session`) sessions have no in-memory token after a hard
+    // reload; fetch with credentials instead of bailing out.
     const token = getToken()
-    if (!token) return
     let active = true
-    void fetch("/api/offers", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { offers?: Array<{
-        id: string
-        candidateName?: string
-        roleTitle?: string
-        compensation?: string
-        joiningDate?: string
-        status?: string
-        job?: { title?: string; department?: string } | null
-        organization?: { name?: string } | null
-      }> } | null) => {
-        if (!active || !data?.offers) return
-        setOffersList(
-          data.offers.map((o) => ({
-            id: o.id,
-            name: o.candidateName || "Candidate",
-            role: o.roleTitle || o.job?.title || "Role",
-            // No more invented department: use the job's, if any.
-            department: o.job?.department || "—",
-            baseSalary: o.compensation || "Competitive",
-            variableSalary: "Included",
-            esopsGrant: "Included",
-            totalCTC: o.compensation || "Competitive",
-            joiningDate: formatJoiningDate(o.joiningDate),
-            status: mapApiOfferStatus(o.status),
-            checklistProgress: o.status === "Accepted" ? 100 : o.status === "Offer Released" ? 50 : 20,
-            recruiter: o.organization?.name || "Hiring Team",
-          })),
-        )
-      })
-      .catch(() => {
-        // Keep current state when offline
-      })
-    void fetch("/api/applications?limit=100", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
-            applications?: Array<{
-              id: string
-              stage: string
-              candidate?: { user?: { fullName?: string } }
-              job?: { title?: string; department?: string }
-            }>
-          } | null,
-        ) => {
-          if (!Array.isArray(data?.applications)) return
-          const excluded = new Set(["Rejected", "Withdrawn", "Hired", "Joined"])
-          const activeApps = data.applications
-            .filter((a) => !excluded.has(a.stage))
-            .map((a) => ({
-              id: a.id,
-              stage: a.stage,
-              candidateName: a.candidate?.user?.fullName || "Candidate",
-              jobTitle: a.job?.title || "Role",
-              department: a.job?.department || "—",
-            }))
-          setEligibleApps(activeApps)
-          if (activeApps.length > 0) {
-            setSelectedApplicationId((prev) => prev || activeApps[0].id)
+    void (async () => {
+      try {
+        const headers: Record<string, string> = token
+          ? { Authorization: `Bearer ${token}` }
+          : {}
+        const allOffers: Array<{
+          id: string
+          candidateName?: string
+          roleTitle?: string
+          compensation?: string
+          joiningDate?: string
+          status?: string
+          job?: { title?: string; department?: string } | null
+          organization?: { name?: string } | null
+        }> = []
+        let offersOk = false
+        for (let page = 1; active; page += 1) {
+          const res = await fetch(`/api/offers?page=${page}&limit=100`, {
+            credentials: "include",
+            headers,
+          })
+          if (!res.ok) {
+            offersOk = false
+            break
           }
-        },
-      )
-      .catch(() => undefined)
+          const data = (await res.json()) as { offers?: typeof allOffers; total?: number }
+          if (!Array.isArray(data.offers)) break
+          offersOk = true
+          allOffers.push(...data.offers)
+          if (data.offers.length < 100 || (typeof data.total === "number" && allOffers.length >= data.total)) {
+            break
+          }
+        }
+        if (active && offersOk) {
+          setOffersList(
+            allOffers.map((o) => ({
+              id: o.id,
+              name: o.candidateName || "Candidate",
+              role: o.roleTitle || o.job?.title || "Role",
+              department: o.job?.department || "—",
+              baseSalary: o.compensation || "Not specified",
+              variableSalary: "Not recorded",
+              esopsGrant: "Not recorded",
+              totalCTC: o.compensation || "Not specified",
+              joiningDate: formatJoiningDate(o.joiningDate),
+              status: mapApiOfferStatus(o.status),
+              checklistProgress: 0,
+              recruiter: o.organization?.name || "Hiring Team",
+            })),
+          )
+        }
+      } catch {
+        // Keep current state when offline
+      }
+    })()
+
+    void (async () => {
+      try {
+        const headers: Record<string, string> = token
+          ? { Authorization: `Bearer ${token}` }
+          : {}
+        const allApps: Array<{
+          id: string
+          stage: string
+          candidate?: { user?: { fullName?: string } }
+          job?: { title?: string; department?: string }
+        }> = []
+        let appsOk = false
+        for (let page = 1; active; page += 1) {
+          const res = await fetch(`/api/applications?page=${page}&limit=100`, {
+            credentials: "include",
+            headers,
+          })
+          if (!res.ok) {
+            appsOk = false
+            break
+          }
+          const data = (await res.json()) as { applications?: typeof allApps; total?: number }
+          if (!Array.isArray(data.applications)) break
+          appsOk = true
+          allApps.push(...data.applications)
+          if (data.applications.length < 100 || (typeof data.total === "number" && allApps.length >= data.total)) {
+            break
+          }
+        }
+        if (!active || !appsOk) return
+        const excluded = new Set(["Rejected", "Withdrawn", "Hired", "Joined"])
+        const activeApps = allApps
+          .filter((a) => !excluded.has(a.stage))
+          .map((a) => ({
+            id: a.id,
+            stage: a.stage,
+            candidateName: a.candidate?.user?.fullName || "Candidate",
+            jobTitle: a.job?.title || "Role",
+            department: a.job?.department || "—",
+          }))
+        setEligibleApps(activeApps)
+        if (activeApps.length > 0) {
+          setSelectedApplicationId((prev) => prev || activeApps[0].id)
+        }
+      } catch {
+        // Keep current state when offline
+      }
+    })()
     return () => {
       active = false
     }
@@ -365,41 +406,40 @@ export function EmployerOffersPage() {
       recruiter: "Hiring Team",
     }
     setOffersList((prev) => [newOffer, ...prev])
-    setOfferStep(1)
-    setCreateOfferOpen(false)
 
     const token = getToken()
-    if (token) {
-      try {
-        const res = await fetch("/api/offers", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            applicationId: selectedApplication.id,
-            compensation: newOffer.totalCTC,
-            joiningDate: targetJoinDate,
-          }),
-        })
-        const data = (await res.json().catch(() => ({}))) as {
-          offer?: { id: string }
-          error?: string
-        }
-        if (res.ok && data.offer?.id) {
-          setOffersList((prev) =>
-            prev.map((o) => (o.id === tempId ? { ...o, id: data.offer!.id } : o)),
-          )
-          setToast(`Created offer for ${newOffer.name} (${newOffer.role})`)
-        } else {
-          setOffersList((prev) => prev.filter((o) => o.id !== tempId))
-          setToast(data.error || "Failed to create offer.")
-        }
-      } catch {
-        setOffersList((prev) => prev.filter((o) => o.id !== tempId))
-        setToast("Network error while creating offer.")
+    try {
+      const res = await fetch("/api/offers", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          applicationId: selectedApplication.id,
+          compensation: newOffer.totalCTC,
+          joiningDate: targetJoinDate,
+        }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        offer?: { id: string }
+        error?: string
       }
+      if (res.ok && data.offer?.id) {
+        setOffersList((prev) =>
+          prev.map((o) => (o.id === tempId ? { ...o, id: data.offer!.id } : o)),
+        )
+        setOfferStep(1)
+        setCreateOfferOpen(false)
+        setToast(`Created offer for ${newOffer.name} (${newOffer.role})`)
+      } else {
+        setOffersList((prev) => prev.filter((o) => o.id !== tempId))
+        setToast(data.error || "Failed to create offer.")
+      }
+    } catch {
+      setOffersList((prev) => prev.filter((o) => o.id !== tempId))
+      setToast("Network error while creating offer.")
     }
   }
 
@@ -416,13 +456,14 @@ export function EmployerOffersPage() {
     )
 
     const token = getToken()
-    if (token && !id.startsWith("off-")) {
+    if (!id.startsWith("off-")) {
       try {
         const res = await fetch(`/api/offers/${encodeURIComponent(id)}/status`, {
           method: "PATCH",
+          credentials: "include",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ status: "Offer Released" }),
         })
@@ -615,10 +656,10 @@ export function EmployerOffersPage() {
                         className="h-7 text-xs px-2"
                         onClick={async () => {
                           const token = getToken()
-                          if (!token) return
                           try {
                             const res = await fetch(`/api/offers/${encodeURIComponent(off.id)}/document`, {
-                              headers: { Authorization: `Bearer ${token}` },
+                              credentials: "include",
+                              headers: token ? { Authorization: `Bearer ${token}` } : {},
                             })
                             if (!res.ok) {
                               setToast("Failed to generate offer letter DOCX.")

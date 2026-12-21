@@ -66,46 +66,18 @@ async function processResumeAttachment(params: {
   });
 
   if (existingUser?.candidateProfile) {
-    const profile = existingUser.candidateProfile;
-    const mergedSkills = Array.from(
-      new Set([...(profile.skills || []), ...(parsedResume.skills || [])]),
-    ).slice(0, 35);
+    // BUG-004: Do not overwrite an existing candidate's profile or inject resumes
+    // based solely on an unauthenticated email From: header (SPF/DKIM/DMARC not verified).
+    console.warn(
+      `[emailSourcing] Skipping resume ingestion for existing candidate (${normalizedEmail}): unverified sender identity.`,
+    );
+    return null;
+  }
 
-    await prisma.candidateProfile.update({
-      where: { id: profile.id },
-      data: {
-        headline: parsedResume.headline || profile.headline,
-        summary: parsedResume.summary || profile.summary,
-        skills: mergedSkills,
-        resumeText: cleanText.slice(0, 20000),
-        ...(parsedResume.experience.length > 0
-          ? { experienceJson: parsedResume.experience }
-          : {}),
-      },
-    });
-
-    const resume = await prisma.resumeVersion.create({
-      data: {
-        candidateId: profile.id,
-        title: fileName.slice(0, 120),
-        fileName: fileName.slice(0, 180),
-        fileSize: `${Math.max(1, Math.round(attachment.content.length / 1024))} KB`,
-        primarySkills: parsedResume.skills,
-        extractedText: cleanText.slice(0, 20000),
-        atsScore: parsedResume.atsScore || null,
-      },
-    });
-
-    await indexCandidateResume({
-      candidateId: profile.id,
-      resumeId: resume.id,
-      text: cleanText,
-      skills: mergedSkills,
-      headline: parsedResume.headline || profile.headline,
-      organizationId,
-    }).catch(() => undefined);
-
-    return { candidateId: profile.id, fileName, isExistingCandidate: true };
+  if (existingUser && existingUser.role !== "CANDIDATE") {
+    throw new Error(
+      `Refusing to attach candidate profile to privileged ${existingUser.role} account (${normalizedEmail})`,
+    );
   }
 
   const user =

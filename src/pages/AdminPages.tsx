@@ -68,6 +68,28 @@ interface AdminDashboardStats {
   interviews: number
 }
 
+interface SearchOpsStatus {
+  activeMode: string
+  corpus: { candidateCount: number; chunkCount: number }
+  readReplica: { configured: boolean; healthy: boolean; mode: string; latencyMs: number | null }
+  opensearch: {
+    configured: boolean
+    healthy: boolean
+    docCount: number | null
+    latencyMs: number | null
+    circuitBreaker?: { state: string }
+  }
+  qdrant: {
+    configured: boolean
+    healthy: boolean
+    pointsCount: number | null
+    vectorDim: number | null
+    latencyMs: number | null
+    circuitBreaker?: { state: string }
+  }
+  outbox?: { pending: number; failed: number; sent: number }
+}
+
 export function AdminDashboard() {
   const navigate = useNavigate()
   const { user, token } = useAuth()
@@ -76,6 +98,9 @@ export function AdminDashboard() {
     { id: string; name: string; users: number; jobs: number }[]
   >([])
   const [apiHealth, setApiHealth] = useState<"checking" | "ok" | "down">("checking")
+  const [searchOps, setSearchOps] = useState<SearchOpsStatus | null>(null)
+  const [reindexing, setReindexing] = useState(false)
+  const [reindexNotice, setReindexNotice] = useState("")
 
   useEffect(() => {
     let active = true
@@ -89,21 +114,19 @@ export function AdminDashboard() {
       }
     })()
 
-    if (!token) {
-      return () => {
-        active = false
-      }
-    }
-
     void (async () => {
-      const headers = { Authorization: `Bearer ${token}` }
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
       try {
-        const [analyticsRes, orgsRes, usersRes] = await Promise.all([
-          fetch("/api/admin/analytics?timeframe=30d", { headers }),
-          fetch("/api/admin/organizations?limit=3", { headers }),
-          fetch("/api/admin/users?limit=1", { headers }),
+        const [analyticsRes, orgsRes, usersRes, searchOpsRes] = await Promise.all([
+          fetch("/api/admin/analytics?timeframe=30d", { credentials: "include", headers }),
+          fetch("/api/admin/organizations?limit=3", { credentials: "include", headers }),
+          fetch("/api/admin/users?limit=1", { credentials: "include", headers }),
+          fetch("/api/search-ops/status", { credentials: "include", headers }),
         ])
         if (!active) return
+        if (searchOpsRes.ok) {
+          setSearchOps((await searchOpsRes.json()) as SearchOpsStatus)
+        }
         const analytics = analyticsRes.ok
           ? ((await analyticsRes.json()) as {
               kpis?: {
@@ -153,8 +176,8 @@ export function AdminDashboard() {
   }, [token])
 
   const quickLinks: [string, string, typeof Building2, string][] = [
-    ["Organizations", stats ? String(stats.organizations) : "â€”", Building2, "/admin/organizations"],
-    ["Users", stats ? String(stats.users) : "â€”", Users, "/admin/users"],
+    ["Organizations", stats ? String(stats.organizations) : "—", Building2, "/admin/organizations"],
+    ["Users", stats ? String(stats.users) : "—", Users, "/admin/users"],
     ["AI agents", String(agentCatalog.length), Bot, "/admin/agents"],
     ["Audit logs", "Live", Activity, "/admin/audit"],
   ]
@@ -209,10 +232,10 @@ export function AdminDashboard() {
           <p>Tenant growth, usage and reliability this month.</p>
           <div className="home-hero-chips">
             {[
-              [stats ? String(stats.organizations) : "â€”", "organizations"],
-              [stats ? String(stats.users) : "â€”", "users"],
-              [stats ? String(stats.activeJobs) : "â€”", "active jobs"],
-              [stats ? String(stats.applications) : "â€”", "applications"],
+              [stats ? String(stats.organizations) : "—", "organizations"],
+              [stats ? String(stats.users) : "—", "users"],
+              [stats ? String(stats.activeJobs) : "—", "active jobs"],
+              [stats ? String(stats.applications) : "—", "applications"],
             ].map(([value, label]) => (
               <span key={label}>
                 <strong>{value}</strong>
@@ -273,7 +296,7 @@ export function AdminDashboard() {
               </div>
             ) : (
               <div className="h-full flex items-center justify-center text-xs text-slate-400">
-                Loading platform telemetryâ€¦
+                Loading platform telemetry…
               </div>
             )}
           </div>
@@ -302,6 +325,110 @@ export function AdminDashboard() {
         </Card>
         <Card className="home-side-card">
           <div className="home-section-head">
+            <h3>Search infrastructure</h3>
+            <Badge
+              tone={
+                searchOps?.opensearch.healthy || searchOps?.qdrant.healthy
+                  ? "green"
+                  : searchOps?.readReplica.healthy
+                    ? "blue"
+                    : "amber"
+              }
+            >
+              {searchOps ? searchOps.activeMode : "Checking"}
+            </Badge>
+          </div>
+          <div className="home-status-row">
+            <i className={searchOps?.readReplica.healthy ? "ok" : "warn"} />
+            <span>PostgreSQL ({searchOps?.readReplica.mode ?? "primary"})</span>
+            <small>{searchOps?.corpus.candidateCount ?? "—"} profiles</small>
+          </div>
+          <div className="home-status-row">
+            <i className={searchOps?.opensearch.healthy ? "ok" : ""} />
+            <span>OpenSearch</span>
+            <small>
+              {!searchOps?.opensearch.configured
+                ? "Fallback"
+                : searchOps.opensearch.healthy
+                  ? `${searchOps.opensearch.docCount ?? 0} docs · ${searchOps.opensearch.latencyMs ?? 0} ms`
+                  : `Offline (${searchOps.opensearch.circuitBreaker?.state ?? "open"})`}
+            </small>
+          </div>
+          <div className="home-status-row">
+            <i className={searchOps?.qdrant.healthy ? "ok" : ""} />
+            <span>Qdrant vectors</span>
+            <small>
+              {!searchOps?.qdrant.configured
+                ? "Fallback"
+                : searchOps.qdrant.healthy
+                  ? `${searchOps.qdrant.pointsCount ?? 0} pts · ${searchOps.qdrant.vectorDim ?? 0}d`
+                  : `Offline (${searchOps.qdrant.circuitBreaker?.state ?? "open"})`}
+            </small>
+          </div>
+          {searchOps?.outbox && (
+            <div className="home-status-row">
+              <i className={searchOps.outbox.failed > 0 ? "warn" : "ok"} />
+              <span>Sync outbox</span>
+              <small>
+                {searchOps.outbox.pending} pending · {searchOps.outbox.failed} failed
+              </small>
+            </div>
+          )}
+          {user?.role === "SUPER_ADMIN" && (
+            <div className="mt-3 flex flex-col gap-1.5">
+              <Button
+                variant="secondary"
+                className="h-8 text-xs"
+                disabled={reindexing}
+                onClick={() => {
+                  setReindexing(true)
+                  setReindexNotice("")
+                  void (async () => {
+                    try {
+                      const headers: Record<string, string> = token
+                        ? { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
+                        : { "Content-Type": "application/json" }
+                      const res = await fetch("/api/search-ops/reindex", {
+                        method: "POST",
+                        credentials: "include",
+                        headers,
+                        body: JSON.stringify({ batchSize: 100 }),
+                      })
+                      const data = (await res.json().catch(() => ({}))) as {
+                        totalScanned?: number
+                        durationMs?: number
+                        error?: string
+                      }
+                      setReindexNotice(
+                        res.ok
+                          ? `Scanned ${data.totalScanned ?? 0} profiles in ${data.durationMs ?? 0} ms`
+                          : data.error || "Reindex failed",
+                      )
+                      if (res.ok) {
+                        const refreshRes = await fetch("/api/search-ops/status", {
+                          credentials: "include",
+                          headers: token ? { Authorization: `Bearer ${token}` } : {},
+                        })
+                        if (refreshRes.ok) {
+                          setSearchOps((await refreshRes.json()) as SearchOpsStatus)
+                        }
+                      }
+                    } catch {
+                      setReindexNotice("Could not reach /api/search-ops/reindex")
+                    } finally {
+                      setReindexing(false)
+                    }
+                  })()
+                }}
+              >
+                {reindexing ? "Reindexing…" : "Reindex search backends"}
+              </Button>
+              {reindexNotice && <small className="text-[11px] text-[var(--muted)]">{reindexNotice}</small>}
+            </div>
+          )}
+        </Card>
+        <Card className="home-side-card">
+          <div className="home-section-head">
             <h3>Top organizations</h3>
             <button
               type="button"
@@ -319,7 +446,7 @@ export function AdminDashboard() {
                 <span>
                   <strong>{org.name}</strong>
                   <small>
-                    {org.users} {org.users === 1 ? "user" : "users"} Â· {org.jobs}{" "}
+                    {org.users} {org.users === 1 ? "user" : "users"} · {org.jobs}{" "}
                     {org.jobs === 1 ? "job" : "jobs"}
                   </small>
                 </span>

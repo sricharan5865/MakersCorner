@@ -3,7 +3,25 @@ import prisma from "../lib/prisma";
 import { handleRouteError } from "../lib/routeHelpers";
 import { requireAuth } from "../middleware/auth";
 
+import { notificationChanges } from "../services/notificationChanges";
+
 const router = Router();
+
+router.get("/changes", requireAuth, (req, res) => {
+  const userId = req.user!.id;
+  res.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
+  res.flushHeaders();
+  res.write(": connected\n\n");
+  const notify = () => { res.write("data: refresh\n\n"); };
+  notificationChanges.on(userId, notify);
+  const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 25000);
+  const renew = setTimeout(() => res.end(), 300000);
+  res.on("close", () => {
+    clearInterval(heartbeat);
+    clearTimeout(renew);
+    notificationChanges.off(userId, notify);
+  });
+});
 
 type NotificationItem = {
   id: string;
@@ -12,16 +30,20 @@ type NotificationItem = {
   time: string;
   to: string;
   createdAt: string;
+  isRead?: boolean;
+  persisted?: boolean;
+  category?: string;
 };
 
 function relativeTime(date: Date): string {
   // Rounding made "in 11 hours" read as "Tomorrow" (#111).
   const diffMs = date.getTime() - Date.now();
-  const diffDays = Math.floor(diffMs / 86_400_000);
-  if (diffMs >= 0 && diffMs < 86_400_000) {
-    return diffDays === 0 ? "Today" : "Tomorrow";
+  if (Math.abs(diffMs) < 86_400_000) {
+    return "Today";
   }
-  if (diffDays >= 1) return `in ${diffDays} days`;
+  const diffDays = diffMs > 0 ? Math.floor(diffMs / 86_400_000) : Math.ceil(diffMs / 86_400_000);
+  if (diffDays === 1) return "Tomorrow";
+  if (diffDays > 1) return `in ${diffDays} days`;
   if (diffDays === -1) return "Yesterday";
   return `${Math.abs(diffDays)} days ago`;
 }
@@ -148,8 +170,9 @@ async function employerNotifications(organizationId: string): Promise<Notificati
   const dayStart = startOfToday();
   const dayEnd = new Date(dayStart.getTime() + 86_400_000);
   const weekAhead = new Date(now.getTime() + 7 * 86_400_000);
+  const slaCutoff = new Date(now.getTime() - 48 * 3_600_000);
 
-  const [awaitingReview, todaysInterviews, pendingOffers, closingJobs] = await Promise.all([
+  const [awaitingReview, todaysInterviews, pendingOffers, overdueFeedback, closingJobs] = await Promise.all([
     prisma.application.count({
       where: { job: { organizationId }, stage: "Applied" },
     }),
@@ -161,6 +184,14 @@ async function employerNotifications(organizationId: string): Promise<Notificati
       },
     }),
     prisma.offer.count({ where: { organizationId, status: "Pending Approval" } }),
+    prisma.interview.count({
+      where: {
+        organizationId,
+        status: { in: ["SCHEDULED", "COMPLETED"] },
+        scheduledAt: { lt: slaCutoff },
+        feedbacks: { none: {} },
+      },
+    }),
     prisma.job.findMany({
       where: {
         organizationId,
@@ -204,6 +235,17 @@ async function employerNotifications(organizationId: string): Promise<Notificati
       detail: "Release or revoke pending offers",
       time: "Now",
       to: "/employer/offers",
+      createdAt: now.toISOString(),
+    });
+  }
+
+  if (overdueFeedback > 0) {
+    items.push({
+      id: "interviews-overdue-feedback",
+      title: `${overdueFeedback} interview${overdueFeedback === 1 ? "" : "s"} overdue for feedback (>48h)`,
+      detail: "Nudge panelists to submit scorecards to keep hiring moving",
+      time: "SLA alert",
+      to: "/employer/interviews",
       createdAt: now.toISOString(),
     });
   }
@@ -272,21 +314,71 @@ async function adminNotifications(): Promise<NotificationItem[]> {
 router.get("/", requireAuth, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
-    let items: NotificationItem[] = [];
+    const [persistedRows, unreadCount, computedItems] = await Promise.all([
+      prisma.notification.findMany({
+        where: { userId: user.id },
+        orderBy: { createdAt: "desc" },
+        take: 15,
+      }),
+      prisma.notification.count({
+        where: { userId: user.id, isRead: false },
+      }),
+      user.role === "CANDIDATE"
+        ? candidateNotifications(user.id)
+        : user.role === "SUPER_ADMIN"
+          ? adminNotifications()
+          : user.organizationId
+            ? employerNotifications(user.organizationId)
+            : Promise.resolve([]),
+    ]);
 
-    if (user.role === "CANDIDATE") {
-      items = await candidateNotifications(user.id);
-    } else if (user.role === "SUPER_ADMIN") {
-      items = await adminNotifications();
-    } else if (user.organizationId) {
-      items = await employerNotifications(user.organizationId);
-    }
+    const persistedItems: NotificationItem[] = persistedRows.map((n) => ({
+      id: n.id,
+      title: n.title,
+      detail: n.detail,
+      time: relativeTime(n.createdAt),
+      to: n.to,
+      createdAt: n.createdAt.toISOString(),
+      isRead: n.isRead,
+      persisted: true,
+      category: n.category,
+    }));
 
+    const items = [...persistedItems, ...computedItems];
     items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-    res.status(200).json({ notifications: items.slice(0, 10), generatedAt: new Date().toISOString() });
+    res.status(200).json({
+      notifications: items.slice(0, 15),
+      unreadCount,
+      generatedAt: new Date().toISOString(),
+    });
   } catch (err) {
     handleRouteError(res, err, "notifications/list");
+  }
+});
+
+router.patch("/:id/read", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const notifId = String(req.params.id);
+    const updated = await prisma.notification.updateMany({
+      where: { id: notifId, userId: req.user!.id },
+      data: { isRead: true },
+    });
+    res.status(200).json({ ok: true, updated: updated.count });
+  } catch (err) {
+    handleRouteError(res, err, "notifications/read");
+  }
+});
+
+router.post("/read-all", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const updated = await prisma.notification.updateMany({
+      where: { userId: req.user!.id, isRead: false },
+      data: { isRead: true },
+    });
+    res.status(200).json({ ok: true, updated: updated.count });
+  } catch (err) {
+    handleRouteError(res, err, "notifications/read-all");
   }
 });
 

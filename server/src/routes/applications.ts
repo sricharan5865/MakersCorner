@@ -9,12 +9,20 @@ import {
 } from "../lib/routeHelpers";
 import { shouldAutoShortlist } from "../lib/matching";
 import { EMPLOYER_ROLES } from "../lib/roles";
-import { ALLOWED_STAGES, TERMINAL_STAGES } from "../lib/stages";
+import { ALLOWED_STAGES, isPermittedTerminalTransition } from "../lib/stages";
+import { prepareScreeningAnswers } from "../lib/screeningAnswers";
 import { requireAuth, requireRole } from "../middleware/auth";
 import {
   detectFormCvDiscrepancies,
   scoreCandidateForJob,
 } from "../services/intelligenceEngine";
+import { notifyOrgRoles, notifyUser } from "../services/notificationService";
+import { sendDirectEmail } from "../services/emailAutomation";
+import { domainEvents } from "../lib/events";
+import {
+  applyApplicationStageTransition,
+  NoOpeningsError as SharedNoOpeningsError,
+} from "../lib/stageTransitions";
 
 const router = Router();
 
@@ -25,6 +33,7 @@ const createApplicationSchema = z.object({
   coverNote: z.string().max(4000).optional(),
   formAnswers: z.record(z.string(), z.unknown()).optional(),
   formAnswersJson: z.record(z.string(), z.unknown()).optional(),
+  screeningAnswers: z.array(z.string()).optional(),
 });
 
 const updateStageSchema = z.object({
@@ -62,6 +71,12 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
       res.status(403).json({ error: "Insufficient permissions for this action" });
       return;
     }
+    if (typeof req.query.candidateId === "string" && req.query.candidateId) {
+      whereClause = { ...whereClause, candidateId: req.query.candidateId };
+    }
+    if (typeof req.query.applicationId === "string" && req.query.applicationId) {
+      whereClause = { ...whereClause, id: req.query.applicationId };
+    }
 
     const [applications, total] = await Promise.all([
       prisma.application.findMany({
@@ -71,13 +86,18 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
             include: { organization: { select: { id: true, name: true } } },
           },
           resume: { select: { id: true, title: true, fileName: true } },
+          statusHistory: {
+            orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+            take: 1,
+            select: { toStage: true, createdAt: true },
+          },
           candidate: {
             include: {
               user: { select: { id: true, fullName: true, email: true } },
             },
           },
         },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip,
         take: limit,
       }),
@@ -183,6 +203,9 @@ router.post(
         return;
       }
 
+      const screening = prepareScreeningAnswers(job.screeningQuestions, parsed.data.screeningAnswers);
+      if (!screening.ok) { res.status(400).json({ error: screening.error }); return; }
+
       let validResumeId: string | null = null;
       if (resumeId) {
         const resume = await prisma.resumeVersion.findFirst({
@@ -241,12 +264,44 @@ router.post(
             matchScore: computedMatchScore,
             aiDecision: breakdown.aiDecision,
             scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
-            formAnswersJson: (resolvedFormAnswers ?? {}) as Prisma.InputJsonValue,
+            formAnswersJson: {
+              ...(resolvedFormAnswers ?? {}), screeningAnswers: screening.answers,
+            } as Prisma.InputJsonValue,
             discrepanciesJson: discrepancies as unknown as Prisma.InputJsonValue,
           },
           include: {
             job: { include: { organization: { select: { name: true } } } },
             resume: { select: { id: true, title: true, fileName: true } },
+          },
+        });
+
+        // Auto-attribute matching Referral record using new optional FKs (#210)
+        if (req.user?.email) {
+          await tx.referral.updateMany({
+            where: {
+              organizationId: job.organizationId,
+              candidateEmail: { equals: req.user.email, mode: "insensitive" },
+              OR: [{ jobId: job.id }, { jobId: null }],
+              applicationId: null,
+            },
+            data: {
+              candidateId,
+              applicationId: record.id,
+              status: "APPLIED",
+            },
+          });
+        }
+
+        await tx.applicationStatusHistory.create({
+          data: {
+            applicationId: record.id,
+            fromStage: null,
+            toStage: initialStage,
+            actorId,
+            note:
+              initialStage === "Shortlisted"
+                ? "Auto-shortlisted on submission by matching engine"
+                : "Application submitted",
           },
         });
 
@@ -269,6 +324,14 @@ router.post(
         });
 
         return record;
+      });
+
+      // Match public apply notification behavior so signed-in applications notify HR too (F30).
+      void notifyOrgRoles(job.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+        category: "APPLICATION",
+        title: `New application: ${job.title}`,
+        detail: `${req.user?.fullName || req.user?.email || "Candidate"} applied (${initialStage}).`,
+        to: "/employer/pipeline",
       });
 
       res.status(201).json({ application });
@@ -323,8 +386,7 @@ router.patch(
 
       if (
         req.user!.role !== "SUPER_ADMIN" &&
-        TERMINAL_STAGES.has(existing.stage) &&
-        existing.stage !== parsed.data.stage
+        !isPermittedTerminalTransition(existing.stage, parsed.data.stage)
       ) {
         res.status(400).json({
           error: `Cannot move application out of terminal stage "${existing.stage}"`,
@@ -333,78 +395,72 @@ router.patch(
       }
 
       const actorId = await resolveActorId(req.user);
-      const application = await prisma.$transaction(async (tx) => {
-        const updated = await tx.application.update({
-          where: { id: applicationId },
-          data: { stage: parsed.data.stage },
+      const { application, fromStage, changed } = await prisma.$transaction(async (tx) => {
+        const result = await applyApplicationStageTransition(tx, {
+          applicationId,
+          toStage: parsed.data.stage,
+          actorId,
+          actorEmail: req.user?.email ?? null,
+          allowTerminalExit: req.user!.role === "SUPER_ADMIN",
+          reason:
+            parsed.data.stage === "Hired" || parsed.data.stage === "Joined"
+              ? "CANDIDATE_HIRED"
+              : existing.stage === "Hired" || existing.stage === "Joined"
+                ? "HIRE_REVERTED"
+                : "STAGE_UPDATED",
         });
 
-        // Filling a role consumes one opening; moving back out of a hired
-        // stage gives it back. An already-full requisition cannot be
-        // over-hired by flipping another candidate to Hired.
-        const wasHired = HIRED_STAGES.has(existing.stage);
-        const isHired = HIRED_STAGES.has(parsed.data.stage);
-        if (wasHired !== isHired) {
-          const job = await tx.job.findUnique({
-            where: { id: updated.jobId },
-            select: { openings: true, title: true },
+        if (result.changed) {
+          await tx.auditLog.create({
+            data: {
+              actorId,
+              action: "APPLICATION_STAGE_UPDATED",
+              targetType: "Application",
+              targetId: result.application.id,
+              metadata: {
+                fromStage: result.fromStage,
+                stage: result.application.stage,
+                actorEmail: req.user?.email ?? null,
+              },
+            },
           });
-          if (job) {
-            if (isHired && job.openings <= 0) {
-              throw new NoOpeningsError();
-            }
-            const remaining = isHired
-              ? job.openings - 1
-              : job.openings + 1;
-            await tx.job.update({
-              where: { id: updated.jobId },
-              data: {
-                openings: remaining,
-                // Reopen a requisition that was auto-closed when it filled up.
-                ...(isHired && remaining === 0
-                  ? { status: "CLOSED" }
-                  : !isHired && job.openings === 0
-                    ? { status: "ACTIVE" }
-                    : {}),
-              },
-            });
-            await tx.auditLog.create({
-              data: {
-                actorId,
-                action: "JOB_OPENINGS_UPDATED",
-                targetType: "Job",
-                targetId: updated.jobId,
-                metadata: {
-                  title: job.title,
-                  openings: remaining,
-                  reason: isHired ? "CANDIDATE_HIRED" : "HIRE_REVERTED",
-                  applicationId,
-                  actorEmail: req.user?.email ?? null,
-                },
-              },
-            });
-          }
         }
 
-        await tx.auditLog.create({
-          data: {
-            actorId,
-            action: "APPLICATION_STAGE_UPDATED",
-            targetType: "Application",
-            targetId: updated.id,
-            metadata: {
-              stage: updated.stage,
-              actorEmail: req.user?.email ?? null,
-            },
-          },
-        });
-
-        return updated;
+        return result;
       });
+
+      // Notify candidate in-app + best-effort email on actual stage transitions (#123)
+      if (changed && fromStage !== application.stage) {
+        const candUser = await prisma.candidateProfile.findUnique({
+          where: { id: application.candidateId },
+          select: { userId: true, user: { select: { email: true, fullName: true } } },
+        });
+        if (candUser?.userId) {
+          void notifyUser(candUser.userId, {
+            organizationId: existing.job.organizationId,
+            category: "APPLICATION",
+            title: `Application status updated: ${application.stage}`,
+            detail: `Your application status moved to "${application.stage}".`,
+            to: "/candidate/applications",
+          });
+        }
+        if (
+          candUser?.user?.email &&
+          ["Shortlisted", "Interview", "Offer Released", "Hired", "Rejected"].includes(application.stage)
+        ) {
+          void sendDirectEmail({
+            organizationId: existing.job.organizationId,
+            toEmail: candUser.user.email,
+            subject: `Application update: ${application.stage}`,
+            body: `Hi ${candUser.user.fullName || "Candidate"},\n\nYour application status has been updated to: ${application.stage}.\n\nLog in to MakersCorner to view details and next steps.`,
+            templateKey: `stage_${application.stage.toLowerCase().replace(/\s+/g, "_")}`,
+          }).catch(() => undefined);
+        }
+      }
 
       res.status(200).json({ application });
     } catch (err) {
-      if (err instanceof NoOpeningsError) {
+      if (err instanceof NoOpeningsError || err instanceof SharedNoOpeningsError) {
         res.status(400).json({ error: err.message });
         return;
       }
@@ -436,6 +492,7 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
       existing.candidate.userId === req.user!.id;
     const isOwningEmployer =
       EMPLOYER_ROLES.has(req.user!.role) &&
+      req.user!.role !== "INTERVIEWER" &&
       Boolean(req.user!.organizationId) &&
       existing.job.organizationId === req.user!.organizationId;
 
@@ -455,12 +512,21 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
       });
       return;
     }
+    if (isOwningCandidate && existing.stage === "Withdrawn") {
+      res.status(200).json({ ok: true, id: applicationId });
+      return;
+    }
 
     const actorId = await resolveActorId(req.user);
     await prisma.$transaction(async (tx) => {
-      await tx.application.delete({
-        where: { id: applicationId },
-      });
+      if (isOwningCandidate) {
+        await applyApplicationStageTransition(tx, {
+          applicationId, toStage: "Withdrawn", actorId, actorEmail: req.user?.email ?? null,
+          note: "Withdrawn by candidate",
+        });
+      } else {
+        await tx.application.delete({ where: { id: applicationId } });
+      }
 
       await tx.auditLog.create({
         data: {
@@ -472,6 +538,15 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
         },
       });
     });
+
+    if (isOwningCandidate) {
+      void notifyOrgRoles(existing.job.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+        category: "APPLICATION",
+        title: "Candidate withdrew application",
+        detail: `${req.user?.email || "A candidate"} withdrew their application.`,
+        to: "/employer/candidates",
+      });
+    }
 
     res.status(200).json({ ok: true, id: applicationId });
   } catch (err) {
@@ -584,6 +659,105 @@ router.post(
       res.status(200).json({ application: updated, breakdown });
     } catch (err) {
       handleRouteError(res, err, "applications/rescore");
+    }
+  },
+);
+
+// GET /api/applications/:id/history — Immutable application status history
+router.get("/:id/history", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const app = await prisma.application.findUnique({
+      where: { id: String(req.params.id) },
+      include: {
+        job: { select: { organizationId: true } },
+        candidate: { select: { userId: true } },
+      },
+    });
+    if (!app) {
+      res.status(404).json({ error: "Application not found" });
+      return;
+    }
+    const isOwner = req.user!.role === "CANDIDATE" && app.candidate.userId === req.user!.id;
+    const isOrg = EMPLOYER_ROLES.has(req.user!.role) && app.job.organizationId === req.user!.organizationId;
+    if (req.user!.role !== "SUPER_ADMIN" && !isOwner && !isOrg) {
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    const history = await prisma.applicationStatusHistory.findMany({
+      where: { applicationId: app.id },
+      orderBy: { createdAt: "desc" },
+    });
+    res.status(200).json({ history });
+  } catch (err) {
+    handleRouteError(res, err, "applications/history");
+  }
+});
+
+// PATCH /api/applications/:id/assign — Assign recruiter & optional rejection reason
+router.patch(
+  "/:id/assign",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const parsed = z.object({
+      assignedRecruiterId: z.string().nullable().optional(),
+      rejectionReason: z.string().max(500).nullable().optional(),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid assignment payload" });
+      return;
+    }
+    try {
+      const app = await prisma.application.findUnique({
+        where: { id: String(req.params.id) },
+        include: { job: { select: { organizationId: true } } },
+      });
+      if (!app) {
+        res.status(404).json({ error: "Application not found" });
+        return;
+      }
+      if (req.user!.role !== "SUPER_ADMIN" && app.job.organizationId !== req.user!.organizationId) {
+        res.status(403).json({ error: "Forbidden" });
+        return;
+      }
+      if (parsed.data.assignedRecruiterId) {
+        const assignee = await prisma.user.findUnique({
+          where: { id: parsed.data.assignedRecruiterId },
+          select: { id: true, isActive: true, organizationId: true, role: true },
+        });
+        if (
+          !assignee ||
+          !assignee.isActive ||
+          assignee.role === "CANDIDATE" ||
+          assignee.organizationId !== app.job.organizationId
+        ) {
+          res.status(400).json({ error: "Assigned recruiter must be an active member of this organization" });
+          return;
+        }
+      }
+      const updated = await prisma.application.update({
+        where: { id: app.id },
+        data: {
+          ...(parsed.data.assignedRecruiterId !== undefined ? { assignedRecruiterId: parsed.data.assignedRecruiterId } : {}),
+          ...(parsed.data.rejectionReason !== undefined ? { rejectionReason: parsed.data.rejectionReason } : {}),
+        },
+        select: { id: true, assignedRecruiterId: true, rejectionReason: true },
+      });
+      await prisma.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "APPLICATION_ASSIGNED",
+          targetType: "Application",
+          targetId: app.id,
+          metadata: {
+            assignedRecruiterId: updated.assignedRecruiterId,
+            rejectionReason: updated.rejectionReason,
+          },
+        },
+      }).catch(() => undefined);
+      res.status(200).json({ application: updated });
+    } catch (err) {
+      handleRouteError(res, err, "applications/assign");
     }
   },
 );

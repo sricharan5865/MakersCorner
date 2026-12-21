@@ -82,54 +82,70 @@ export function ScheduleInterviewModal({
     const candidateName = portal === "candidate" ? callerCandidateName : cand.name
     const { year, month, day } = parseYmd(dateStr)
     const endTime = minutesToTime(timeToMinutes(startTime) + durationMins)
-    const ev = scheduleInterview({
-      title:
-        portal === "candidate"
-          ? `${roundType} · ${company || "Self-scheduled"}`
-          : `${roundType} · ${candidateName}`,
-      candidateId: portal === "candidate" ? "" : cand.id,
-      candidateName,
-      company,
-      role,
-      roundType,
-      year,
-      month,
-      day,
-      startTime,
-      endTime,
-      durationMins,
-      type: roundType === "AI Prep" ? "prep" : "interview",
-      format,
-      // Do not invent a Google Meet URL that does not exist (#106).
-      meetingLink: "",
-      panelMembers: panel.split(",").map((s) => s.trim()).filter(Boolean),
-      status: "Scheduled",
-    })
-    onSuccess?.(`Scheduled ${ev.title} for ${dateStr} at ${format12h(startTime)}.`)
-    onClose()
+    const ev = scheduleInterview(
+      {
+        title:
+          portal === "candidate"
+            ? `${roundType} · ${company || "Self-scheduled"}`
+            : `${roundType} · ${candidateName}`,
+        candidateId: portal === "candidate" ? "" : cand.id,
+        candidateName,
+        company,
+        role,
+        roundType,
+        year,
+        month,
+        day,
+        startTime,
+        endTime,
+        durationMins,
+        type: roundType === "AI Prep" ? "prep" : "interview",
+        format,
+        // Do not invent a Google Meet URL that does not exist (#106).
+        meetingLink: "",
+        panelMembers: panel.split(",").map((s) => s.trim()).filter(Boolean),
+        status: "Scheduled",
+      },
+      (ok, err) => {
+        if (!ok) {
+          onSuccess?.(err || "Unable to schedule interview.")
+          return
+        }
+        onSuccess?.(`Scheduled ${ev.title} for ${dateStr} at ${format12h(startTime)}.`)
+        onClose()
+      },
+    )
   }
 
   const handleAvailabilitySubmit = (e: React.FormEvent) => {
     e.preventDefault()
     const { year, month, day } = parseYmd(availDateStr)
-    const created = publishAvailability({
-      interviewerName: interviewerName.trim() || "Panel Interviewer",
-      interviewerRole: interviewerRole.trim() || "Interviewer",
-      company,
-      roleTitle: role,
-      roundType,
-      year,
-      month,
-      day,
-      windowStart,
-      windowEnd,
-      slotDurationMins,
-      format,
-    })
-    onSuccess?.(
-      `Published ${created.slots.length} bookable ${slotDurationMins}-min slots for ${created.interviewerName}.`,
+    const created = publishAvailability(
+      {
+        interviewerName: interviewerName.trim() || "Panel Interviewer",
+        interviewerRole: interviewerRole.trim() || "Interviewer",
+        company,
+        roleTitle: role,
+        roundType,
+        year,
+        month,
+        day,
+        windowStart,
+        windowEnd,
+        slotDurationMins,
+        format,
+      },
+      (ok, err) => {
+        if (!ok) {
+          onSuccess?.(err || "Unable to publish availability.")
+          return
+        }
+        onSuccess?.(
+          `Published ${created.slots.length} bookable ${slotDurationMins}-min slots for ${created.interviewerName}.`,
+        )
+        onClose()
+      },
     )
-    onClose()
   }
 
   return (

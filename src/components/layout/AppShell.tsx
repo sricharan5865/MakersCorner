@@ -43,6 +43,7 @@ import {
 import { adminNav, candidateNav, employerNav } from "./nav"
 import { useAppState } from "../../context/AppStateContext"
 import { useAuth } from "../../context/AuthContext"
+import { matchesSearchQuery } from "../../lib/searchTerms"
 
 export type NavItem = {
   label: string
@@ -125,7 +126,7 @@ const nextStepGuide: Record<
     to: "/candidate/companies",
   },
   "/employer": {
-    hint: "4 candidates have 85%+ explainable match evidence.",
+    hint: "Review top candidates with explainable match evidence.",
     label: "Review AI Talent Matches",
     to: "/employer/matching",
   },
@@ -145,7 +146,7 @@ const nextStepGuide: Record<
     to: "/employer/communication",
   },
   "/admin": {
-    hint: "18 autonomous agent actions are queued for human review.",
+    hint: "Inspect autonomous agent runs and human-in-the-loop policies.",
     label: "Govern AI Agents",
     to: "/admin/agents",
   },
@@ -182,12 +183,16 @@ const signatureTourSteps = [
     company: "Linear Speed",
     to: "/employer/pipeline",
   },
-  {
-    step: 6,
-    title: "Top-Company UX Analysis",
-    company: "Full Audit",
-    to: "/candidate/ux-analysis",
-  },
+  ...(import.meta.env.DEV
+    ? [
+        {
+          step: 6,
+          title: "Top-Company UX Analysis",
+          company: "Full Audit",
+          to: "/candidate/ux-analysis",
+        },
+      ]
+    : []),
 ]
 
 const THEME_KEY = "tn-theme"
@@ -220,6 +225,12 @@ export function AppShell({
   const [notifOpen, setNotifOpen] = useState(false)
   const { user, token, logout } = useAuth()
   const [notifItems, setNotifItems] = useState<ShellNotification[]>([])
+  const [feedRevision, setFeedRevision] = useState(0)
+  useEffect(() => {
+    const refresh = () => setFeedRevision(value => value + 1)
+    window.addEventListener("portal-data-changed", refresh)
+    return () => window.removeEventListener("portal-data-changed", refresh)
+  }, [])
   const [notifLoading, setNotifLoading] = useState(false)
   const readNotifKey = `tn-notif-read-${user?.id || "anon"}`
   const [readIds, setReadIds] = useState<string[]>(() => {
@@ -268,7 +279,7 @@ export function AppShell({
   }, [readIds, readNotifKey])
 
   useEffect(() => {
-    if (!token || token.startsWith("demo-local-")) {
+    if (!user || (token && token.startsWith("demo-local-"))) {
       setNotifItems([])
       return
     }
@@ -277,7 +288,8 @@ export function AppShell({
     void (async () => {
       try {
         const res = await fetch("/api/notifications", {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) return
         const data = (await res.json()) as { notifications?: ShellNotification[] }
@@ -293,7 +305,7 @@ export function AppShell({
     return () => {
       active = false
     }
-  }, [token, location.pathname])
+  }, [user, token, location.pathname, feedRevision])
 
   useEffect(() => {
     if (dark) {
@@ -407,7 +419,10 @@ export function AppShell({
         subtitle: `${j.department} · ${j.location} · ${j.salary}`,
         category: "Open Roles",
         badge: j.status,
-        to: isCandidate ? "/candidate/jobs" : "/employer/jobs",
+        skills: j.skills || [],
+        to: isCandidate
+          ? `/candidate/jobs?jobId=${encodeURIComponent(j.id)}`
+          : `/employer/jobs?jobId=${encodeURIComponent(j.id)}`,
       })),
       {
         id: "act-home-public",
@@ -428,11 +443,19 @@ export function AppShell({
     ]
     if (!q) return allScreens.slice(0, 12)
     return allScreens
-      .filter((item) =>
-        `${item.title} ${item.subtitle} ${item.category}`
+      .filter((item) => {
+        if (item.category === "Open Roles") {
+          return matchesSearchQuery(commandQuery, [
+            item.title,
+            item.subtitle,
+            item.category,
+            ...("skills" in item && Array.isArray(item.skills) ? item.skills : []),
+          ])
+        }
+        return `${item.title} ${item.subtitle} ${item.category}`
           .toLowerCase()
-          .includes(q),
-      )
+          .includes(q)
+      })
       .slice(0, 14)
   }, [commandQuery, candidatesList, jobsList, user?.role])
 
@@ -441,11 +464,18 @@ export function AppShell({
     (n) => !readIds.includes(n.id),
   ).length
   const nextStep =
-    nextStepGuide[location.pathname] || {
-      hint: "See how Apple, Linear, Stripe & Airbnb UX principles power this workspace.",
-      label: "Open UX Design Lens",
-      to: `/${portalSlug}/ux-analysis`,
-    }
+    nextStepGuide[location.pathname] ||
+    (import.meta.env.DEV
+      ? {
+          hint: "See how Apple, Linear, Stripe & Airbnb UX principles power this workspace.",
+          label: "Open UX Design Lens",
+          to: `/${portalSlug}/ux-analysis`,
+        }
+      : {
+          hint: "Return to your workspace overview for active items and next steps.",
+          label: "Open Dashboard",
+          to: `/${portalSlug}`,
+        })
 
   const mobilePrimaryNav = nav.slice(0, 4)
   const currentGroup =
@@ -487,18 +517,21 @@ export function AppShell({
       {mobileOpen && (
         <div
           className="mobile-sidebar-backdrop"
+          aria-hidden="true"
           onClick={() => setMobileOpen(false)}
         />
       )}
       <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
         <div className="brand">
-          <span
+          <button
+            type="button"
             className="brand-mark"
             onClick={() => navigate(`/${portalSlug}`)}
             title="Go to Home"
+            aria-label="Go to Home"
           >
             <Command size={18} />
-          </span>
+          </button>
           <div className="brand-title-wrap">
             <span>MakersCorner</span>
             <small>Intelligence OS</small>
@@ -639,9 +672,29 @@ export function AppShell({
         <div className="sidebar-foot">
           <div
             className="ai-credit"
-            onClick={() => navigate(`/${portalSlug}/ux-analysis`)}
+            onClick={() =>
+              navigate(
+                portal === "Candidate"
+                  ? "/candidate/profile"
+                  : portal === "Platform Admin"
+                    ? "/admin/agents"
+                    : "/employer/matching",
+              )
+            }
             role="button"
             tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault()
+                navigate(
+                  portal === "Candidate"
+                    ? "/candidate/profile"
+                    : portal === "Platform Admin"
+                      ? "/admin/agents"
+                      : "/employer/matching",
+                )
+              }
+            }}
           >
             <span>
               <Sparkles size={14} />{" "}
@@ -827,7 +880,7 @@ export function AppShell({
           )}
 
           <div className="top-actions">
-            {layout !== "topnav" && (
+            {import.meta.env.DEV && layout !== "topnav" && (
               <Button
                 variant="ghost"
                 className="ux-lens-trigger"
@@ -933,9 +986,14 @@ export function AppShell({
                     </div>
                     <Button
                       variant="ghost"
-                      onClick={() =>
+                      onClick={() => {
                         setReadIds(notifications.map((n) => n.id))
-                      }
+                        void fetch("/api/notifications/read-all", {
+                          method: "POST",
+                          credentials: "include",
+                          headers: token ? { Authorization: `Bearer ${token}` } : {},
+                        }).catch(() => undefined)
+                      }}
                     >
                       <CheckCheck size={14} /> Mark read
                     </Button>
@@ -954,7 +1012,14 @@ export function AppShell({
                           key={item.id}
                           className={`notif-item ${isUnread ? "unread" : ""}`}
                           onClick={() => {
-                            setReadIds([...readIds, item.id])
+                            setReadIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]))
+                            if (!item.id.includes("-") || item.id.length > 15) {
+                              void fetch(`/api/notifications/${encodeURIComponent(item.id)}/read`, {
+                                method: "PATCH",
+                                credentials: "include",
+                                headers: token ? { Authorization: `Bearer ${token}` } : {},
+                              }).catch(() => undefined)
+                            }
                             setNotifOpen(false)
                             navigate(item.to)
                           }}
@@ -1288,15 +1353,17 @@ export function AppShell({
               >
                 <UserCheck size={13} /> AI Candidate Matching
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  navigate(`/${portalSlug}/ux-analysis`)
-                  setCommandOpen(false)
-                }}
-              >
-                <Layers size={13} /> UX Benchmark Analysis
-              </button>
+              {import.meta.env.DEV && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate(`/${portalSlug}/ux-analysis`)
+                    setCommandOpen(false)
+                  }}
+                >
+                  <Layers size={13} /> UX Benchmark Analysis
+                </button>
+              )}
             </div>
 
             <div className="spotlight-results">

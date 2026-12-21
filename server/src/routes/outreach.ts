@@ -599,7 +599,7 @@ router.post("/campaigns/:id/sync-replies", async (req: Request, res: Response) =
       if (matched && isAutoReplySender(matched.fromEmail, matched.subject)) {
         continue;
       }
-      if (matched && recipient.status !== "REPLIED") {
+      if (matched && recipient.status !== "REPLIED" && recipient.status !== "UNSUBSCRIBED") {
         await prisma.outreachRecipient.update({
           where: { id: recipient.id },
           data: {
@@ -669,6 +669,11 @@ router.post("/recipients/:id/record-reply", async (req: Request, res: Response) 
       recipient.campaign.organizationId !== orgId
     ) {
       res.status(403).json({ error: "You do not have access to this recipient" });
+      return;
+    }
+
+    if (recipient.status === "UNSUBSCRIBED") {
+      res.status(409).json({ error: "Recipient has unsubscribed and cannot be marked as replied" });
       return;
     }
 

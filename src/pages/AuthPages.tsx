@@ -675,7 +675,157 @@ export function RegisterPage({
   )
 }
 
-/** Legacy SimpleAuthPage — delegates register to RegisterPage and forgot to login drawer */
+/** Forgot password 2-step reset flow backed by /api/auth/forgot-password & /reset-password */
+function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
+  const [step, setStep] = useState<"request" | "reset" | "done">("request")
+  const [email, setEmail] = useState("")
+  const [code, setCode] = useState("")
+  const [newPassword, setNewPassword] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [notice, setNotice] = useState("")
+
+  const handleRequest = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try {
+      const res = await fetch("/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim() }),
+      })
+      const body = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+      if (!res.ok) {
+        setError(body.error || "Unable to send reset code.")
+        return
+      }
+      setNotice(body.message || "Check your email for a 6-digit reset code.")
+      setStep("reset")
+    } catch {
+      setError("Network error. Please try again.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleReset = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError("")
+    try {
+      const res = await fetch("/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email.trim(), code: code.trim(), newPassword }),
+      })
+      const body = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+      if (!res.ok) {
+        setError(body.error || "Invalid or expired reset code.")
+        return
+      }
+      setNotice(body.message || "Password reset successfully.")
+      setStep("done")
+    } catch {
+      setError("Network error. Please try again.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[#f5f8fc] flex items-center justify-center p-4">
+      <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xs p-6 sm:p-8 space-y-5">
+        <div>
+          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0369A1] uppercase tracking-wider">
+            <Sparkles size={13} /> MakersCorner · {portal === "employer" ? "Employer" : "Candidate"}
+          </span>
+          <h1 className="text-xl font-extrabold text-slate-900 mt-1">Reset your password</h1>
+          <p className="text-xs text-slate-500 mt-1">
+            {step === "request"
+              ? "Enter your account email to receive a 6-digit reset code."
+              : step === "reset"
+                ? "Enter the 6-digit code sent to your email and choose a new password."
+                : "Your password has been updated."}
+          </p>
+        </div>
+
+        {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">{error}</div>}
+        {notice && <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 text-xs font-medium">{notice}</div>}
+
+        {step === "request" && (
+          <form onSubmit={handleRequest} className="space-y-4">
+            <label className="block text-xs font-bold text-slate-700">
+              Email address
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="mt-1.5 w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 rounded-full bg-[#0369A1] hover:bg-[#075985] disabled:opacity-60 text-white font-bold text-sm cursor-pointer"
+            >
+              {busy ? "Sending code..." : "Send reset code"}
+            </button>
+          </form>
+        )}
+
+        {step === "reset" && (
+          <form onSubmit={handleReset} className="space-y-4">
+            <label className="block text-xs font-bold text-slate-700">
+              6-digit reset code
+              <input
+                type="text"
+                inputMode="numeric"
+                pattern="\d{6}"
+                maxLength={6}
+                required
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="123456"
+                className="mt-1.5 w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 tracking-widest"
+              />
+            </label>
+            <label className="block text-xs font-bold text-slate-700">
+              New password
+              <input
+                type="password"
+                minLength={8}
+                required
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="At least 8 characters"
+                className="mt-1.5 w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 rounded-full bg-[#0369A1] hover:bg-[#075985] disabled:opacity-60 text-white font-bold text-sm cursor-pointer"
+            >
+              {busy ? "Resetting..." : "Update password"}
+            </button>
+          </form>
+        )}
+
+        <div className="pt-2 border-t border-slate-100 text-center">
+          <Link to="/?login=1" className="text-xs font-semibold text-[#0369A1] hover:underline">
+            Back to Sign In
+          </Link>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** Legacy SimpleAuthPage — delegates register to RegisterPage and forgot to ForgotPasswordPage */
 export function SimpleAuthPage({
   kind,
   portal = "employer",
@@ -686,5 +836,5 @@ export function SimpleAuthPage({
   if (kind === "register") {
     return <RegisterPage defaultPortal={portal} />
   }
-  return <Navigate to="/?login=1" replace />
+  return <ForgotPasswordPage portal={portal} />
 }

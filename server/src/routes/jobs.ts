@@ -17,6 +17,8 @@ import {
 import { callAIProvider, getEffectiveAISettings } from "../services/aiProvider";
 import { embedText } from "../services/embeddingService";
 import { extractChecklistFromJob } from "../services/intelligenceEngine";
+import { notifyMatchingJobAlerts } from "../services/jobAlerts";
+import { buildJobSearchAndConditions, parseJobSearchTerms } from "../lib/jobSearch";
 
 const router = Router();
 
@@ -61,8 +63,9 @@ const createJobSchema = z.object({
 function parseSalaryRange(display?: string): { min: number; max: number } {
   if (!display) return { min: 0, max: 0 };
 
+  const normalized = display.replace(/,/g, "");
   const matches = Array.from(
-    display.matchAll(/(\d+(?:\.\d+)?)\s*(LPA|L|lac|lakh|k|K)?/g),
+    normalized.matchAll(/(\d+(?:\.\d+)?)\s*(Cr|crore|LPA|L|lac|lakh|k|K)?/gi),
   ).filter((m) => Number.isFinite(Number.parseFloat(m[1])));
   if (matches.length === 0) return { min: 0, max: 0 };
 
@@ -202,21 +205,17 @@ router.get("/", async (req: Request, res: Response) => {
       whereClause = { organizationId: caller.organizationId };
     }
 
-    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
-    if (q) {
+    const rawQ =
+      typeof req.query.q === "string" && req.query.q.trim()
+        ? req.query.q.trim()
+        : typeof req.query.search === "string"
+          ? req.query.search.trim()
+          : "";
+    const searchTerms = parseJobSearchTerms(rawQ);
+    if (searchTerms.length > 0) {
+      const searchAnd = await buildJobSearchAndConditions(searchTerms);
       whereClause = {
-        AND: [
-          whereClause,
-          {
-            OR: [
-              { title: { contains: q, mode: "insensitive" } },
-              { description: { contains: q, mode: "insensitive" } },
-              { department: { contains: q, mode: "insensitive" } },
-              { location: { contains: q, mode: "insensitive" } },
-              { workMode: { contains: q, mode: "insensitive" } },
-            ],
-          },
-        ],
+        AND: [whereClause, ...searchAnd],
       };
     }
 
@@ -227,7 +226,7 @@ router.get("/", async (req: Request, res: Response) => {
           organization: { select: { id: true, name: true } },
           _count: { select: { applications: true } },
         },
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip,
         take: limit,
       }),
@@ -521,7 +520,9 @@ router.post(
         return created;
       });
 
-      res.status(201).json({ job });
+      if (job.status === JobStatus.ACTIVE) void notifyMatchingJobAlerts(job.id);
+      const { jobEmbedding: _emb, ...publicJob } = job;
+      res.status(201).json({ job: publicJob });
     } catch (err) {
       handleRouteError(res, err, "jobs/create");
     }
@@ -721,7 +722,9 @@ router.patch(
         return updated;
       });
 
-      res.status(200).json({ job });
+      if (existing.status !== JobStatus.ACTIVE && job.status === JobStatus.ACTIVE) void notifyMatchingJobAlerts(job.id);
+      const { jobEmbedding: _emb, ...publicJob } = job;
+      res.status(200).json({ job: publicJob });
     } catch (err) {
       handleRouteError(res, err, "jobs/update");
     }
@@ -754,7 +757,13 @@ router.patch(
     try {
       const existing = await prisma.job.findUnique({
         where: { id: jobId },
-        select: { id: true, organizationId: true, status: true },
+        select: {
+          id: true,
+          organizationId: true,
+          status: true,
+          openings: true,
+          applicationDeadline: true,
+        },
       });
 
       if (!existing) {
@@ -786,6 +795,17 @@ router.patch(
           error: `A job in ${currentStatus} cannot move to ${mappedStatus}.`,
         });
         return;
+      }
+
+      if (currentStatus !== JobStatus.ACTIVE && mappedStatus === JobStatus.ACTIVE) {
+        if (existing.openings <= 0) {
+          res.status(400).json({ error: "Cannot activate a job with 0 remaining openings." });
+          return;
+        }
+        if (existing.applicationDeadline && existing.applicationDeadline.getTime() <= Date.now()) {
+          res.status(400).json({ error: "Cannot activate a job whose application deadline has passed." });
+          return;
+        }
       }
 
       const actorId = await resolveActorId(req.user);
@@ -824,7 +844,9 @@ router.patch(
         return updated;
       });
 
-      res.status(200).json({ job });
+      if (currentStatus !== JobStatus.ACTIVE && job.status === JobStatus.ACTIVE) void notifyMatchingJobAlerts(job.id);
+      const { jobEmbedding: _emb, ...publicJob } = job;
+      res.status(200).json({ job: publicJob });
     } catch (err) {
       if (err instanceof JobStatusConflictError) {
         res.status(409).json({
@@ -864,7 +886,10 @@ router.get("/:id", async (req: Request, res: Response) => {
     const orgIsLive =
       job.organization.status === "ACTIVE" || job.organization.status === "TRIAL";
 
-    if (!isOwnerPreview && (job.status !== JobStatus.ACTIVE || !orgIsLive)) {
+    const isExpired =
+      Boolean(job.applicationDeadline) &&
+      new Date(job.applicationDeadline!).getTime() < Date.now();
+    if (!isOwnerPreview && (job.status !== JobStatus.ACTIVE || !orgIsLive || isExpired)) {
       res.status(404).json({
         error: "Job not found or no longer accepting applications",
       });

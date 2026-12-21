@@ -29,11 +29,23 @@ function formatIndianCurrency(amount: number): string {
   return Math.round(Number(amount)).toLocaleString("en-IN");
 }
 
-function parseCompensationAmount(raw: string): number {
-  const num = parseFloat(String(raw || "").replace(/[^0-9.]/g, ""));
+export function parseCompensationAmount(raw: string): number {
+  const input = String(raw || "").trim();
+  if (!input) return 0;
+  // Extract the first numeric value so ranges like "18-24 LPA" never concatenate to 1824.
+  const cleaned = input.replace(/,/g, "");
+  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
+  if (!match) return 0;
+  const num = Number.parseFloat(match[1]);
   if (!Number.isFinite(num) || num <= 0) return 0;
-  if (/l|lpa/i.test(raw) && num < 500) {
-    return Math.round(num * 100000);
+  if (/\b(?:cr|crore|crores)\b/i.test(cleaned)) {
+    return Math.round(num * 10_000_000);
+  }
+  if (/\b(?:lpa|lakh|lakhs|lac|lacs)\b/i.test(cleaned) || (/\d\s*l\b/i.test(cleaned) && num < 500)) {
+    return Math.round(num * 100_000);
+  }
+  if (/\d\s*k\b/i.test(cleaned) && num < 10_000) {
+    return Math.round(num * 1_000);
   }
   return Math.round(num);
 }
@@ -66,7 +78,7 @@ export async function generateOfferLetterBuffer(offer: {
   doc.render({
     CANDIDATE_NAME: offer.candidateName,
     DESIGNATION: offer.roleTitle,
-    COMPANY_NAME: offer.organizationName || "TalentNetwork Partner",
+    COMPANY_NAME: offer.organizationName || "MakersCorner",
     JOINING_DATE: offer.joiningDate || "TBD",
     ANNUAL_CTC: formatIndianCurrency(ctcNum),
     ANNUAL_CTC_WORDS: numberToWords(ctcNum),

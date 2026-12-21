@@ -108,7 +108,13 @@ export function Progress({
 }) {
   const safeWidth = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0
   return (
-    <div className="progress">
+    <div
+      className="progress"
+      role="progressbar"
+      aria-valuenow={Math.round(safeWidth)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
       <span className={`progress-${tone}`} style={{ width: `${safeWidth}%` }} />
     </div>
   )

@@ -1,3 +1,6 @@
+import dns from "node:dns/promises";
+import net from "node:net";
+
 /**
  * Guards admin-supplied outbound URLs (currently the Ollama base URL) against
  * server-side request forgery: cloud metadata endpoints, loopback and RFC1918
@@ -169,6 +172,20 @@ function isIpv6Private(host: string): boolean {
     if (isIpv4Private(v4)) return true;
   }
 
+  // 6to4 (2002::/16) embeds an IPv4 address in groups[1..2].
+  if (groups[0] === 0x2002) {
+    const v4 = [
+      groups[1] >> 8,
+      groups[1] & 0xff,
+      groups[2] >> 8,
+      groups[2] & 0xff,
+    ].join(".");
+    if (isIpv4Private(v4)) return true;
+  }
+
+  // Teredo (2001:0000::/32) can tunnel arbitrary private IPv4 targets.
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return true;
+
   // fd00::/8 (unique local), fe80::/10 and fec0::/10 (link/site local).
   const first = groups[0];
   if ((first & 0xfe00) === 0xfc00) return true;
@@ -214,8 +231,7 @@ export function assertSafeHostname(raw: string, label: string): string {
     throw new UnsafeUrlError(`${label} must be a plain hostname without a path or credentials`);
   }
 
-  const allowPrivate =
-    (process.env.IMAP_ALLOW_PRIVATE ?? process.env.OLLAMA_ALLOW_PRIVATE) === "1";
+  const allowPrivate = process.env.IMAP_ALLOW_PRIVATE === "1";
   if (allowPrivate) return value.toLowerCase();
 
   const isBracketed = value.startsWith("[") && value.endsWith("]");
@@ -308,4 +324,65 @@ export function assertSafeServiceUrl(
   }
 
   return { url: parsed.toString().replace(/\/+$/, ""), allowPrivate };
+}
+
+/**
+ * Resolves a validated hostname via DNS and rejects it if any returned address
+ * is loopback, RFC1918, link-local, metadata, or private IPv6 (DNS rebinding guard).
+ */
+export async function assertSafeHostnameResolved(raw: string, label: string): Promise<string> {
+  const host = assertSafeHostname(raw, label);
+  if (!host) return "";
+  if (process.env.IMAP_ALLOW_PRIVATE === "1") return host;
+
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (net.isIP(bare) !== 0) {
+    if (isPrivateHostname(bare)) {
+      throw new UnsafeUrlError(
+        `${label} must not point at a private, loopback, or link-local address.`,
+      );
+    }
+    return host;
+  }
+
+  const results = await dns.lookup(bare, { all: true, verbatim: true });
+  if (!results.length) {
+    throw new UnsafeUrlError(`${label} could not be resolved`);
+  }
+  for (const entry of results) {
+    if (isPrivateHostname(entry.address)) {
+      throw new UnsafeUrlError(
+        `${label} resolved to a private, loopback, or link-local address.`,
+      );
+    }
+  }
+  return host;
+}
+
+/**
+ * Validates an outbound HTTP(S) service URL including DNS resolution check.
+ */
+export async function assertSafeServiceUrlResolved(
+  raw: string,
+  options: { label: string; env?: string },
+): Promise<ParsedServiceUrl> {
+  const parsedResult = assertSafeServiceUrl(raw, options);
+  if (!parsedResult.url || parsedResult.allowPrivate) return parsedResult;
+
+  const parsed = new URL(parsedResult.url);
+  const bare = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (net.isIP(bare) === 0) {
+    const results = await dns.lookup(bare, { all: true, verbatim: true });
+    if (!results.length) {
+      throw new UnsafeUrlError(`${options.label} host could not be resolved`);
+    }
+    for (const entry of results) {
+      if (isPrivateHostname(entry.address)) {
+        throw new UnsafeUrlError(
+          `${options.label} resolved to a private, loopback, or link-local address.`,
+        );
+      }
+    }
+  }
+  return parsedResult;
 }

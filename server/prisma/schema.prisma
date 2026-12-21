@@ -75,6 +75,9 @@ model Organization {
   region          String    @default("ap-south-1")
   status          OrgStatus @default(ACTIVE)
   rejectionReason String?
+  slug            String?   @unique
+  careerTagline   String    @default("")
+  automationRulesJson Json  @default("[]")
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -88,6 +91,13 @@ model Organization {
   whatsAppConfig    WhatsAppConfig?
   whatsAppContacts  WhatsAppContact[]
   whatsAppTemplates WhatsAppTemplate[]
+  assessments       Assessment[]
+  documentRequests  DocumentRequest[]
+  onboardingTasks   OnboardingTask[]
+  talentPools       TalentPool[]
+  profileViews      ProfileView[]
+  experienceFeedbacks CandidateExperienceFeedback[]
+  communityPosts      CommunityPost[]
 }
 
 model User {
@@ -108,9 +118,27 @@ model User {
   feedbacks        InterviewFeedback[]
   messages         Message[]
   auditLogs        AuditLog[]
+  loginOtps        LoginOtp[]
+  notifications    Notification[]
+  notificationPref NotificationPreference?
+  communityPosts   CommunityPost[]
+  communityReplies CommunityReply[]
 
   @@index([organizationId])
   @@index([role])
+}
+
+model LoginOtp {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash   String
+  attempts   Int       @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, createdAt])
 }
 
 model CandidateProfile {
@@ -135,6 +163,8 @@ model CandidateProfile {
   experienceYears        Float?
   expectedCtcLakhs       Float?
   noticePeriodDays       Int?
+  savedJobIds            String[] @default([])
+  privacyJson            Json     @default("{}")
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
 
@@ -143,8 +173,20 @@ model CandidateProfile {
   applications   Application[]
   bookedSlots    TimeSlot[]
   interviews     Interview[]
-  offers         Offer[]
-  messageThreads MessageThread[]
+  offers           Offer[]
+  messageThreads   MessageThread[]
+  whatsappContacts WhatsAppContact[]
+  referrals        Referral[]
+  assessments      AssessmentSubmission[]
+  documentRequests DocumentRequest[]
+  onboardingTasks  OnboardingTask[]
+  talentPoolMembers TalentPoolMember[]
+  jobAlerts        JobAlert[]
+  savedSearches    CandidateSavedSearch[]
+  externalApplications ExternalApplication[]
+  careerPlan        CareerPlan?
+  profileViews     ProfileView[]
+  experienceFeedbacks CandidateExperienceFeedback[]
 }
 
 model ResumeVersion {
@@ -204,6 +246,9 @@ model AISettings {
   smtpUser       String   @default("")
   smtpPass       String   @default("")
   smtpFrom       String   @default("")
+  agentKillSwitch Boolean @default(false)
+  monthlySpendCapUsd Int  @default(500)
+  pausedAgents   String[] @default([])
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 }
@@ -241,6 +286,7 @@ model Job {
   applicationDeadline    DateTime?
   type                   JobType      @default(STANDARD)
   status                 JobStatus    @default(ACTIVE)
+  autoClosed             Boolean      @default(false)
   description            String       @default("")
   skills                 String[]
   screeningQuestions     String[]
@@ -253,6 +299,7 @@ model Job {
 
   applications Application[]
   offers       Offer[]
+  hiringPlan   HiringPlan?
 
   @@index([organizationId])
   @@index([status])
@@ -273,19 +320,28 @@ model Application {
   formAnswersJson   Json             @default("{}")
   discrepanciesJson Json             @default("[]")
   trackingId        String?          @unique
-  aiDecision        String           @default("PENDING")
-  scoreBreakdown    Json             @default("{}")
-  createdAt         DateTime         @default(now())
-  updatedAt   DateTime         @updatedAt
+  aiDecision          String           @default("PENDING")
+  scoreBreakdown      Json             @default("{}")
+  assignedRecruiterId String?
+  rejectionReason     String?
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
 
-  interviews Interview[]
-  offers     Offer[]
+  interviews       Interview[]
+  offers           Offer[]
+  statusHistory    ApplicationStatusHistory[]
+  checkIn          ApplicationCheckIn?
+  assessments      AssessmentSubmission[]
+  documentRequests DocumentRequest[]
+  onboardingTasks  OnboardingTask[]
+  messageThreads   MessageThread[]
 
   @@unique([jobId, candidateId])
   @@index([jobId])
   @@index([candidateId])
   @@index([resumeId])
   @@index([stage])
+  @@index([assignedRecruiterId])
 }
 
 model InterviewerAvailability {
@@ -394,6 +450,8 @@ model MessageThread {
   candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
   organizationId String
   organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  applicationId  String?
+  application    Application?     @relation(fields: [applicationId], references: [id], onDelete: SetNull)
   channel        String           @default("WhatsApp")
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
@@ -403,6 +461,7 @@ model MessageThread {
   @@unique([candidateId, organizationId])
   @@index([candidateId])
   @@index([organizationId])
+  @@index([applicationId])
 }
 
 model Message {
@@ -413,6 +472,7 @@ model Message {
   sender     User?         @relation(fields: [senderId], references: [id], onDelete: SetNull)
   senderRole String
   body       String
+  readAt     DateTime?
   createdAt  DateTime      @default(now())
 
   @@index([threadId])
@@ -434,8 +494,12 @@ model Offer {
   compensation   String
   joiningDate    String
   status         String            @default("Pending Approval")
+  expiresAt      DateTime?
+  declineReason  String?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
+
+  versions OfferVersion[]
 
   @@index([organizationId])
   @@index([jobId])
@@ -514,9 +578,12 @@ model IngestionLog {
 }
 
 model Referral {
-  id             String   @id @default(cuid())
+  id             String            @id @default(cuid())
   organizationId String
   jobId          String?
+  candidateId    String?
+  candidate      CandidateProfile? @relation(fields: [candidateId], references: [id], onDelete: SetNull)
+  applicationId  String?
   referrerName   String
   referrerEmail  String
   candidateName  String
@@ -602,8 +669,10 @@ model WhatsAppConfig {
 model WhatsAppContact {
   id            String            @id @default(cuid())
   organizationId String
-  organization  Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  fullName      String
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  candidateId    String?
+  candidate      CandidateProfile? @relation(fields: [candidateId], references: [id], onDelete: SetNull)
+  fullName       String
   phone         String
   email         String            @default("")
   stage         String            @default("New")
@@ -652,4 +721,343 @@ model WhatsAppTemplate {
   updatedAt      DateTime     @updatedAt
 
   @@unique([organizationId, name])
+}
+
+model Notification {
+  id             String   @id @default(cuid())
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationId String?
+  category       String   @default("SYSTEM")
+  title          String
+  detail         String   @default("")
+  to             String   @default("/")
+  isRead         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([userId, isRead, createdAt])
+  @@index([organizationId, createdAt])
+}
+
+model ApplicationStatusHistory {
+  id            String      @id @default(cuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  fromStage     String?
+  toStage       String
+  actorId       String?
+  note          String      @default("")
+  createdAt     DateTime    @default(now())
+
+  @@index([applicationId, createdAt])
+}
+
+model OfferVersion {
+  id           String   @id @default(cuid())
+  offerId      String
+  offer        Offer    @relation(fields: [offerId], references: [id], onDelete: Cascade)
+  version      Int
+  compensation String
+  joiningDate  String
+  status       String
+  benefitsJson Json     @default("{}")
+  createdById  String?
+  createdAt    DateTime @default(now())
+
+  @@unique([offerId, version])
+  @@index([offerId])
+}
+
+model Assessment {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  jobId          String?
+  title          String
+  type           String       @default("MCQ")
+  durationMins   Int          @default(30)
+  passingScore   Int          @default(60)
+  instructions   String       @default("")
+  questionsJson  Json         @default("[]")
+  createdById    String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  submissions AssessmentSubmission[]
+
+  @@index([organizationId])
+  @@index([jobId])
+}
+
+model AssessmentSubmission {
+  id            String           @id @default(cuid())
+  assessmentId  String
+  assessment    Assessment       @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  applicationId String
+  application   Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidateId   String
+  candidate     CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  status        String           @default("ASSIGNED")
+  answersJson   Json             @default("[]")
+  submissionUrl String           @default("")
+  score         Int?
+  sharedResult  Boolean          @default(false)
+  reviewerNote  String           @default("")
+  dueAt         DateTime?
+  submittedAt   DateTime?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@unique([assessmentId, applicationId])
+  @@index([candidateId, status])
+  @@index([applicationId])
+}
+
+model DocumentRequest {
+  id             String           @id @default(cuid())
+  applicationId  String
+  application    Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidateId    String
+  candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  docType        String           @default("SUPPORTING")
+  label          String
+  status         String           @default("PENDING")
+  fileName       String           @default("")
+  fileUrl        String           @default("")
+  reviewNote     String           @default("")
+  expiresAt      DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([applicationId])
+  @@index([candidateId, status])
+  @@index([organizationId, status])
+}
+
+model OnboardingTask {
+  id             String           @id @default(cuid())
+  applicationId  String
+  application    Application      @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  candidateId    String
+  candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  title          String
+  ownerRole      String           @default("CANDIDATE")
+  status         String           @default("PENDING")
+  dueDate        String?
+  completedAt    DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([applicationId])
+  @@index([candidateId, status])
+  @@index([organizationId, status])
+}
+
+model TalentPool {
+  id             String       @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  description    String       @default("")
+  createdById    String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  members TalentPoolMember[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model TalentPoolMember {
+  id          String           @id @default(cuid())
+  poolId      String
+  pool        TalentPool       @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  tags        String[]         @default([])
+  note        String           @default("")
+  addedById   String?
+  createdAt   DateTime         @default(now())
+
+  @@unique([poolId, candidateId])
+  @@index([candidateId])
+}
+
+model JobAlert {
+  id          String           @id @default(cuid())
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  keywords    String
+  location    String           @default("")
+  workMode    String?
+  isActive    Boolean          @default(true)
+  createdAt   DateTime         @default(now())
+
+  @@index([candidateId, isActive])
+}
+
+model CandidateSavedSearch {
+  id          String           @id @default(cuid())
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  name        String
+  query       String           @default("")
+  location    String           @default("")
+  filters     String[]         @default([])
+  sort        String           @default("match")
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([candidateId, updatedAt])
+}
+
+model ExternalApplication {
+  id          String           @id @default(cuid())
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  company     String
+  role        String
+  url         String           @default("")
+  stage       String           @default("Applied")
+  appliedAt   String
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  @@index([candidateId, updatedAt])
+}
+
+model ApplicationCheckIn {
+  applicationId String      @id
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  requestedFields String[]
+  requestMessage String     @default("")
+  requestedAt   DateTime    @default(now())
+  responseJson  Json        @default("{}")
+  respondedAt   DateTime?
+  reviewedAt    DateTime?
+  reviewNote    String      @default("")
+}
+
+model CareerPlan {
+  candidateId String           @id
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  targetRole  String
+  targetDate  String           @default("")
+  milestones  Json             @default("[]")
+  updatedAt   DateTime         @updatedAt
+  updates     CareerPlanUpdate[]
+}
+
+model CareerPlanUpdate {
+  id           String     @id @default(cuid())
+  candidateId  String
+  plan         CareerPlan @relation(fields: [candidateId], references: [candidateId], onDelete: Cascade)
+  completed    Int
+  total        Int
+  skills       String[]   @default([])
+  createdAt    DateTime   @default(now())
+
+  @@index([candidateId, createdAt])
+}
+
+model HiringPlan {
+  jobId             String   @id
+  job               Job      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  targetHires       Int
+  targetDate        String
+  weeklyCapacity    Int
+  interviewToHire   Float
+  sourcingCost      Int      @default(0)
+  assessmentCost    Int      @default(0)
+  agencyCost        Int      @default(0)
+  otherCost         Int      @default(0)
+  updatedAt         DateTime @updatedAt
+}
+
+model CommunityPost {
+  id             String         @id @default(cuid())
+  authorId       String
+  author         User           @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  organizationId String?
+  organization   Organization?  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  audience       String
+  title          String
+  body           String
+  createdAt      DateTime       @default(now())
+  replies        CommunityReply[]
+
+  @@index([audience, organizationId, createdAt])
+}
+
+model CommunityReply {
+  id        String        @id @default(cuid())
+  postId    String
+  post      CommunityPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User          @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime      @default(now())
+
+  @@index([postId, createdAt])
+}
+
+model ProfileView {
+  id             String           @id @default(cuid())
+  candidateId    String
+  candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  viewerId       String?
+  viewedAt       DateTime         @default(now())
+
+  @@index([candidateId, viewedAt])
+  @@index([organizationId, viewedAt])
+}
+
+model CandidateExperienceFeedback {
+  id             String           @id @default(cuid())
+  candidateId    String
+  candidate      CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  organizationId String
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  applicationId  String?
+  interviewId    String?
+  rating         Int
+  comment        String           @default("")
+  createdAt      DateTime         @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([candidateId])
+}
+
+model NotificationPreference {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  inAppEnabled    Boolean  @default(true)
+  emailEnabled    Boolean  @default(true)
+  whatsappEnabled Boolean  @default(false)
+  updatedAt       DateTime @updatedAt
+}
+
+model DomainEventOutbox {
+  id             String    @id @default(cuid())
+  event          String
+  idempotencyKey String    @unique
+  payload        Json
+  status         String    @default("PENDING")
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @default(now())
+  lastError      String?
+  processedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, nextAttemptAt])
+  @@index([createdAt])
 }

@@ -1,0 +1,90 @@
+{
+  "reviewDate": "2026-12-20",
+  "checks": [
+    {
+      "name": "Candidate job search and reset",
+      "result": "Passed",
+      "detail": "Preview search/reset check passed. The live candidate view also returned no jobs for Remote and showed the existing Hybrid listings."
+    },
+    {
+      "name": "Candidate skills passport public page loads",
+      "result": "Passed",
+      "detail": "The copied profile URL opened the candidate's public passport in the preview."
+    },
+    {
+      "name": "Candidate passport JSON export",
+      "result": "Passed",
+      "detail": "Export downloaded valid JSON with a name, skills array and resume array."
+    },
+    {
+      "name": "Candidate salary calculator responds to inputs",
+      "result": "Passed",
+      "detail": "Changing CTC changed the displayed estimate. Calculation accuracy was not independently validated."
+    },
+    {
+      "name": "Candidate application status display",
+      "result": "Passed",
+      "detail": "The application card and details showed the current stage. The sample had no recorded status changes."
+    },
+    {
+      "name": "Employer branded career page",
+      "result": "Passed",
+      "detail": "The public page displayed the organization and an open job. Free publishing and billing were not tested."
+    },
+    {
+      "name": "Employer public application link",
+      "result": "Passed",
+      "detail": "The career page's Apply now link opened the corresponding guest application form. No application was submitted."
+    },
+    {
+      "name": "Employer candidate search",
+      "result": "Passed",
+      "detail": "A nonmatching keyword showed no results. A React search returned matching profiles in the preview."
+    },
+    {
+      "name": "Employer pipeline view and search",
+      "result": "Passed",
+      "detail": "The preview switched between table and Kanban views and accepted a search. Stage changes were not exercised."
+    },
+    {
+      "name": "Employer onboarding route",
+      "result": "Passed",
+      "detail": "After removing the redirect, the onboarding page rendered its empty state at the intended URL."
+    },
+    {
+      "name": "Candidate saved-search controls",
+      "result": "Passed",
+      "detail": "The marketplace rendered the save control. Search validation and database persistence passed automated checks."
+    },
+    {
+      "name": "Candidate tracker and practice screens",
+      "result": "Passed",
+      "detail": "The external tracker, video practice, referrals and community controls rendered. Device recording and full browser round trips remain open."
+    },
+    {
+      "name": "Candidate and employer database workflows",
+      "result": "Passed",
+      "detail": "A rolled-back synthetic transaction verified saved searches, external stages, check-ins, referral transitions, community replies and career plan snapshots."
+    },
+    {
+      "name": "Employer planning and community screens",
+      "result": "Passed",
+      "detail": "The employer community and hiring planner rendered with the job selector. Capacity and cost calculations passed unit tests."
+    },
+    {
+      "name": "Role questions and check-in validation",
+      "result": "Passed",
+      "detail": "Automated tests checked question snapshots, required check-in fields and invalid inputs."
+    },
+    {
+      "name": "Build and server tests",
+      "result": "Passed",
+      "detail": "Frontend and server typechecks and the production build passed. Server tests passed 21 checks, with the opt-in database check run separately."
+    },
+    {
+      "name": "Candidate career plan preview",
+      "result": "Passed",
+      "detail": "The career plan screen loaded with target role, dates, milestone controls and save action."
+    }
+  ]
+}

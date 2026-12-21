@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useNavigate } from "react-router"
 import {
   Bot,
@@ -79,19 +79,59 @@ export function EmployerAutomationsPage() {
   const [ruleAction, setRuleAction] = useState("Trigger Automated Screening Agent dialog")
   const [toast, setToast] = useState("")
 
+  useEffect(() => {
+    let active = true
+    fetch("/api/settings/automations", { credentials: "include" })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { rules?: AutomationRule[] }
+        if (active && Array.isArray(data.rules) && data.rules.length > 0) {
+          setAutomations(data.rules)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const persistAutomations = async (nextRules: AutomationRule[], previousRules: AutomationRule[], successMsg: string) => {
+    try {
+      const res = await fetch("/api/settings/automations", {
+        method: "PUT",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rules: nextRules }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setAutomations(previousRules)
+        setToast(body.error || `Failed to save automation rules (HTTP ${res.status}).`)
+        return false
+      }
+      setToast(successMsg)
+      return true
+    } catch {
+      setAutomations(previousRules)
+      setToast("Network error while saving automation rules.")
+      return false
+    }
+  }
+
   const toggleStatus = (id: string) => {
-    setAutomations(
-      automations.map((a) =>
-        a.id === id ? { ...a, status: a.status === "Active" ? "Paused" : "Active" } : a,
-      ),
-    )
+    const previous = automations
     const target = automations.find((a) => a.id === id)
-    setToast(`Toggled automation rule "${target?.name}"`)
+    const next = automations.map((a) =>
+      a.id === id ? { ...a, status: (a.status === "Active" ? "Paused" : "Active") as "Active" | "Paused" } : a,
+    )
+    setAutomations(next)
+    void persistAutomations(next, previous, `Toggled automation rule "${target?.name}"`)
   }
 
   const handleCreateRule = (e: React.FormEvent) => {
     e.preventDefault()
     if (!ruleName.trim()) return
+    const previous = automations
     const newRule: AutomationRule = {
       id: `auto-${Date.now()}`,
       name: ruleName.trim(),
@@ -100,12 +140,13 @@ export function EmployerAutomationsPage() {
       action: ruleAction,
       status: "Active",
       executionsCount: 0,
-      lastTriggered: "Just now",
+      lastTriggered: "Never",
     }
-    setAutomations([newRule, ...automations])
+    const next = [newRule, ...automations]
+    setAutomations(next)
     setRuleName("")
     setNewRuleModal(false)
-    setToast(`Created automation rule "${newRule.name}"!`)
+    void persistAutomations(next, previous, `Created automation rule "${newRule.name}"!`)
   }
 
   return (
@@ -192,13 +233,13 @@ export function EmployerAutomationsPage() {
               <Button variant="secondary" onClick={() => setNewRuleModal(false)}>
                 Cancel
               </Button>
-              <Button onClick={handleCreateRule}>
+              <Button type="submit" form="create-automation-rule-form">
                 <Plus size={14} /> Save & Activate Rule
               </Button>
             </>
           }
         >
-          <form onSubmit={handleCreateRule} className="space-y-4 text-xs text-gray-700">
+          <form id="create-automation-rule-form" onSubmit={handleCreateRule} className="space-y-4 text-xs text-gray-700">
             <label className="font-bold text-gray-800 block">
               Rule Name
               <Input

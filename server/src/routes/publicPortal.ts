@@ -6,7 +6,14 @@ import { z } from "zod";
 import prisma from "../lib/prisma";
 import { shouldAutoShortlist } from "../lib/matching";
 import { handleRouteError } from "../lib/routeHelpers";
+import {
+  buildJobSearchAndConditions,
+  buildWorkModeWhere,
+  parseJobSearchTerms,
+} from "../lib/jobSearch";
+import { prepareScreeningAnswers } from "../lib/screeningAnswers";
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
+import { notifyOrgRoles, notifySuperAdmins } from "../services/notificationService";
 import {
   detectFormCvDiscrepancies,
   scoreCandidateForJob,
@@ -91,6 +98,7 @@ const publicApplySchema = z.object({
   coverNote: z.string().max(4000).optional(),
   formAnswersJson: z.record(z.string(), z.unknown()).optional(),
   formAnswers: z.record(z.string(), z.unknown()).optional(),
+  screeningAnswers: z.array(z.string().max(4000)).max(50).optional(),
   referralCode: z.string().trim().max(64).optional(),
 });
 
@@ -138,7 +146,13 @@ const publicJobSelect = {
 
 router.get("/jobs", async (req: Request, res: Response) => {
   try {
-    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const rawSearch =
+      typeof req.query.search === "string" && req.query.search.trim()
+        ? req.query.search.trim()
+        : typeof req.query.q === "string"
+          ? req.query.q.trim()
+          : "";
+    const searchTerms = parseJobSearchTerms(rawSearch);
     const department =
       typeof req.query.department === "string" ? req.query.department.trim() : "";
     const workMode =
@@ -156,34 +170,34 @@ router.get("/jobs", async (req: Request, res: Response) => {
     );
     const skip = (page - 1) * limit;
 
+    const searchAndConditions = await buildJobSearchAndConditions(searchTerms);
     const where: Prisma.JobWhereInput = {
       status: JobStatus.ACTIVE,
       organization: {
         status: { in: PUBLIC_ORG_STATUSES },
       },
+      AND: [
+        {
+          OR: [
+            { applicationDeadline: null },
+            { applicationDeadline: { gt: new Date() } },
+          ],
+        },
+        ...searchAndConditions,
+        ...(workMode ? [buildWorkModeWhere(workMode)] : []),
+      ],
       ...(organizationId ? { organizationId } : {}),
       ...(department
         ? { department: { equals: department, mode: "insensitive" } }
         : {}),
-      ...(workMode ? { workMode: { equals: workMode, mode: "insensitive" } } : {}),
       ...(location ? { location: { contains: location, mode: "insensitive" } } : {}),
-      ...(search
-        ? {
-            OR: [
-              { title: { contains: search, mode: "insensitive" } },
-              { description: { contains: search, mode: "insensitive" } },
-              { department: { contains: search, mode: "insensitive" } },
-              { location: { contains: search, mode: "insensitive" } },
-            ],
-          }
-        : {}),
     };
 
     const [jobs, total] = await Promise.all([
       prisma.job.findMany({
         where,
         select: publicJobSelect,
-        orderBy: { createdAt: "desc" },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip,
         take: limit,
       }),
@@ -206,6 +220,10 @@ router.get("/jobs/:id", async (req: Request, res: Response) => {
         organization: {
           status: { in: PUBLIC_ORG_STATUSES },
         },
+        OR: [
+          { applicationDeadline: null },
+          { applicationDeadline: { gt: new Date() } },
+        ],
       },
       select: publicJobSelect,
     });
@@ -215,7 +233,43 @@ router.get("/jobs/:id", async (req: Request, res: Response) => {
       return;
     }
 
-    res.status(200).json({ job });
+    // Live employer response-time badge computed strictly from first real status transition (#279)
+    const firstTransitions = await prisma.application.findMany({
+      where: {
+        job: { organizationId: job.organization.id },
+        statusHistory: {
+          some: { toStage: { not: "Applied" } },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+      take: 30,
+      select: {
+        createdAt: true,
+        statusHistory: {
+          where: { toStage: { not: "Applied" } },
+          orderBy: { createdAt: "asc" },
+          take: 1,
+          select: { createdAt: true },
+        },
+      },
+    });
+    let responseTimeBadge: string | null = null;
+    const responseHours = firstTransitions
+      .map((a) => {
+        const firstResponse = a.statusHistory[0]?.createdAt;
+        if (!firstResponse) return null;
+        return Math.max(0, (firstResponse.getTime() - a.createdAt.getTime()) / 3_600_000);
+      })
+      .filter((h): h is number => h !== null)
+      .sort((a, b) => a - b);
+    if (responseHours.length >= 2) {
+      const medianHours = responseHours[Math.floor(responseHours.length / 2)];
+      if (medianHours <= 24) responseTimeBadge = "Replies in < 24h";
+      else if (medianHours <= 72) responseTimeBadge = `Replies in ~${Math.max(1, Math.round(medianHours / 24))} days`;
+      else responseTimeBadge = "Active reviewer";
+    }
+
+    res.status(200).json({ job, responseTimeBadge });
   } catch (err) {
     handleRouteError(res, err, "publicPortal/getJob");
   }
@@ -255,6 +309,10 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
         organization: {
           status: { in: PUBLIC_ORG_STATUSES },
         },
+        OR: [
+          { applicationDeadline: null },
+          { applicationDeadline: { gt: new Date() } },
+        ],
       },
       include: {
         organization: {
@@ -278,6 +336,9 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
       res.status(400).json({ error: "The application deadline for this job has passed" });
       return;
     }
+
+    const screening = prepareScreeningAnswers(job.screeningQuestions, parsed.data.screeningAnswers);
+    if (!screening.ok) { res.status(400).json({ error: screening.error }); return; }
 
     // Upsert User + CandidateProfile for guest applicant
     let user = await prisma.user.findUnique({
@@ -327,27 +388,6 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
         },
       });
       user.candidateProfile = createdProfile;
-    } else {
-      const existingProfile = user.candidateProfile;
-      const mergedSkills = normalizeSkills([
-        ...existingProfile.skills,
-        ...normalizedSkills,
-      ]);
-      const needsUpdate =
-        (phone && !existingProfile.phone) ||
-        (city && !existingProfile.city) ||
-        mergedSkills.length > existingProfile.skills.length;
-
-      if (needsUpdate) {
-        user.candidateProfile = await prisma.candidateProfile.update({
-          where: { id: existingProfile.id },
-          data: {
-            phone: existingProfile.phone || phone || "",
-            city: existingProfile.city || city || "",
-            skills: mergedSkills,
-          },
-        });
-      }
     }
 
     const candidateProfile = user.candidateProfile!;
@@ -359,15 +399,33 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
           candidateId: candidateProfile.id,
         },
       },
-      select: { id: true, trackingId: true },
+      select: { id: true },
     });
 
     if (existingApplication) {
       res.status(409).json({
         error: "You have already applied to this job",
-        trackingId: existingApplication.trackingId,
       });
       return;
+    }
+
+    // Real-time duplicate phone check on public apply (#278)
+    const phoneDigits = typeof phone === "string" ? phone.replace(/\D/g, "") : "";
+    if (phoneDigits.length >= 10) {
+      const last10 = phoneDigits.slice(-10);
+      const dupPhoneApp = await prisma.application.findFirst({
+        where: {
+          jobId: job.id,
+          candidate: { phone: { endsWith: last10 } },
+        },
+        select: { id: true },
+      });
+      if (dupPhoneApp) {
+        res.status(409).json({
+          error: "An application with this phone number already exists for this job",
+        });
+        return;
+      }
     }
 
     const [orgConfig, orgHistoryCount, trackingId, matchedReferral] = await Promise.all([
@@ -386,6 +444,8 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
             where: {
               referralCode: referralCode.toUpperCase(),
               organizationId: job.organizationId,
+              candidateEmail: { equals: normalizedEmail, mode: "insensitive" },
+              OR: [{ jobId: job.id }, { jobId: null }],
             },
             select: { id: true, status: true },
           })
@@ -421,7 +481,7 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
           matchScore: breakdown.score,
           aiDecision: breakdown.aiDecision,
           scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
-          formAnswersJson: resolvedFormAnswers as Prisma.InputJsonValue,
+          formAnswersJson: { ...resolvedFormAnswers, screeningAnswers: screening.answers } as Prisma.InputJsonValue,
           discrepanciesJson: discrepancies as unknown as Prisma.InputJsonValue,
           trackingId,
         },
@@ -450,11 +510,22 @@ router.post("/apply", publicWriteLimiter, async (req: Request, res: Response) =>
       if (matchedReferral && matchedReferral.status === "SUBMITTED") {
         await tx.referral.update({
           where: { id: matchedReferral.id },
-          data: { status: "APPLIED" },
+          data: {
+            status: "APPLIED",
+            candidateId: candidateProfile.id,
+            applicationId: created.id,
+          },
         });
       }
 
       return created;
+    });
+
+    void notifyOrgRoles(job.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+      category: "APPLICATION",
+      title: `New application: ${job.title}`,
+      detail: `${fullName} applied via public portal (${application.trackingId}).`,
+      to: "/employer/pipeline",
     });
 
     res.status(201).json({
@@ -601,6 +672,132 @@ router.post("/refer", publicWriteLimiter, async (req: Request, res: Response) =>
     });
   } catch (err) {
     handleRouteError(res, err, "publicPortal/refer");
+  }
+});
+
+// GET /api/public/careers/:slug — Per-tenant branded career page
+router.get("/careers/:slug", async (req: Request, res: Response) => {
+  const rawSlug = String(req.params.slug || "").trim().toLowerCase();
+  if (!rawSlug || rawSlug.length > 120) {
+    res.status(400).json({ error: "Career page slug is required" });
+    return;
+  }
+  try {
+    const selectFields = {
+      id: true,
+      name: true,
+      slug: true,
+      industry: true,
+      region: true,
+      careerTagline: true,
+    } as const;
+    let org = await prisma.organization.findFirst({
+      where: {
+        status: { in: PUBLIC_ORG_STATUSES },
+        OR: [
+          { slug: { equals: rawSlug, mode: "insensitive" } },
+          { id: rawSlug },
+        ],
+      },
+      select: selectFields,
+    });
+    if (!org) {
+      // Bounded fallback for orgs that have no explicit slug stored yet
+      const slugify = (s: string) =>
+        s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+      const candidates = await prisma.organization.findMany({
+        where: { status: { in: PUBLIC_ORG_STATUSES }, slug: null },
+        select: selectFields,
+        take: 100,
+      });
+      org = candidates.find((o) => slugify(o.name) === rawSlug) ?? null;
+    }
+    if (!org) {
+      res.status(404).json({ error: "Career page not found" });
+      return;
+    }
+    const jobs = await prisma.job.findMany({
+      where: {
+        organizationId: org.id,
+        status: "ACTIVE",
+        OR: [{ applicationDeadline: null }, { applicationDeadline: { gt: new Date() } }],
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: {
+        id: true,
+        title: true,
+        department: true,
+        location: true,
+        workMode: true,
+        salaryDisplay: true,
+        experience: true,
+        skills: true,
+        createdAt: true,
+        openings: true,
+      },
+    });
+    res.status(200).json({ organization: org, jobs });
+  } catch (err) {
+    handleRouteError(res, err, "publicPortal/careers");
+  }
+});
+
+const jobReportLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  message: "Too many reports submitted. Please try again later.",
+  keyGenerator: (req) => `public:report:${getClientIp(req)}`,
+});
+
+const jobReportSchema = z.object({
+  reason: z.enum(["SCAM_OR_FRAUD", "MISLEADING_PAY", "EXPIRED_OR_FAKE", "DISCRIMINATION", "SPAM", "OTHER"]),
+  details: z.string().trim().max(1000).optional(),
+  reporterEmail: z.string().trim().email().max(254).optional().or(z.literal("")),
+});
+
+// POST /api/public/jobs/:id/report — Candidate / visitor fake-job or abuse report
+router.post("/jobs/:id/report", jobReportLimiter, async (req: Request, res: Response) => {
+  const parsed = jobReportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid report payload" });
+    return;
+  }
+  const jobId = String(req.params.id);
+  try {
+    const job = await prisma.job.findUnique({
+      where: { id: jobId },
+      select: { id: true, title: true, organizationId: true, organization: { select: { name: true } } },
+    });
+    if (!job) {
+      res.status(404).json({ error: "Job not found" });
+      return;
+    }
+    await prisma.auditLog.create({
+      data: {
+        actorId: null,
+        action: "JOB_REPORTED",
+        targetType: "Job",
+        targetId: job.id,
+        metadata: {
+          jobTitle: job.title,
+          organizationId: job.organizationId,
+          orgName: job.organization.name,
+          reason: parsed.data.reason,
+          details: parsed.data.details || "",
+          reporterEmail: parsed.data.reporterEmail || null,
+          ip: getClientIp(req),
+        },
+      },
+    });
+    void notifySuperAdmins({
+      category: "TRUST_SAFETY",
+      title: `Job reported: ${job.title}`,
+      detail: `${job.organization.name} · Reason: ${parsed.data.reason.replace(/_/g, " ")}`,
+      to: "/admin/audit",
+    });
+    res.status(201).json({ ok: true, message: "Thank you. Our trust & safety team has been notified." });
+  } catch (err) {
+    handleRouteError(res, err, "publicPortal/report-job");
   }
 });
 

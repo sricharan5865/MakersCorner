@@ -206,13 +206,13 @@ export function interpolateTemplate(
   };
 
   for (const [key, val] of Object.entries(variables)) {
-    if (val !== undefined && val !== null && !(key in normalized)) {
+    if (val !== undefined && val !== null && !Object.hasOwn(normalized, key)) {
       normalized[key] = String(val);
     }
   }
 
   return templateText.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_match, key: string) => {
-    return normalized[key] ?? "";
+    return Object.hasOwn(normalized, key) ? normalized[key] : "";
   });
 }
 

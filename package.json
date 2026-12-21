@@ -11,6 +11,8 @@
     "format": "oxfmt",
     "typecheck": "tsc --noEmit",
     "typecheck:server": "npm --prefix server run typecheck",
+    "test:server": "npm --prefix server run test",
+    "test:e2e": "playwright test",
     "verify": "bash ./scripts/verify.sh",
     "verify:build": "bash ./scripts/verify.sh --build"
   },

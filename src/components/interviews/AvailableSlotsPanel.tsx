@@ -5,6 +5,7 @@ import {
   useInterviewCalendar,
 } from "../../context/InterviewCalendarContext"
 import { Badge, Button, Card } from "../ui"
+import { useAppState } from "../../context/AppStateContext"
 
 const MONTH_NAMES = [
   "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -25,19 +26,31 @@ export function AvailableSlotsPanel({
   onSlotBooked,
 }: AvailableSlotsPanelProps) {
   const { availabilities, bookSlot } = useInterviewCalendar()
+  const { applicationsList } = useAppState()
   const [bookedToast, setBookedToast] = useState("")
+  const [bookingError, setBookingError] = useState("")
+  const [bookingSlotId, setBookingSlotId] = useState("")
+  const [selectedApplications, setSelectedApplications] = useState<Record<string, string>>({})
 
   const totalOpen = availabilities.reduce(
     (sum, av) => sum + av.slots.filter((s) => s.status === "available").length,
     0,
   )
 
-  const handleBook = (availabilityId: string, slotId: string, label: string) => {
-    const ev = bookSlot(availabilityId, slotId, candidateInfo)
-    if (ev) {
+  const handleBook = async (availabilityId: string, slotId: string, label: string, applicationId: string) => {
+    if (!applicationId || bookingSlotId) return
+    setBookingSlotId(slotId)
+    setBookingError("")
+    setBookedToast("")
+    try {
+      const ev = await bookSlot(availabilityId, slotId, candidateInfo, applicationId)
       const msg = `Booked ${label} with ${ev.panelMembers[0]}! Added to your calendar.`
       setBookedToast(msg)
       onSlotBooked?.(msg)
+    } catch (err) {
+      setBookingError(err instanceof Error ? err.message : "Could not book this slot.")
+    } finally {
+      setBookingSlotId("")
     }
   }
 
@@ -75,11 +88,17 @@ export function AvailableSlotsPanel({
           <span>{bookedToast}</span>
         </div>
       )}
+      {bookingError && <p role="alert" className="text-sm text-[var(--red)]">{bookingError}</p>}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {availabilities.map((av) => {
           const openCount = av.slots.filter((s) => s.status === "available").length
           const totalCount = av.slots.length
+          const eligibleApplications = applicationsList.filter((app) =>
+            av.organizationId && app.organizationId === av.organizationId &&
+            !["Hired", "Joined", "Rejected", "Withdrawn"].includes(app.stage),
+          )
+          const applicationId = selectedApplications[av.id] || (eligibleApplications.length === 1 ? eligibleApplications[0].id : "")
           return (
             <div
               key={av.id}
@@ -103,6 +122,20 @@ export function AvailableSlotsPanel({
                 </Badge>
               </div>
 
+              {mode === "candidate" && <div className="space-y-1">
+                <label className="text-xs font-semibold" htmlFor={`application-${av.id}`}>Job application</label>
+                <select
+                  id={`application-${av.id}`}
+                  className="input w-full text-sm"
+                  value={applicationId}
+                  onChange={(event) => setSelectedApplications((prev) => ({ ...prev, [av.id]: event.target.value }))}
+                  disabled={!eligibleApplications.length}
+                >
+                  <option value="">{eligibleApplications.length ? "Select an application" : "No eligible application"}</option>
+                  {eligibleApplications.map((app) => <option key={app.id} value={app.id}>{app.jobTitle} · {app.appliedDate}</option>)}
+                </select>
+              </div>}
+
               <div className="flex flex-wrap gap-2">
                 {av.slots.map((slot) => {
                   const label = `${format12h(slot.startTime)} – ${format12h(slot.endTime)}`
@@ -112,10 +145,10 @@ export function AvailableSlotsPanel({
                       {mode === "candidate" ? (
                         <Button
                           variant={isBooked ? "ghost" : "secondary"}
-                          disabled={isBooked}
-                          onClick={() => handleBook(av.id, slot.id, label)}
+                          disabled={isBooked || !applicationId || Boolean(bookingSlotId)}
+                          onClick={() => void handleBook(av.id, slot.id, label, applicationId)}
                         >
-                          {isBooked ? `Taken (${slot.bookedByCandidateName?.split(" ")[0] || "Booked"})` : `Book ${label}`}
+                          {isBooked ? `Taken (${slot.bookedByCandidateName?.split(" ")[0] || "Booked"})` : bookingSlotId === slot.id ? "Booking…" : `Book ${label}`}
                         </Button>
                       ) : (
                         <Badge tone={isBooked ? "purple" : "green"}>

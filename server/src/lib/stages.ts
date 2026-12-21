@@ -24,6 +24,10 @@ export const TERMINAL_STAGES: ReadonlySet<string> = new Set([
   "Withdrawn",
 ]);
 
+export function isPermittedTerminalTransition(from: string, to: string): boolean {
+  return from === to || !TERMINAL_STAGES.has(from) || (from === "Hired" && to === "Joined");
+}
+
 export function isAllowedStage(value: string): value is ApplicationStage {
   return (ALLOWED_STAGES as readonly string[]).includes(value);
 }

@@ -273,10 +273,10 @@ export function OutreachCampaignPage() {
   }, [campaigns])
 
   const fetchCampaigns = useCallback(async () => {
-    if (!token) return
     setCampaignsLoading(true)
     try {
       const res = await fetch("/api/outreach/campaigns", {
+        credentials: "include",
         headers: { Authorization: `Bearer ${token}` },
       })
       const data = (await res.json().catch(() => ({}))) as {
@@ -300,10 +300,10 @@ export function OutreachCampaignPage() {
   }, [token])
 
   const fetchJobs = useCallback(async () => {
-    if (!token) return
     setJobsLoading(true)
     try {
       const res = await fetch("/api/jobs?status=ACTIVE&limit=100", {
+        credentials: "include",
         headers: { Authorization: `Bearer ${token}` },
       })
       const data = (await res.json().catch(() => ({}))) as {
@@ -345,13 +345,13 @@ export function OutreachCampaignPage() {
 
   // Automatically preview matching candidates when Step 1 filters change
   useEffect(() => {
-    if (!token) return
     let cancelled = false
     const timer = window.setTimeout(async () => {
       setPreviewLoading(true)
       setPreviewError("")
       try {
         const res = await fetch("/api/outreach/preview-candidates", {
+        credentials: "include",
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -415,7 +415,6 @@ export function OutreachCampaignPage() {
 
   const handleSendCampaign = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!token) return
     setSendError("")
     setSendResult(null)
 
@@ -431,6 +430,7 @@ export function OutreachCampaignPage() {
     setSending(true)
     try {
       const res = await fetch("/api/outreach/campaigns", {
+        credentials: "include",
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -493,10 +493,10 @@ export function OutreachCampaignPage() {
   }
 
   const handleSyncReplies = async (campaignId: string) => {
-    if (!token) return
     setSyncingCampaignId(campaignId)
     try {
       const res = await fetch(`/api/outreach/campaigns/${campaignId}/sync-replies`, {
+        credentials: "include",
         method: "POST",
         headers: { Authorization: `Bearer ${token}` },
       })
@@ -537,6 +537,7 @@ export function OutreachCampaignPage() {
     setReplyError("")
     try {
       const res = await fetch(`/api/outreach/recipients/${replyTarget.id}/record-reply`, {
+        credentials: "include",
         method: "POST",
         headers: {
           "Content-Type": "application/json",

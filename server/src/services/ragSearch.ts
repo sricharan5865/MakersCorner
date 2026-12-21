@@ -1,4 +1,8 @@
-import prisma from "../lib/prisma";
+import prisma, { prismaRead } from "../lib/prisma";
+import { isCandidateDiscoverableToOrg } from "../lib/privacy";
+import { isOpenSearchConfigured } from "./openSearchService";
+import { isQdrantConfigured } from "./qdrantService";
+import { runHybridEnterpriseSearch } from "./enterpriseSearch";
 import { callAIProvider, getEffectiveAISettings } from "./aiProvider";
 import { cosineSimilarity, embedText } from "./embeddingService";
 import {
@@ -64,6 +68,15 @@ export async function indexCandidateResume(params: {
       },
     });
   }
+
+  // Trigger async sync to OpenSearch + Qdrant when configured.
+  if (isOpenSearchConfigured() || isQdrantConfigured()) {
+    const { enqueueOutboxEvent } = await import("../lib/outboxWorker");
+    await enqueueOutboxEvent(prisma, "candidate.indexed", {
+      candidateId: params.candidateId,
+      reason: "resume_indexed",
+    });
+  }
 }
 
 export interface RagSearchResultItem {
@@ -90,16 +103,54 @@ export async function searchCandidatesRAG(params: {
 }): Promise<RagSearchResultItem[]> {
   const q = params.query.trim();
   const limit = Math.min(50, Math.max(1, params.limit ?? 20));
+
+  // Fast path: Phase 3 Enterprise hybrid search (OpenSearch BM25F + Qdrant HNSW + RRF)
+  if (isOpenSearchConfigured() || isQdrantConfigured()) {
+    const enterprise = await runHybridEnterpriseSearch({
+      query: q,
+      organizationId: params.organizationId,
+      isSuperAdmin: params.isSuperAdmin,
+      limit,
+    });
+    if (enterprise.engine !== "unavailable") {
+      const tokens = Array.from(new Set(tokenize(q)));
+      return enterprise.results.map((r) => {
+        const hay = `${r.headline} ${r.skills.join(" ")} ${r.snippet}`.toLowerCase();
+        return {
+          candidateId: r.candidateId,
+          fullName: r.fullName,
+          email: r.email,
+          headline: r.headline,
+          city: r.city,
+          skills: r.skills,
+          noticePeriod: r.noticePeriod,
+          score: r.score,
+          bm25Score: r.bm25Score,
+          vectorScore: r.vectorScore,
+          rrfScore: r.rrfScore,
+          matchedKeywords: tokens.filter((t) => hay.includes(t)),
+          snippet: r.snippet,
+        };
+      });
+    }
+  }
+
   const settings = await getEffectiveAISettings(params.organizationId);
   const queryVec = await embedText(q, settings);
   const queryTokens = Array.from(new Set(tokenize(q)));
   const queryHashVec = deterministicHashEmbedding(q);
 
-  const candidates = await prisma.candidateProfile.findMany({
+  const rawCandidates = await prismaRead.candidateProfile.findMany({
     where: params.isSuperAdmin
       ? undefined
       : params.organizationId
-        ? { applications: { some: { job: { organizationId: params.organizationId } } } }
+        ? {
+            OR: [
+              { resumes: { some: {} } },
+              { resumeText: { not: "" } },
+              { applications: { some: { job: { organizationId: params.organizationId } } } },
+            ],
+          }
         : { id: "__none__" },
     include: {
       user: { select: { id: true, fullName: true, email: true } },
@@ -107,6 +158,15 @@ export async function searchCandidatesRAG(params: {
     },
     take: 200,
   });
+
+  const callerOrg = params.organizationId
+    ? await prisma.organization.findUnique({ where: { id: params.organizationId }, select: { name: true } })
+    : null;
+  const candidates = params.isSuperAdmin
+    ? rawCandidates
+    : rawCandidates.filter((c) =>
+        isCandidateDiscoverableToOrg(c.privacyJson, callerOrg?.name, { requireAiMatching: true }),
+      );
 
   if (candidates.length === 0) return [];
 

@@ -244,16 +244,10 @@ export function EnterprisePage() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-base font-bold text-gray-900">Configured Enterprise Roles (RBAC Matrix)</h3>
-              <p className="text-xs text-gray-500">Explicit granular permissions mapped to 10 distinct recruitment personas across the organization.</p>
+              <h3 className="text-base font-bold text-gray-900">Enterprise Roles Reference (RBAC)</h3>
+              <p className="text-xs text-gray-500">Reference matrix of recruitment personas. Role preview and PDF export are not yet enabled.</p>
             </div>
-            <Button
-              variant="secondary"
-              className="text-xs h-8"
-              onClick={() => setToast("Exporting enterprise permission matrix (PDF)")}
-            >
-              Export Matrix
-            </Button>
+            <Badge tone="neutral">Reference only</Badge>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
@@ -271,13 +265,6 @@ export function EnterprisePage() {
                   </div>
                   <p className="text-xs text-gray-600 mt-1 leading-relaxed">{role.desc}</p>
                 </div>
-                <Button
-                  variant="ghost"
-                  className="h-7 text-xs text-blue-600 hover:text-blue-800"
-                  onClick={() => setToast(`Previewing workspace as ${role.label}`)}
-                >
-                  Preview Role
-                </Button>
               </Card>
             ))}
           </div>
@@ -354,7 +341,9 @@ export function EnterprisePage() {
 
             <Button
               className="mt-3 text-xs h-9"
-              onClick={() => setToast("Saved SAML SSO Identity Configuration")}
+              onClick={() =>
+                setToast("Saved SAML draft locally. Live SSO enforcement requires backend IdP provisioning.")
+              }
             >
               Save Identity Settings
             </Button>
@@ -384,13 +373,13 @@ export function EnterprisePage() {
               <Button variant="secondary" onClick={() => setAddBuOpen(false)}>
                 Cancel
               </Button>
-              <Button onClick={handleAddUnit}>
+              <Button type="submit" form="add-bu-form">
                 Register Business Unit
               </Button>
             </>
           }
         >
-          <form onSubmit={handleAddUnit} className="space-y-3 text-xs text-gray-700">
+          <form id="add-bu-form" onSubmit={handleAddUnit} className="space-y-3 text-xs text-gray-700">
             <label className="font-bold text-gray-800 block">
               Subsidiary / Legal Entity Name
               <Input

@@ -1,10 +1,11 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useLocation, useNavigate } from "react-router"
 import {
   CalendarClock,
   CalendarDays,
   CheckCircle2,
   Clock,
+  Download,
   ExternalLink,
   MessageSquareText,
   Plus,
@@ -40,6 +41,9 @@ export function CandidateInterviewCenterPage({
   const [activeTab, setActiveTab] = useState<"calendar" | "rounds" | "slots">(
     isCalendarRoute ? "calendar" : initialTab,
   )
+  useEffect(() => {
+    setActiveTab(isCalendarRoute ? "calendar" : initialTab)
+  }, [isCalendarRoute, initialTab])
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [feedbackTarget, setFeedbackTarget] = useState<InterviewEvent | null>(null)
   const [toast, setToast] = useState("")
@@ -170,11 +174,13 @@ export function CandidateInterviewCenterPage({
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap">
-                    {item.status === "Scheduled" && item.meetingLink && (
+                    {item.status === "Scheduled" &&
+                      item.meetingLink &&
+                      /^https?:\/\//i.test(item.meetingLink.trim()) && (
                       <a
-                        href={item.meetingLink}
+                        href={item.meetingLink.trim()}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="btn btn-primary text-xs"
                       >
                         <Video size={13} /> Join Room <ExternalLink size={12} />
@@ -189,15 +195,57 @@ export function CandidateInterviewCenterPage({
                       </Button>
                     )}
                     {item.status === "Scheduled" && (
-                      <Button
-                        variant="ghost"
-                        onClick={() => {
-                          updateInterviewStatus(item.id, "Pending Reschedule")
+                      <>
+                        <a
+                          href={`/api/interviews/${encodeURIComponent(item.id)}/ics`}
+                          className="btn btn-secondary text-xs"
+                          download
+                        >
+                          <Download size={13} /> Calendar (.ics)
+                        </a>
+                        <Button
+                          variant="ghost"
+                          onClick={async () => {
+                            const note = window.prompt(
+                              "Describe any accessibility or interview accommodation you need:",
+                            )
+                            if (!note?.trim()) return
+                            try {
+                              const res = await fetch(
+                                `/api/interviews/${encodeURIComponent(item.id)}/accommodation`,
+                                {
+                                  method: "POST",
+                                  credentials: "include",
+                                  headers: { "Content-Type": "application/json" },
+                                  body: JSON.stringify({ note: note.trim() }),
+                                },
+                              )
+                              const body = (await res.json().catch(() => ({}))) as {
+                                message?: string
+                                error?: string
+                              }
+                              setToast(
+                                res.ok
+                                  ? body.message || "Accommodation request sent."
+                                  : body.error || "Could not send accommodation request.",
+                              )
+                            } catch {
+                              setToast("Network error while sending accommodation request.")
+                            }
+                          }}
+                        >
+                          Accommodation
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          onClick={() => {
+                            updateInterviewStatus(item.id, "Pending Reschedule")
                           setToast(`Reschedule requested for ${item.company}.`)
                         }}
                       >
                         Reschedule
                       </Button>
+                      </>
                     )}
                   </div>
                 </div>

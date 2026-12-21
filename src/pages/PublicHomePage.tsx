@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { useNavigate, useSearchParams } from "react-router"
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext"
 import { useAppState, type ManagedJob } from "../context/AppStateContext"
+import { matchesSearchQuery, suggestSearchSpelling, matchesSearchLocation } from "../lib/searchTerms"
 import {
   ArrowRight,
   Award,
@@ -249,7 +250,7 @@ const servicesMegaMenu = {
 export function PublicHomePage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const { user, isAuthenticated, login, logout, authError, clearAuthError } = useAuth()
+  const { user, isAuthenticated, login, requestLoginOtp, loginWithOtp, logout, authError, clearAuthError } = useAuth()
   const { jobsList, syncError, clearSyncError } = useAppState()
   const publicJobsList = useMemo(() => jobsList.map(toPublicJob), [jobsList])
   const hiringCompanies = useMemo(() => toHiringCompanies(jobsList), [jobsList])
@@ -259,8 +260,26 @@ export function PublicHomePage() {
   )
   const latestPosting = jobsList[0]?.age ?? "—"
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get("q") ?? "")
-  const [selectedExp, setSelectedExp] = useState("All Experience Levels")
-  const [selectedLocation, setSelectedLocation] = useState("All Locations")
+  const selectedExp = searchParams.get("experience") || "All Experience Levels"
+  const rawLocationParam = searchParams.get("location") || "All Locations"
+  const selectedLocation = (() => {
+    const lower = rawLocationParam.trim().toLowerCase()
+    if (!lower || lower === "all locations") return "All Locations"
+    if (lower === "bangalore" || lower === "bengaluru") return "Bengaluru"
+    if (lower === "bombay" || lower === "mumbai" || lower === "pune" || lower === "mumbai & pune") {
+      return rawLocationParam.trim().toLowerCase() === "mumbai & pune" ? "Mumbai & Pune" : rawLocationParam
+    }
+    if (lower === "gurgaon" || lower === "gurugram" || lower === "delhi ncr") return "Delhi NCR"
+    return rawLocationParam
+  })()
+  const updateFilter = (key: string, value: string, defaultValue: string) => {
+    const next = new URLSearchParams(searchParams)
+    if (value === defaultValue) next.delete(key)
+    else next.set(key, value)
+    setSearchParams(next, { replace: true, preventScrollReset: true })
+  }
+  const setSelectedExp = (value: string) => updateFilter("experience", value, "All Experience Levels")
+  const setSelectedLocation = (value: string) => updateFilter("location", value, "All Locations")
   const [hoveredNav, setHoveredNav] = useState<"jobs" | "companies" | "services" | "employers" | null>(null)
 
   // Auth Drawer State
@@ -268,6 +287,13 @@ export function PublicHomePage() {
   const [authDrawerOpen, setAuthDrawerOpen] = useState(
     () => searchParams.get("login") === "1" || initialRegisterParam === "candidate" || initialRegisterParam === "employer",
   )
+  const [loginMode, setLoginMode] = useState<"otp" | "password" | "reset">("password")
+  const [otpCode, setOtpCode] = useState("")
+  const [otpSentMsg, setOtpSentMsg] = useState("")
+  const [otpSending, setOtpSending] = useState(false)
+  const [resetCode, setResetCode] = useState("")
+  const [resetNewPassword, setResetNewPassword] = useState("")
+  const [resetSentMsg, setResetSentMsg] = useState("")
   const [showPassword, setShowPassword] = useState(false)
   const [loginEmail, setLoginEmail] = useState("")
   const [loginPassword, setLoginPassword] = useState("")
@@ -287,6 +313,9 @@ export function PublicHomePage() {
     setAuthDrawerOpen(false)
     setLoginPassword("")
     setLoginError("")
+    setResetCode("")
+    setResetNewPassword("")
+    setResetSentMsg("")
     setShowPassword(false)
     clearAuthError()
     if (searchParams.get("login") || searchParams.get("register")) {
@@ -325,23 +354,40 @@ export function PublicHomePage() {
     setSearchQuery(urlQ)
   }, [urlQ])
 
-  const filteredJobs = publicJobsList.filter((job) => {
-    const q = searchQuery.toLowerCase().trim()
-    const matchesQuery = !q || (
-      job.title.toLowerCase().includes(q) ||
-      job.company.toLowerCase().includes(q) ||
-      job.skills.some((s) => s.toLowerCase().includes(q)) ||
-      job.location.toLowerCase().includes(q) ||
-      job.workMode.toLowerCase().includes(q) ||
-      job.department.toLowerCase().includes(q) ||
-      job.salary.toLowerCase().includes(q) ||
-      job.exp.toLowerCase().includes(q)
-    )
+  const updateSearchQueryAndUrl = (nextQuery: string) => {
+    setSearchQuery(nextQuery)
+    const next = new URLSearchParams(searchParams)
+    if (nextQuery.trim()) {
+      next.set("q", nextQuery.trim())
+    } else {
+      next.delete("q")
+    }
+    setSearchParams(next, { replace: true })
+  }
 
+  const filteredJobs = publicJobsList.filter((job) => {
+    const matchesQuery = matchesSearchQuery(searchQuery, [
+      job.title,
+      job.company,
+      ...job.skills,
+      job.location,
+      job.workMode,
+      job.department,
+      job.salary,
+      job.exp,
+    ])
+
+    const locTokens = selectedLocation
+      .toLowerCase()
+      .split(/[&/,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
     const matchesLocation =
       selectedLocation === "All Locations" ||
-      job.location.toLowerCase().includes(selectedLocation.toLowerCase().split(" ")[0]) ||
-      job.workMode.toLowerCase().includes(selectedLocation.toLowerCase().split(" ")[0])
+      locTokens.some(
+        (tok) =>
+          matchesSearchLocation(tok, job.location, job.workMode),
+      )
 
     const matchesExp = (() => {
       if (selectedExp === "All Experience Levels") return true
@@ -358,6 +404,8 @@ export function PublicHomePage() {
     return matchesQuery && matchesLocation && matchesExp
   })
 
+  const suggestions = Array.from(new Set(publicJobsList.flatMap(job => [job.title, job.company, ...job.skills]))).sort()
+  const correction = filteredJobs.length ? null : suggestSearchSpelling(searchQuery, suggestions)
   const handleFeelingLucky = () => {
     if (publicJobsList.length === 0) {
       setToast("No live job postings yet. Check back once employers publish roles.")
@@ -416,6 +464,97 @@ export function PublicHomePage() {
 
   const handleManualLogin = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (loginMode === "reset") {
+      setLoginError("")
+      clearAuthError()
+      const cleanEmail = loginEmail.trim()
+      if (!cleanEmail.includes("@")) {
+        setLoginError("Enter a valid email address.")
+        return
+      }
+      if (!resetSentMsg) {
+        setOtpSending(true)
+        try {
+          const res = await fetch("/api/auth/forgot-password", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: cleanEmail }),
+          })
+          const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+          if (!res.ok) {
+            throw new Error(data.error || "Unable to send reset code")
+          }
+          setResetSentMsg(data.message || "If an active account exists for this email, a 6-digit reset code has been sent.")
+        } catch (err) {
+          setLoginError(err instanceof Error ? err.message : "Unable to send reset code")
+        } finally {
+          setOtpSending(false)
+        }
+        return
+      }
+      setLoggingIn(true)
+      try {
+        const res = await fetch("/api/auth/reset-password", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: cleanEmail,
+            code: resetCode.trim(),
+            newPassword: resetNewPassword,
+          }),
+        })
+        const data = (await res.json().catch(() => ({}))) as { message?: string; error?: string }
+        if (!res.ok) {
+          throw new Error(data.error || "Invalid or expired reset code")
+        }
+        setResetCode("")
+        setResetNewPassword("")
+        setResetSentMsg("")
+        setLoginPassword("")
+        setLoginMode("password")
+        setToast(data.message || "Password reset successfully. You can now sign in.")
+      } catch (err) {
+        setLoginError(err instanceof Error ? err.message : "Invalid or expired reset code")
+      } finally {
+        setLoggingIn(false)
+      }
+      return
+    }
+    if (loginMode === "otp") {
+      setLoginError("")
+      clearAuthError()
+      const cleanEmail = loginEmail.trim()
+      if (!cleanEmail.includes("@")) {
+        setLoginError("Enter a valid email address.")
+        return
+      }
+      if (!otpSentMsg) {
+        setOtpSending(true)
+        try {
+          const msg = await requestLoginOtp(cleanEmail)
+          setOtpSentMsg(msg)
+        } catch (err) {
+          setLoginError(err instanceof Error ? err.message : "Unable to send login code")
+        } finally {
+          setOtpSending(false)
+        }
+        return
+      }
+      setLoggingIn(true)
+      try {
+        const loggedIn = await loginWithOtp(cleanEmail, otpCode)
+        closeAuthDrawer()
+        setToast(`Welcome back, ${loggedIn.fullName}!`)
+        navigate(getDashboardPathForRole(loggedIn.role))
+      } catch (err) {
+        setLoginError(err instanceof Error ? err.message : "Invalid or expired login code")
+      } finally {
+        setLoggingIn(false)
+      }
+      return
+    }
     await performLogin(loginEmail, loginPassword)
   }
 
@@ -472,7 +611,7 @@ export function PublicHomePage() {
 
                 {/* Mega Menu Dropdown */}
                 {hoveredNav === "jobs" && (
-                  <div className="absolute top-16 left-0 w-[580px] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
+                  <div className="absolute top-16 left-0 w-[580px] max-w-[calc(100vw-2rem)] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
                     <div className="grid grid-cols-3 divide-x divide-slate-100">
                       {/* Col 1 */}
                       <div className="pr-4 space-y-3">
@@ -587,7 +726,7 @@ export function PublicHomePage() {
                 )}
 
                 {hoveredNav === "companies" && (
-                  <div className="absolute top-16 left-0 w-[580px] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
+                  <div className="absolute top-16 left-0 w-[580px] max-w-[calc(100vw-2rem)] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
                     <div className="grid grid-cols-3 divide-x divide-slate-100">
                       {/* Col 1 */}
                       <div className="pr-4 space-y-3">
@@ -699,7 +838,7 @@ export function PublicHomePage() {
                 )}
 
                 {hoveredNav === "services" && (
-                  <div className="absolute top-16 left-0 w-[640px] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
+                  <div className="absolute top-16 left-0 w-[640px] max-w-[calc(100vw-2rem)] bg-white rounded-2xl border border-slate-200/90 shadow-2xl p-6 z-50 text-left">
                     <div className="grid grid-cols-3 divide-x divide-slate-100">
                       {/* Col 1 */}
                       <div className="pr-4 space-y-3">
@@ -921,13 +1060,7 @@ export function PublicHomePage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault()
-                const next = new URLSearchParams(searchParams)
-                if (searchQuery.trim()) {
-                  next.set("q", searchQuery.trim())
-                } else {
-                  next.delete("q")
-                }
-                setSearchParams(next, { replace: true })
+                updateSearchQueryAndUrl(searchQuery)
                 const el = document.getElementById("jobs-section")
                 el?.scrollIntoView({ behavior: "smooth" })
                 setToast(`Showing matching opportunities (${filteredJobs.length} available)`)
@@ -942,18 +1075,19 @@ export function PublicHomePage() {
                 <div className="flex items-center gap-2 mt-0.5">
                   <Search size={16} className="text-blue-600 shrink-0" />
                   <input
-                    id="search-role-input"
+                    list="public-job-suggestions" id="search-role-input"
                     name="searchQuery"
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="e.g. Staff Backend, Gen AI, Figma, Tech Lead"
+                    placeholder="e.g. React, Gen AI, Figma"
                     className="w-full text-sm font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-hidden bg-transparent"
                   />
+                  <datalist id="public-job-suggestions">{suggestions.map(value => <option key={value} value={value} />)}</datalist>
                   {searchQuery && (
                     <button
                       type="button"
-                      onClick={() => setSearchQuery("")}
+                      onClick={() => updateSearchQueryAndUrl("")}
                       className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer transition shrink-0"
                       title="Clear search"
                     >
@@ -1013,7 +1147,7 @@ export function PublicHomePage() {
                     >
                       <option value="All Locations">All Locations</option>
                       <option value="Bengaluru">Bengaluru</option>
-                      <option value="Mumbai">Mumbai & Pune</option>
+                      <option value="Mumbai & Pune">Mumbai & Pune</option>
                       <option value="Delhi NCR">Delhi NCR</option>
                       <option value="Hyderabad">Hyderabad</option>
                       <option value="Remote">Remote</option>
@@ -1121,7 +1255,16 @@ export function PublicHomePage() {
             {hiringCompanies.map((c) => (
               <div
                 key={c.id}
-                onClick={() => navigate(`/employer/search?company=${encodeURIComponent(c.name)}`)}
+                onClick={() =>
+                  navigate(
+                    `/c/${encodeURIComponent(
+                      c.name
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, "-")
+                        .replace(/^-+|-+$/g, ""),
+                    )}`,
+                  )
+                }
                 className="bg-white rounded-2xl p-4 border border-slate-200/80 hover:border-blue-400 hover:shadow-xs transition-all cursor-pointer flex flex-col justify-between space-y-3 group"
               >
                 <div className="flex items-center justify-between">
@@ -1175,7 +1318,7 @@ export function PublicHomePage() {
               </span>
               <button
                 type="button"
-                onClick={() => setSearchQuery("")}
+                onClick={() => updateSearchQueryAndUrl("")}
                 className="text-blue-600 hover:underline font-medium cursor-pointer"
               >
                 Clear filter
@@ -1199,15 +1342,17 @@ export function PublicHomePage() {
                 ) : (
                   <>
                     <h3 className="text-base font-semibold text-slate-800">No jobs matched "{searchQuery}"</h3>
+                    {correction && <button type="button" onClick={() => updateSearchQueryAndUrl(correction)}>Search for {correction}</button>}
                     <p className="text-xs text-slate-500 max-w-sm mx-auto font-normal">
                       Try a different role title, skill, department or location.
                     </p>
                     <button
                       type="button"
                       onClick={() => {
+                        const next = new URLSearchParams(searchParams)
+                        for (const key of ["q", "experience", "location"]) next.delete(key)
                         setSearchQuery("")
-                        setSelectedExp("All Experience Levels")
-                        setSelectedLocation("All Locations")
+                        setSearchParams(next, { replace: true })
                       }}
                       className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium rounded-lg cursor-pointer"
                     >
@@ -1381,9 +1526,20 @@ export function PublicHomePage() {
             <span className="text-slate-400">© 2026 All rights reserved.</span>
           </div>
           <div className="flex items-center gap-6 text-slate-500 text-xs">
-            <button onClick={() => navigate("/candidate/jobs")} className="hover:text-blue-600 transition cursor-pointer">Find Jobs</button>
+            <button
+              onClick={() =>
+                isAuthenticated && user?.role === "CANDIDATE"
+                  ? navigate("/candidate/jobs")
+                  : document.getElementById("jobs-section")?.scrollIntoView({ behavior: "smooth" })
+              }
+              className="hover:text-blue-600 transition cursor-pointer"
+            >
+              Find Jobs
+            </button>
             <button onClick={() => navigate("/employer")} className="hover:text-blue-600 transition cursor-pointer">For Employers</button>
-            <button onClick={() => navigate("/admin/security")} className="hover:text-blue-600 transition cursor-pointer">Privacy & Security</button>
+            {user?.role === "SUPER_ADMIN" && (
+              <button onClick={() => navigate("/admin/security")} className="hover:text-blue-600 transition cursor-pointer">Privacy & Security</button>
+            )}
           </div>
         </div>
       </footer>
@@ -1509,6 +1665,38 @@ export function PublicHomePage() {
                     </div>
                   )}
 
+                  {/* Login Mode Toggle: Password vs Candidate Email OTP */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 mb-3 text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMode("otp")
+                        setLoginError("")
+                      }}
+                      className={`py-1.5 rounded-md transition cursor-pointer ${
+                        loginMode === "otp"
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Candidate Email OTP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMode("password")
+                        setLoginError("")
+                      }}
+                      className={`py-1.5 rounded-md transition cursor-pointer ${
+                        loginMode === "password"
+                          ? "bg-white text-slate-900 shadow-xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      Password
+                    </button>
+                  </div>
+
                   {/* Login Form */}
                   <form onSubmit={handleManualLogin} className="space-y-3.5">
                     <div>
@@ -1523,48 +1711,167 @@ export function PublicHomePage() {
                         autoFocus
                         required
                         value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
+                        onChange={(e) => {
+                          setLoginEmail(e.target.value)
+                          setOtpSentMsg("")
+                          setResetSentMsg("")
+                        }}
                         placeholder="Enter your registered email"
                         className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                       />
                     </div>
 
-                    <div>
-                      <label htmlFor="login-password" className="block text-xs font-bold text-slate-800 mb-1.5">
-                        Password
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="login-password"
-                          name="password"
-                          type={showPassword ? "text" : "password"}
-                          autoComplete="current-password"
-                          required
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          placeholder="Enter your password"
-                          className="w-full px-3.5 py-2.5 pr-14 rounded-lg border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPassword(!showPassword)}
-                          className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
-                        >
-                          {showPassword ? "Hide" : "Show"}
-                        </button>
+                    {loginMode === "reset" ? (
+                      <>
+                        {resetSentMsg && (
+                          <div className="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-900 text-xs">
+                            {resetSentMsg}
+                          </div>
+                        )}
+                        {resetSentMsg && (
+                          <div className="space-y-3">
+                            <div>
+                              <label htmlFor="reset-code" className="block text-xs font-bold text-slate-800 mb-1.5">
+                                6-Digit Reset Code
+                              </label>
+                              <input
+                                id="reset-code"
+                                name="resetCode"
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                required
+                                value={resetCode}
+                                onChange={(e) => setResetCode(e.target.value.replace(/\D/g, ""))}
+                                placeholder="Enter 6-digit code"
+                                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm tracking-widest font-mono text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                              />
+                            </div>
+                            <div>
+                              <label htmlFor="reset-new-password" className="block text-xs font-bold text-slate-800 mb-1.5">
+                                New Password
+                              </label>
+                              <input
+                                id="reset-new-password"
+                                name="newPassword"
+                                type="password"
+                                autoComplete="new-password"
+                                minLength={8}
+                                required
+                                value={resetNewPassword}
+                                onChange={(e) => setResetNewPassword(e.target.value)}
+                                placeholder="At least 8 characters"
+                                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                              />
+                            </div>
+                          </div>
+                        )}
+                        <div className="text-right">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLoginMode("password")
+                              setLoginError("")
+                              setResetSentMsg("")
+                              setResetCode("")
+                              setResetNewPassword("")
+                            }}
+                            className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                          >
+                            Back to Password Login
+                          </button>
+                        </div>
+                      </>
+                    ) : loginMode === "otp" ? (
+                      <>
+                        {otpSentMsg && (
+                          <div className="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-900 text-xs">
+                            {otpSentMsg}
+                          </div>
+                        )}
+                        {otpSentMsg && (
+                          <div>
+                            <label htmlFor="login-otp" className="block text-xs font-bold text-slate-800 mb-1.5">
+                              6-Digit Email OTP
+                            </label>
+                            <div className="flex gap-2">
+                              <input
+                                id="login-otp"
+                                name="otp"
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={6}
+                                required
+                                value={otpCode}
+                                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ""))}
+                                placeholder="Enter 6-digit code"
+                                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm tracking-widest font-mono text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                              />
+                              <button
+                                type="button"
+                                disabled={otpSending}
+                                onClick={async () => {
+                                  setOtpSending(true)
+                                  setLoginError("")
+                                  try {
+                                    const msg = await requestLoginOtp(loginEmail.trim())
+                                    setOtpSentMsg(msg)
+                                  } catch (err) {
+                                    setLoginError(err instanceof Error ? err.message : "Unable to resend code")
+                                  } finally {
+                                    setOtpSending(false)
+                                  }
+                                }}
+                                className="px-3 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0 cursor-pointer"
+                              >
+                                {otpSending ? "Sending…" : "Resend"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div>
+                        <label htmlFor="login-password" className="block text-xs font-bold text-slate-800 mb-1.5">
+                          Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="login-password"
+                            name="password"
+                            type={showPassword ? "text" : "password"}
+                            autoComplete="current-password"
+                            required
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            placeholder="Enter your password"
+                            className="w-full px-3.5 py-2.5 pr-14 rounded-lg border border-slate-200 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword(!showPassword)}
+                            className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                          >
+                            {showPassword ? "Hide" : "Show"}
+                          </button>
+                        </div>
+                        <div className="text-right mt-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLoginMode("reset")
+                              setLoginError("")
+                              setResetSentMsg("")
+                              setResetCode("")
+                              setResetNewPassword("")
+                            }}
+                            className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                          >
+                            Forgot Password?
+                          </button>
+                        </div>
                       </div>
-                      <div className="text-right mt-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setToast("Contact your workspace admin or support@makerscorner.ai to reset your password.")
-                          }}
-                          className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
-                        >
-                          Forgot Password?
-                        </button>
-                      </div>
-                    </div>
+                    )}
 
                     {loginError && (
                       <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
@@ -1572,13 +1879,43 @@ export function PublicHomePage() {
                       </div>
                     )}
 
-                    <div className="pt-2">
+                    <div className="pt-2 space-y-2.5">
                       <button
                         type="submit"
-                        disabled={loggingIn}
+                        disabled={loggingIn || otpSending}
                         className="w-full py-3 rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition cursor-pointer"
                       >
-                        {loggingIn ? "Signing in..." : "Login"}
+                        {loginMode === "reset"
+                          ? resetSentMsg
+                            ? loggingIn
+                              ? "Resetting password..."
+                              : "Reset Password"
+                            : otpSending
+                              ? "Sending code..."
+                              : "Send Reset Code"
+                          : loginMode === "otp"
+                          ? otpSentMsg
+                            ? loggingIn
+                              ? "Verifying..."
+                              : "Verify & Login"
+                            : otpSending
+                              ? "Sending OTP..."
+                              : "Send Login OTP"
+                          : loggingIn
+                            ? "Signing in..."
+                            : "Login"}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginError(
+                            "Google Sign-In is not yet enabled for this deployment. Use Email OTP or Password login.",
+                          )
+                        }}
+                        className="w-full py-2.5 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                      >
+                        <GoogleIcon /> Continue with Google
                       </button>
                     </div>
                   </form>
@@ -1597,8 +1934,10 @@ export function PublicHomePage() {
                           <button
                             key={acct.email}
                             type="button"
-                            disabled={loggingIn}
+                            disabled={loggingIn || otpSending}
                             onClick={() => {
+                              setOtpSentMsg("")
+                              setOtpCode("")
                               setLoginEmail(acct.email)
                               setLoginPassword("Demo@1234")
                               void performLogin(acct.email, "Demo@1234")

@@ -83,35 +83,45 @@ export function InterviewFeedbackModal({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    submitFeedback({
-      interviewId: interview.id,
-      reviewerName:
-        portal === "candidate"
-          ? interview.candidateName
-          : user?.fullName?.trim() ||
-            (portal === "admin" ? "Platform Admin" : "Recruiter"),
-      reviewerRole:
-        portal === "candidate"
-          ? "Candidate"
-          : portal === "admin"
-            ? "Admin"
-            : "Employer",
-      ratings: {
-        technical,
-        problemSolving,
-        communication,
-        cultureFit,
+    setSubmittedNotice(false)
+    submitFeedback(
+      {
+        interviewId: interview.id,
+        reviewerName:
+          portal === "candidate"
+            ? interview.candidateName
+            : user?.fullName?.trim() ||
+              (portal === "admin" ? "Platform Admin" : "Recruiter"),
+        reviewerRole:
+          portal === "candidate"
+            ? "Candidate"
+            : portal === "admin"
+              ? "Admin"
+              : "Employer",
+        ratings: {
+          technical,
+          problemSolving,
+          communication,
+          cultureFit,
+        },
+        recommendation,
+        strengths: strengths.trim() || "—",
+        concerns: concerns.trim() || "—",
+        summary: summary.trim() || "—",
+        sharedWithCandidate: portal === "candidate" ? true : sharedWithCandidate,
       },
-      recommendation,
-      strengths: strengths.trim() || "—",
-      concerns: concerns.trim() || "—",
-      summary: summary.trim() || "—",
-      sharedWithCandidate: portal === "candidate" ? true : sharedWithCandidate,
-    })
-    setStrengths("")
-    setConcerns("")
-    setSummary("")
-    setSubmittedNotice(true)
+      (ok, err) => {
+        if (!ok) {
+          setSubmittedNotice(false)
+          window.alert(err || "Unable to submit feedback.")
+          return
+        }
+        setStrengths("")
+        setConcerns("")
+        setSummary("")
+        setSubmittedNotice(true)
+      },
+    )
   }
 
   const renderStars = (label: string, val: number, setter: (n: number) => void) => (

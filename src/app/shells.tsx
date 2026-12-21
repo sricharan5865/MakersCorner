@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 import { AppShell as Shell } from "../components/layout/AppShell"
+import { ProfileCompletionNudge } from "../components/ProfileCompletionNudge"
 import { adminNav, candidateNav, employerNav } from "../components/layout/nav"
 
 export default function AppShell({
@@ -26,6 +27,7 @@ export default function AppShell({
             : adminNav
       }
     >
+      {portal === "candidate" && <ProfileCompletionNudge />}
       {children}
     </Shell>
   )

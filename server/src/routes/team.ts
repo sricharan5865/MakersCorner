@@ -293,6 +293,18 @@ router.patch(
       const updated = await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
 
+        if (!parsed.data.isActive && target.isActive && target.role === "COMPANY_ADMIN") {
+          const activeAdmins = await tx.user.count({
+            where: { organizationId: targetOrgId, role: "COMPANY_ADMIN", isActive: true },
+          });
+          if (activeAdmins <= 1) {
+            throw Object.assign(
+              new Error("Cannot deactivate the last active Company Admin"),
+              { statusCode: 400 },
+            );
+          }
+        }
+
         // Reactivating a member used to bypass the seat limit (#37).
         if (parsed.data.isActive && !target.isActive) {
           const [org, activeCount] = await Promise.all([
@@ -482,24 +494,25 @@ router.delete(
 
       const targetOrgId = target.organizationId;
 
-      if (target.role === "COMPANY_ADMIN" && target.isActive) {
-        const activeAdmins = await prisma.user.count({
-          where: {
-            organizationId: targetOrgId,
-            role: "COMPANY_ADMIN",
-            isActive: true,
-          },
-        });
-        if (activeAdmins <= 1) {
-          res.status(400).json({
-            error: "Cannot remove the last active Company Admin in this organization.",
-          });
-          return;
-        }
-      }
-
       await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
+
+        // Re-check last active Company Admin inside the lock to avoid TOCTOU races (#62).
+        if (target.role === "COMPANY_ADMIN" && target.isActive) {
+          const activeAdmins = await tx.user.count({
+            where: {
+              organizationId: targetOrgId,
+              role: "COMPANY_ADMIN",
+              isActive: true,
+            },
+          });
+          if (activeAdmins <= 1) {
+            throw Object.assign(
+              new Error("Cannot remove the last active Company Admin in this organization."),
+              { statusCode: 400 },
+            );
+          }
+        }
 
         await tx.user.delete({ where: { id: memberId } });
 

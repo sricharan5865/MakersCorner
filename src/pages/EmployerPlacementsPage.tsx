@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { getToken } from "../lib/authToken"
+import { EmployerHiringPlanner } from "../components/EmployerHiringPlanner"
 import {
   Award,
   BarChart3,
@@ -63,6 +64,24 @@ function parseNumber(val: unknown): number | null {
     return Number.isFinite(num) ? num : null
   }
   return null
+}
+
+// Server CTC values are display strings such as "₹12,00,000" or "12 LPA";
+// parseNumber alone treats the rupee amount as already-in-lakhs.
+function parseCtcToLakhs(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return val >= 10000 ? val / 100000 : val
+  }
+  if (typeof val !== "string") return null
+  const match = val.replace(/,/g, "").trim().match(/(\d+(?:\.\d+)?)\s*(lpa|lac|lakh|l|cr|crore|k)?/i)
+  if (!match) return null
+  const value = Number.parseFloat(match[1])
+  if (!Number.isFinite(value) || value <= 0) return null
+  const unit = (match[2] || "").toLowerCase()
+  if (unit === "cr" || unit === "crore") return value * 100
+  if (unit === "k") return value / 100
+  if (unit.startsWith("l")) return value
+  return value >= 10000 ? value / 100000 : value
 }
 
 function formatLakhs(lakhs: number | null, fallback = "—"): string {
@@ -129,23 +148,23 @@ export function EmployerPlacementsPage() {
   const [refreshTick, setRefreshTick] = useState(0)
 
   useEffect(() => {
+    // Cookie (`tn_session`) sessions have no in-memory token after a hard
+    // reload; fetch with credentials instead of bailing out.
     const token = getToken()
-    if (!token) {
-      setLoading(false)
-      return
-    }
     let active = true
     setLoading(true)
     setError("")
 
-    const headers = { Authorization: `Bearer ${token}` }
+    const headers: Record<string, string> = token
+      ? { Authorization: `Bearer ${token}` }
+      : {}
 
     Promise.all([
-      fetch("/api/placements", { headers }).then(async (res) => {
+      fetch("/api/placements", { headers, credentials: "include" }).then(async (res) => {
         if (!res.ok) throw new Error(`Placements request failed (${res.status})`)
         return res.json()
       }),
-      fetch("/api/placements/analytics", { headers })
+      fetch("/api/placements/analytics", { headers, credentials: "include" })
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null),
     ])
@@ -165,10 +184,10 @@ export function EmployerPlacementsPage() {
           const jobObj = item.job as Record<string, unknown> | undefined
           const orgObj = item.organization as Record<string, unknown> | undefined
 
-          const prevCtc = parseNumber(
+          const prevCtc = parseCtcToLakhs(
             item.previousCtcLakhs ?? item.previousCtc ?? item.previousCTC ?? item.currentCtc,
           )
-          const offeredCtc = parseNumber(
+          const offeredCtc = parseCtcToLakhs(
             item.offeredCtcLakhs ??
               item.offeredCtc ??
               item.offeredCTC ??
@@ -193,9 +212,12 @@ export function EmployerPlacementsPage() {
             candidateName: String(
               item.candidateName || item.name || candidateObj?.name || "Placed Candidate",
             ),
-            roleTitle: String(item.roleTitle || item.role || jobObj?.title || "Role"),
-            department: String(item.department || jobObj?.department || "Engineering"),
-            source: String(item.source || item.sourcingChannel || "Direct"),
+            roleTitle: String(
+              item.roleTitle || item.jobTitle || item.role || jobObj?.title || "Role",
+            ),
+            department: String(item.department || jobObj?.department || "General"),
+            // The API has no sourcing channel; do not invent one (#72).
+            source: String(item.source || item.sourcingChannel || "—"),
             previousCtcLakhs: prevCtc,
             offeredCtcLakhs: offeredCtc,
             offeredCtcDisplay: offeredDisplay,
@@ -204,7 +226,7 @@ export function EmployerPlacementsPage() {
             joiningDate: formatDate(
               (item.joiningDate || item.joinedAt || item.createdAt) as string | undefined,
             ),
-            status: String(item.status || "Joined"),
+            status: String(item.stage || item.status || "Hired"),
             recruiter: String(item.recruiter || item.recruiterName || orgObj?.name || "Hiring Team"),
           }
         })
@@ -430,6 +452,11 @@ export function EmployerPlacementsPage() {
           {error}
         </Card>
       )}
+
+      <details className="space-y-3">
+        <summary className="cursor-pointer font-semibold">Hiring feasibility and cost planner</summary>
+        <EmployerHiringPlanner />
+      </details>
 
       {/* KPI Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">

@@ -15,6 +15,7 @@ import {
 } from "lucide-react"
 import { Badge, Button, Card, Input, Select } from "../components/ui"
 import { useAuth } from "../context/AuthContext"
+import { ScreeningQuestions, useScreeningAnswers } from "../components/ScreeningQuestions"
 
 export interface CustomFieldDef {
   id?: string
@@ -41,6 +42,7 @@ interface PublicJobDetail {
   description?: string
   skills?: string[]
   customFieldsJson?: unknown
+  screeningQuestions?: string[]
   organization?: { id: string; name: string; industry?: string }
   organizationName?: string
 }
@@ -122,6 +124,7 @@ export function PublicApplyPage() {
   const { user } = useAuth()
 
   const [job, setJob] = useState<PublicJobDetail | null>(null)
+  const screening = useScreeningAnswers(jobId, job?.screeningQuestions)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState("")
 
@@ -282,6 +285,7 @@ export function PublicApplyPage() {
     e.preventDefault()
     if (!job) return
     setSubmitError("")
+    if (!screening.complete) { setSubmitError("Answer each role-specific question before applying."); return }
 
     if (!fullName.trim() || !email.trim()) {
       setSubmitError("Full name and email address are required.")
@@ -323,6 +327,7 @@ export function PublicApplyPage() {
           skills,
           coverNote: coverNote.trim() || undefined,
           formAnswersJson: customAnswers,
+          screeningAnswers: screening.answers,
           referralCode: referralCode.trim() || undefined,
         }),
       })
@@ -584,6 +589,7 @@ export function PublicApplyPage() {
                   </label>
                 </div>
 
+                <ScreeningQuestions screening={screening} />
                 {customFields.length > 0 && (
                   <div className="space-y-4 pt-2 border-t border-slate-100">
                     <div>

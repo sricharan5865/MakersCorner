@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate, useParams, useSearchParams } from "react-router"
+import { matchesSearchQuery } from "../lib/searchTerms"
 import {
   Area,
   AreaChart,
@@ -47,6 +48,8 @@ import {
 import { useAuth } from "../context/AuthContext"
 import { useAppState } from "../context/AppStateContext"
 import { getToken } from "../lib/authToken"
+import { ApplicationCheckIn } from "../components/ApplicationCheckIn"
+import { ApplicationAnswers } from "../components/ApplicationAnswers"
 import {
   useInterviewCalendar,
   type InterviewEvent,
@@ -306,17 +309,22 @@ export function EmployerDashboard() {
         </Card>
         <Card className="home-side-card">
           <span className="eyebrow">Suggestion</span>
-          <h3>3 roles have been open for 30+ days</h3>
+          <h3>
+            {openJobs === 0
+              ? "No active job requisitions yet"
+              : `${openJobs} active ${openJobs === 1 ? "role" : "roles"} open`}
+          </h3>
           <p>
-            Widening the location to Remote India could add about 47 qualified
-            candidates.
+            {openJobs === 0
+              ? "Create your first job posting to start receiving AI-matched candidates."
+              : "Review pipeline progress or adjust location filters to widen candidate reach."}
           </p>
           <button
             type="button"
             className="home-link"
-            onClick={() => navigate("/employer/jobs")}
+            onClick={() => navigate(openJobs === 0 ? "/employer/jobs/new" : "/employer/jobs")}
           >
-            Review roles
+            {openJobs === 0 ? "Post a job" : "Review roles"}
           </button>
         </Card>
       </aside>
@@ -326,7 +334,7 @@ export function EmployerDashboard() {
 
 export function JobsPage() {
   const { user } = useAuth()
-  const { jobsList, candidatesList, updateCandidateStage } = useAppState()
+  const { jobsList, applicationsList, updateApplicationStage } = useAppState()
   const [query, setQuery] = useState("")
   const [toast, setToast] = useState("")
   const navigate = useNavigate()
@@ -339,11 +347,14 @@ export function JobsPage() {
   const [categoryFilter, setCategoryFilter] = useState("All Categories")
   const [postedByFilter, setPostedByFilter] = useState("All Recruiters")
   const [showCount, setShowCount] = useState("60")
+  const [jobPage, setJobPage] = useState(1)
   const [sortByDate, setSortByDate] = useState("Posted/sent date")
 
   // Candidate Response Management filters
+  const [responseJobId, setResponseJobId] = useState<string | null>(null)
+  const [responseSearch, setResponseSearch] = useState("")
   const [responseTab, setResponseTab] = useState<"all" | "shortlisted" | "maybe" | "rejected">("all")
-  const [responseFilter, setResponseFilter] = useState<"all" | "new" | "not_viewed" | "action_pending">("all")
+  const [responseFilter, setResponseFilter] = useState<"all" | "new" | "action_pending">("all")
   const [selectedResponseIds, setSelectedResponseIds] = useState<string[]>([])
   const [contactCandidateModal, setContactCandidateModal] = useState<any | null>(null)
   const [contactChannel, setContactChannel] = useState<"whatsapp" | "email">("whatsapp")
@@ -370,60 +381,33 @@ export function JobsPage() {
     postedBy: "Me",
     age: j.age,
     salary: j.salary,
+    skills: j.skills || [],
   }))
 
-  // Candidate Responses derived from live candidate pool (#114)
-  const [candidateResponses, setCandidateResponses] = useState<
-    Array<{
-      id: string
-      candidateName: string
-      jobTitle: string
-      appliedDate: string
-      exp: string
-      ctc: string
-      status: string
-      viewStatus: string
-      match: number
-      notice: string
-      resume: string
-      location: string
-    }>
-  >([])
-
-  useEffect(() => {
-    setCandidateResponses(
-      candidatesList.map((c) => {
-        const stage = c.stage || "Applied"
-        const viewStatus =
-          stage === "Applied"
-            ? c.notes.length === 0
-              ? "Not viewed"
-              : "New"
-            : stage === "Under review" || stage === "Assessment" || stage === "Interview"
-              ? "Action pending"
-              : "Active"
-        return {
-          id: c.id,
-          candidateName: c.name,
-          jobTitle: c.role,
-          appliedDate: "Recent",
-          exp: c.exp,
-          ctc: `${c.currentCtc || "—"} → ${c.expectedCtc || "—"}`,
-          status: stage,
-          viewStatus,
-          match: c.match,
-          notice: c.notice,
-          resume: c.resumeFile || "Resume.pdf",
-          location: c.city,
-        }
-      }),
-    )
-  }, [candidatesList])
+  // Each response represents a job application, including multiple roles for one candidate.
+  const candidateResponses = useMemo(() => applicationsList
+    .filter((app) => Boolean(app.candidateId))
+    .map((app) => ({
+      id: app.id,
+      jobId: app.jobId,
+      candidateId: app.candidateId!,
+      candidateName: app.candidateName || "Candidate",
+      jobTitle: app.jobTitle,
+      appliedDate: app.appliedDate || "Recent",
+      exp: app.candidateExperience || "",
+      ctc: `${app.candidateCurrentCtc || "—"} → ${app.candidateExpectedCtc || "—"}`,
+      status: app.stage === "Offer" ? "Offer Released" : app.stage,
+      viewStatus: app.stage === "Applied" ? "New" : ["Under review", "Assessment", "Interview"].includes(app.stage) ? "Action pending" : "Active",
+      match: app.matchScore ?? 0,
+      notice: app.candidateNotice || "",
+      resume: app.resumeUsed || "No resume attached",
+      location: app.candidateCity || "",
+    })), [applicationsList])
 
   // Filtered jobs
-  const shownJobs = allJobsList
+  const filteredJobs = allJobsList
     .filter((job) => {
-      if (query && !job.title.toLowerCase().includes(query.toLowerCase()) && !job.department.toLowerCase().includes(query.toLowerCase())) {
+      if (query && !matchesSearchQuery(query, [job.title, job.department, job.location, job.category, ...job.skills])) {
         return false
       }
       if (jobStatusTab === "active" && job.status !== "Active") return false
@@ -434,29 +418,36 @@ export function JobsPage() {
       if (postedByFilter === "Me" && job.postedBy !== "Me") return false
       return true
     })
-    .sort((a, b) => (sortByDate === "Applicants (high to low)" ? b.applicants - a.applicants : 0))
-    .slice(0, Number(showCount) || 60)
+    .sort((a, b) => {
+      if (sortByDate === "Applicant count") return b.applicants - a.applicants
+      if (sortByDate === "Job Title") return a.title.localeCompare(b.title)
+      return 0
+    })
+  const jobPageSize = Math.max(1, Number(showCount) || 60)
+  const totalJobPages = Math.max(1, Math.ceil(filteredJobs.length / jobPageSize))
+  const safeJobPage = Math.min(jobPage, totalJobPages)
+  const shownJobs = filteredJobs.slice((safeJobPage - 1) * jobPageSize, safeJobPage * jobPageSize)
+  const responseJobTitle = responseJobId
+    ? allJobsList.find((j) => j.id === responseJobId)?.title ?? null
+    : null
 
   // Filtered responses
   const shownResponses = candidateResponses.filter((resp) => {
-    if (query && !resp.candidateName.toLowerCase().includes(query.toLowerCase()) && !resp.jobTitle.toLowerCase().includes(query.toLowerCase())) {
+    if (responseJobId && resp.jobId !== responseJobId) return false
+    const activeRespQuery = responseSearch.trim() || query
+    if (activeRespQuery && !matchesSearchQuery(activeRespQuery, [resp.candidateName, resp.jobTitle, resp.location, resp.status])) {
       return false
     }
     if (responseTab === "shortlisted" && resp.status !== "Shortlisted") return false
     if (responseTab === "maybe" && resp.status !== "Under review" && resp.status !== "Assessment") return false
     if (responseTab === "rejected" && resp.status !== "Rejected") return false
-    if (responseFilter === "new" && resp.viewStatus !== "New" && resp.viewStatus !== "Not viewed") return false
-    if (responseFilter === "not_viewed" && resp.viewStatus !== "Not viewed") return false
+    if (responseFilter === "new" && resp.viewStatus !== "New") return false
     if (responseFilter === "action_pending" && resp.viewStatus !== "Action pending") return false
     return true
   })
 
-  const updateCandidateStatus = (respId: string, newStatus: string) => {
-    setCandidateResponses(
-      candidateResponses.map((r) => (r.id === respId ? { ...r, status: newStatus } : r)),
-    )
-    updateCandidateStage(respId, newStatus)
-    setToast(`Updated candidate status to: ${newStatus}`)
+  const updateCandidateStatus = async (respId: string, newStatus: string) => {
+    if (await updateApplicationStage(respId, newStatus)) setToast(`Updated application status to: ${newStatus}`)
   }
 
   const toggleSelectResponse = (id: string) => {
@@ -465,21 +456,17 @@ export function JobsPage() {
     )
   }
 
-  const handleBulkStatus = (bulkStatus: string) => {
+  const handleBulkStatus = async (bulkStatus: string) => {
     if (selectedResponseIds.length === 0) return
-    setCandidateResponses(
-      candidateResponses.map((r) =>
-        selectedResponseIds.includes(r.id) ? { ...r, status: bulkStatus } : r,
-      ),
-    )
-    setToast(`Updated ${selectedResponseIds.length} candidate responses to "${bulkStatus}"`)
+    const results = await Promise.all(selectedResponseIds.map((id) => updateApplicationStage(id, bulkStatus)))
+    setToast(`Updated ${results.filter(Boolean).length} of ${results.length} applications to "${bulkStatus}"`)
     setSelectedResponseIds([])
   }
 
   const handleBulkNvite = async () => {
     if (selectedResponseIds.length === 0 || bulkNviteSending) return
     const targets = candidateResponses.filter(
-      (r) => selectedResponseIds.includes(r.id) && !r.id.startsWith("cand-"),
+      (r) => selectedResponseIds.includes(r.id) && !r.id.startsWith("app-"),
     )
     if (targets.length === 0) {
       setToast("Select saved server candidates to dispatch NVites.")
@@ -498,7 +485,7 @@ export function JobsPage() {
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({
-            candidateId: target.id,
+            candidateId: target.candidateId,
             subject: `NVite: ${target.jobTitle} at ${user?.organizationName || "our team"}`,
             body: `Hi ${target.candidateName}, we reviewed your profile for ${target.jobTitle} and would like to invite you to the next step.`,
             channel: "ALL",
@@ -512,7 +499,7 @@ export function JobsPage() {
     }
     setBulkNviteSending(false)
     setSelectedResponseIds([])
-    setToast(`Dispatched ${sent} of ${targets.length} NVite invitation(s).`)
+    setToast(`Sent ${sent} of ${targets.length} candidate invitation(s).`)
   }
 
   const openContactModal = (resp: any) => {
@@ -526,7 +513,7 @@ export function JobsPage() {
     if (!contactCandidateModal || contactSending) return
     const body = contactMessageText.trim()
     if (!body) return
-    if (String(contactCandidateModal.id).startsWith("cand-")) {
+    if (String(contactCandidateModal.id).startsWith("app-")) {
       setToast("Cannot message unsaved local candidate.")
       return
     }
@@ -541,7 +528,7 @@ export function JobsPage() {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          candidateId: contactCandidateModal.id,
+          candidateId: contactCandidateModal.candidateId,
           subject: `Update regarding ${contactCandidateModal.jobTitle}`,
           body,
           channel: contactChannel === "whatsapp" ? "WHATSAPP" : "EMAIL",
@@ -567,8 +554,8 @@ export function JobsPage() {
     <>
       <PageHeader
         eyebrow="Recruitment Operating System"
-        title="Manage Jobs & Responses"
-        description="Oversee open job requisitions, track candidate responses, and manage outreach conversions."
+        title="Jobs & Applicants"
+        description="Manage open job requisitions, review inbound applicants, and send candidate invitations."
         actions={
           <div className="flex items-center gap-2">
             <Button
@@ -740,7 +727,10 @@ export function JobsPage() {
               <div
                 className="table-row hover:bg-blue-50/30 transition cursor-pointer"
                 key={job.id}
-                onClick={() => setToast(`Viewing responses for ${job.title}`)}
+                onClick={() => {
+                  setResponseJobId(job.id)
+                  setMainView("responses")
+                }}
               >
                 <div className="job-title-cell">
                   <span className="job-icon">
@@ -802,8 +792,8 @@ export function JobsPage() {
                     variant="secondary"
                     className="text-xs h-7 px-2"
                     onClick={() => {
+                      setResponseJobId(job.id)
                       setMainView("responses")
-                      setToast(`Filtered responses for ${job.title}`)
                     }}
                   >
                     View Responses
@@ -814,11 +804,31 @@ export function JobsPage() {
           </div>
 
           <div className="table-footer">
-            <span>Showing {shownJobs.length} of {allJobsList.length} jobs</span>
+            <span>
+              Showing {shownJobs.length} of {filteredJobs.length} jobs (page {safeJobPage} of {totalJobPages})
+            </span>
             <div className="flex items-center gap-1 text-xs">
-              <Button variant="secondary" className="h-7" aria-label="Previous page"><ChevronLeft size={14} /></Button>
-              <Button variant="secondary" className="h-7">1</Button>
-              <Button variant="secondary" className="h-7" aria-label="Next page"><ChevronRight size={14} /></Button>
+              <Button
+                variant="secondary"
+                className="h-7"
+                aria-label="Previous page"
+                disabled={safeJobPage <= 1}
+                onClick={() => setJobPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronLeft size={14} />
+              </Button>
+              <Button variant="secondary" className="h-7" aria-current="page">
+                {safeJobPage}
+              </Button>
+              <Button
+                variant="secondary"
+                className="h-7"
+                aria-label="Next page"
+                disabled={safeJobPage >= totalJobPages}
+                onClick={() => setJobPage((p) => Math.min(totalJobPages, p + 1))}
+              >
+                <ChevronRight size={14} />
+              </Button>
             </div>
           </div>
         </Card>
@@ -828,6 +838,19 @@ export function JobsPage() {
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-gray-100 pb-3">
             <div>
               <h3 className="font-extrabold text-gray-900 text-base">Candidate Response Management Inbox</h3>
+              {responseJobTitle && (
+                <div className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-blue-50 border border-blue-200 px-2.5 py-0.5 text-xs font-semibold text-blue-700">
+                  <span>Job: {responseJobTitle}</span>
+                  <button
+                    type="button"
+                    aria-label="Clear job filter"
+                    onClick={() => setResponseJobId(null)}
+                    className="hover:text-blue-900 cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
               <p className="text-xs text-gray-500">Screen, shortlist, and dispatch NVite follow-ups to inbound applicants.</p>
             </div>
 
@@ -890,7 +913,16 @@ export function JobsPage() {
             </div>
 
             {/* Response Sub-filters */}
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div className="w-52">
+                <Input
+                  value={responseSearch}
+                  onChange={(e) => setResponseSearch(e.target.value)}
+                  placeholder="Search responses..."
+                  aria-label="Search candidate responses"
+                  className="h-8 text-xs bg-white"
+                />
+              </div>
               <span className="text-gray-500 font-semibold">Response filter:</span>
               <Select
                 value={responseFilter}
@@ -899,7 +931,6 @@ export function JobsPage() {
               >
                 <option value="all">All</option>
                 <option value="new">New responses</option>
-                <option value="not_viewed">Not viewed</option>
                 <option value="action_pending">Action pending</option>
               </Select>
             </div>
@@ -1079,9 +1110,10 @@ export function CreateJobPage() {
   const [location, setLocation] = useState("Bengaluru, Karnataka")
   const [minSalary, setMinSalary] = useState("")
   const [maxSalary, setMaxSalary] = useState("")
+  const [openings, setOpenings] = useState(1)
   const [description, setDescription] = useState("")
   const [requiredSkills, setRequiredSkills] = useState("")
-  const [experienceRange, setExperienceRange] = useState(jobTypeParam === "internship" ? "0–1 years" : "3–6 years")
+  const [experienceRange, setExperienceRange] = useState(jobTypeParam === "internship" ? "0–1 years" : "2–4 years")
   const [screeningQ1, setScreeningQ1] = useState("")
   const [screeningQ2, setScreeningQ2] = useState("")
   const [autoShortlistThreshold, setAutoShortlistThreshold] = useState(80)
@@ -1200,7 +1232,7 @@ export function CreateJobPage() {
     setLocation("Bengaluru, Karnataka")
     setMinSalary("")
     setMaxSalary("")
-    setExperienceRange(jobTypeParam === "internship" ? "0–1 years" : "3–6 years")
+    setExperienceRange(jobTypeParam === "internship" ? "0–1 years" : "2–4 years")
     setDescription("")
     setRequiredSkills("")
     setScreeningQ1("")
@@ -1440,7 +1472,6 @@ export function CreateJobPage() {
       setFormError("Maximum salary must be greater than or equal to minimum salary.")
       return
     }
-    const cityShort = location.split(",")[0].trim() || "Bengaluru"
     const formatSal = (val: string) => {
       if (/l|\/mo/i.test(val)) return val
       const num = Number(val.replace(/[^\d.]/g, ""))
@@ -1452,12 +1483,14 @@ export function CreateJobPage() {
       title: title.trim(),
       company: user?.organizationName?.trim() || "Your organization",
       department,
-      location: `${cityShort} · ${workplaceType}`,
+      location: location.trim(),
       status: asDraft ? "Draft" : "Active",
       salary: `${formatSal(minSalary)}–${formatSal(maxSalary)}`,
       type: (jobTypeParam as "hot" | "smb" | "internship") || "standard",
-      workMode: `${workplaceType} · ${employmentType}`,
+      workMode: workplaceType,
+      employmentType,
       experience: experienceRange,
+      openings: Math.max(1, Number(openings) || 1),
       skills: requiredSkills.split(",").map((s) => s.trim()).filter(Boolean),
       description,
       hiringManager,
@@ -1641,6 +1674,16 @@ export function CreateJobPage() {
                 <label>
                   Maximum salary
                   <Input value={maxSalary} onChange={(e) => setMaxSalary(e.target.value)} />
+                </label>
+                <label>
+                  Number of openings
+                  <Input
+                    type="number"
+                    min={1}
+                    max={500}
+                    value={String(openings)}
+                    onChange={(e) => setOpenings(Math.max(1, Math.min(500, Number(e.target.value) || 1)))}
+                  />
                 </label>
                 <div className="span-2">
                   <label htmlFor="job-description" className="block text-xs font-semibold mb-1">
@@ -1981,9 +2024,7 @@ export function CandidatesPage() {
 
   const shown = candidatesList
     .filter((c) => {
-      const qMatch = `${c.name} ${c.role} ${c.skills.join(" ")}`
-        .toLowerCase()
-        .includes(query.toLowerCase())
+      const qMatch = matchesSearchQuery(query, [c.name, c.role, ...c.skills])
       const lMatch = locFilter === "All locations" || c.city === locFilter
       const sMatch = stageFilter === "All stages" || c.stage === stageFilter
       const fMatch =
@@ -2232,9 +2273,14 @@ export function CandidatesPage() {
 
 export function CandidateProfilePage() {
   const { id } = useParams()
-  const { token } = useAuth()
-  const { candidatesList, updateCandidateStage, addCandidateNote } = useAppState()
+  const { token, user } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const { candidatesList, applicationsList, updateApplicationStage, addApplicationNote } = useAppState()
   const c = candidatesList.find((item) => item.id === id)
+  const candidateApplications = applicationsList.filter((app) => app.candidateId === id)
+  const requestedApplicationId = searchParams.get("applicationId") || c?.applicationId || ""
+  const selectedApplication = candidateApplications.find((app) => app.id === requestedApplicationId)
+  const currentStage = selectedApplication?.rawStage || c?.stage || ""
   const navigate = useNavigate()
   const [noteInput, setNoteInput] = useState("")
   const [resumeOpen, setResumeOpen] = useState(false)
@@ -2249,13 +2295,15 @@ export function CandidateProfilePage() {
   const [rescoreError, setRescoreError] = useState("")
 
   useEffect(() => {
-    if (!token || !c || c.id.startsWith("cand-")) {
+    if (!user || !c || c.id.startsWith("cand-")) {
       setLinkedApp(null)
       return
     }
     let active = true
-    void fetch("/api/applications", {
-      headers: { Authorization: `Bearer ${token}` },
+    setLinkedApp(null)
+    void fetch(`/api/applications?candidateId=${encodeURIComponent(c.id)}&applicationId=${encodeURIComponent(requestedApplicationId)}`, {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: {
@@ -2269,7 +2317,7 @@ export function CandidateProfilePage() {
         }>
       } | null) => {
         if (!active || !data?.applications) return
-        const found = data.applications.find((app) => app.candidateId === c.id)
+        const found = data.applications.find((app) => app.candidateId === c.id && app.id === requestedApplicationId)
         if (found) {
           setLinkedApp({
             id: found.id,
@@ -2286,10 +2334,10 @@ export function CandidateProfilePage() {
     return () => {
       active = false
     }
-  }, [token, c])
+  }, [token, user?.id, c?.id, requestedApplicationId])
 
   const handleRescore = async () => {
-    if (!token || !linkedApp) {
+    if (!linkedApp) {
       setRescoreError("No active job application linked to this candidate for re-scoring.")
       return
     }
@@ -2298,7 +2346,8 @@ export function CandidateProfilePage() {
     try {
       const res = await fetch(`/api/applications/${encodeURIComponent(linkedApp.id)}/rescore`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
       const data = (await res.json().catch(() => ({}))) as {
         application?: {
@@ -2367,14 +2416,24 @@ export function CandidateProfilePage() {
         >
           <ArrowLeft /> Back to candidates
         </Button>
-        <span>Current Stage: {c.stage}</span>
+        <span>Current Stage: {currentStage}</span>
       </div>
+      {!!candidateApplications.length && <Card className="p-4 mb-4">
+        <label className="text-xs font-semibold block mb-1" htmlFor="profile-application">Job application</label>
+        <Select id="profile-application" value={selectedApplication?.id || ""} onChange={(event) => {
+          setSearchParams({ applicationId: event.target.value })
+          setNoteInput("")
+        }}>
+          {!selectedApplication && <option value="">Select an application</option>}
+          {candidateApplications.map((app) => <option key={app.id} value={app.id}>{app.jobTitle} · {app.appliedDate}</option>)}
+        </Select>
+      </Card>}
       <Card className="profile-hero">
         <Avatar name={c.name} size="lg" />
         <div className="profile-info">
           <div>
             <h1>{c.name}</h1>
-            <Badge tone={c.stage === "Shortlisted" ? "green" : "blue"}>{c.stage}</Badge>
+            <Badge tone={currentStage === "Shortlisted" ? "green" : "blue"}>{currentStage}</Badge>
           </div>
           <p>
             {c.role} · {c.exp}
@@ -2392,15 +2451,11 @@ export function CandidateProfilePage() {
             <MessageCircle /> Message
           </Button>
           <Button
-            onClick={() =>
-              updateCandidateStage(
-                c.id,
-                c.stage === "Shortlisted" ? "Screening" : "Shortlisted",
-              )
-            }
-            variant={c.stage === "Shortlisted" ? "secondary" : "primary"}
+            disabled={!selectedApplication}
+            onClick={() => selectedApplication && void updateApplicationStage(selectedApplication.id, currentStage === "Shortlisted" ? "Under review" : "Shortlisted")}
+            variant={currentStage === "Shortlisted" ? "secondary" : "primary"}
           >
-            <UserCheck /> {c.stage === "Shortlisted" ? "Shortlisted (Undo)" : "Shortlist"}
+            <UserCheck /> {currentStage === "Shortlisted" ? "Shortlisted (Undo)" : "Shortlist"}
           </Button>
           <Button variant="ghost" aria-label="More actions">
             <MoreHorizontal />
@@ -2442,7 +2497,7 @@ export function CandidateProfilePage() {
           <Card>
             <h2>Recruiter Notes</h2>
             <div className="space-y-2 mb-3">
-              {c.notes.map((n, idx) => (
+              {(selectedApplication?.notes || []).map((n, idx) => (
                 <p key={idx} className="text-xs p-2.5 rounded-lg bg-gray-50 border border-gray-200">{n}</p>
               ))}
             </div>
@@ -2453,15 +2508,17 @@ export function CandidateProfilePage() {
                 onChange={(e) => setNoteInput(e.target.value)}
               />
               <Button
-                onClick={() => {
-                  addCandidateNote(c.id, noteInput)
-                  setNoteInput("")
+                disabled={!selectedApplication || !noteInput.trim()}
+                onClick={async () => {
+                  if (selectedApplication && await addApplicationNote(c.id, selectedApplication.id, noteInput)) setNoteInput("")
                 }}
               >
                 Save note
               </Button>
             </div>
           </Card>
+          {selectedApplication && <ApplicationCheckIn key={selectedApplication.id} applicationId={selectedApplication.id} mode="employer" />}
+          {selectedApplication && <ApplicationAnswers applicationId={selectedApplication.id} />}
           <CandidateQAPanel candidateId={c.id} />
         </div>
         <aside className="profile-side">
@@ -2690,7 +2747,7 @@ export function MatchingPage() {
           <div className="review-actions">
             <Button
               variant="secondary"
-              onClick={() => updateCandidateStage(selected.id, "Archived")}
+              onClick={() => updateCandidateStage(selected.id, "Rejected")}
             >
               Not a fit
             </Button>
@@ -2712,6 +2769,7 @@ export function MatchingPage() {
 
 export interface PipelineCandidateItem {
   id: string
+  candidateId: string
   name: string
   role: string
   city: string
@@ -2722,59 +2780,89 @@ export interface PipelineCandidateItem {
   stage: string
   daysInStage: number
   slaRisk?: boolean
-  scorecardAvg?: string
 }
 
-const initial14StageColumns: { name: string; stageId: string; tone: "blue" | "purple" | "green" | "amber" | "neutral" | "red"; items: PipelineCandidateItem[] }[] = [
-  { name: "1. Applied", stageId: "applied", tone: "blue", items: [] },
-  { name: "2. AI Screening", stageId: "ai_screening", tone: "purple", items: [] },
-  { name: "3. Recruiter Screening", stageId: "recruiter_screening", tone: "blue", items: [] },
-  { name: "4. Shortlisted", stageId: "shortlisted", tone: "purple", items: [] },
-  { name: "5. Assessment", stageId: "assessment", tone: "amber", items: [] },
-  { name: "6. Interview Scheduled", stageId: "interview_scheduled", tone: "blue", items: [] },
-  { name: "7. Interview Completed", stageId: "interview_completed", tone: "purple", items: [] },
-  { name: "8. Selected", stageId: "selected", tone: "green", items: [] },
-  { name: "9. Offer Released", stageId: "offer_released", tone: "green", items: [] },
-  { name: "10. Offer Accepted", stageId: "offer_accepted", tone: "green", items: [] },
-  { name: "11. Joined", stageId: "joined", tone: "green", items: [] },
-  { name: "12. Rejected", stageId: "rejected", tone: "red", items: [] },
-  { name: "13. Withdrawn", stageId: "withdrawn", tone: "neutral", items: [] },
-  { name: "14. On Hold", stageId: "on_hold", tone: "neutral", items: [] },
+const pipelineStages: Array<{ name: string; stageId: string; tone: "blue" | "purple" | "green" | "amber" | "neutral" | "red" }> = [
+  { name: "Applied", stageId: "applied", tone: "blue" },
+  { name: "Under review", stageId: "under_review", tone: "blue" },
+  { name: "Shortlisted", stageId: "shortlisted", tone: "purple" },
+  { name: "Assessment", stageId: "assessment", tone: "amber" },
+  { name: "Interview", stageId: "interview", tone: "blue" },
+  { name: "Interview Round 1", stageId: "interview_round_1", tone: "purple" },
+  { name: "Interview Round 2", stageId: "interview_round_2", tone: "purple" },
+  { name: "Final Round", stageId: "final_round", tone: "green" },
+  { name: "Offer Extended", stageId: "offer_extended", tone: "green" },
+  { name: "Offer Released", stageId: "offer_released", tone: "green" },
+  { name: "Hired", stageId: "hired", tone: "green" },
+  { name: "Joined", stageId: "joined", tone: "green" },
+  { name: "Rejected", stageId: "rejected", tone: "red" },
+  { name: "Withdrawn", stageId: "withdrawn", tone: "neutral" },
 ]
 
+function pipelineStageId(stage: string) {
+  return stage.trim().toLowerCase().replace(/\s+/g, "_")
+}
+
 export function PipelinePage() {
-  const { jobsList } = useAppState()
-  const activeJobs = jobsList.filter((job) => job.status === "Active")
-  const [columns, setColumns] = useState(initial14StageColumns)
+  const { jobsList, applicationsList, updateApplicationStage, addApplicationNote } = useAppState()
+  const navigate = useNavigate()
   const [drawer, setDrawer] = useState<PipelineCandidateItem | null>(null)
   const [viewMode, setViewMode] = useState<"kanban" | "table">("kanban")
+  const [stageGroup, setStageGroup] = useState<"all" | "screening" | "interviews" | "offers" | "closed">("all")
   const [selectedJob, setSelectedJob] = useState("")
   const [searchQuery, setSearchQuery] = useState("")
+  const [drawerNote, setDrawerNote] = useState("")
+  const [savingNote, setSavingNote] = useState(false)
+
+  const columns = useMemo(() => {
+    const grouped = new Map<string, PipelineCandidateItem[]>(pipelineStages.map((stage) => [stage.stageId, []]))
+    const query = searchQuery.trim().toLowerCase()
+    for (const app of applicationsList) {
+      if (!app.candidateId || (selectedJob && app.jobId !== selectedJob)) continue
+      const name = app.candidateName || "Candidate"
+      const stage = app.rawStage || "Applied"
+      const skills = app.candidateSkills || []
+      if (query && !matchesSearchQuery(query, [name, app.jobTitle, stage, ...skills])) continue
+      const stageId = pipelineStageId(stage)
+      const bucket = grouped.get(stageId)
+      if (!bucket) continue
+      const changed = app.stageChangedAt ? Date.parse(app.stageChangedAt) : NaN
+      const days = Number.isFinite(changed) ? Math.max(0, Math.floor((Date.now() - changed) / 86_400_000)) : 0
+      bucket.push({
+        id: app.id,
+        candidateId: app.candidateId,
+        name,
+        role: app.jobTitle,
+        city: app.candidateCity || "",
+        exp: app.candidateExperience || "",
+        match: app.matchScore ?? 0,
+        skills,
+        notice: app.candidateNotice || "Not provided",
+        stage,
+        daysInStage: days,
+        slaRisk: days > 5,
+      })
+    }
+    return pipelineStages.map((stage) => ({ ...stage, items: grouped.get(stage.stageId) || [] }))
+  }, [applicationsList, selectedJob, searchQuery])
 
   const move = (candidate: PipelineCandidateItem, from: number, to: number) => {
-    if (from === to) return
-    setColumns((cols) =>
-      cols.map((col, i) =>
-        i === from
-          ? { ...col, items: col.items.filter((x) => x.id !== candidate.id) }
-          : i === to
-            ? { ...col, items: [...col.items, { ...candidate, stage: col.name }] }
-            : col,
-      ),
-    )
+    if (from === to || !columns[to]) return
+    void updateApplicationStage(candidate.id, columns[to].name)
   }
 
   const advanceCandidate = (candidate: PipelineCandidateItem, currentColumnIndex: number) => {
-    if (currentColumnIndex < columns.length - 1) {
-      move(candidate, currentColumnIndex, currentColumnIndex + 1)
-    }
+    if (currentColumnIndex < 11) move(candidate, currentColumnIndex, currentColumnIndex + 1)
   }
 
   const allCandidatesCount = columns.reduce((acc, col) => acc + col.items.length, 0)
-  const slaRiskCount = columns.reduce(
-    (acc, col) => acc + col.items.filter((item) => item.slaRisk).length,
-    0,
-  )
+  const slaRiskCount = columns.reduce((acc, col) => acc + col.items.filter((item) => item.slaRisk).length, 0)
+  const stageGroups: Record<"screening" | "interviews" | "offers" | "closed", string[]> = {
+    screening: ["applied", "under_review", "shortlisted", "assessment"],
+    interviews: ["interview", "interview_round_1", "interview_round_2", "final_round"],
+    offers: ["offer_extended", "offer_released"],
+    closed: ["hired", "joined", "rejected", "withdrawn"],
+  }
 
   return (
     <>
@@ -2804,7 +2892,7 @@ export function PipelinePage() {
                 Table List View
               </button>
             </div>
-            <Button>
+            <Button onClick={() => navigate("/employer/candidates")}>
               <Plus size={15} /> Add Candidate
             </Button>
           </div>
@@ -2820,8 +2908,8 @@ export function PipelinePage() {
             className="h-9 text-xs font-bold w-64 bg-white"
           >
             <option value="">All requisitions</option>
-            {activeJobs.map((job) => (
-              <option key={job.id} value={job.title}>
+            {jobsList.map((job) => (
+              <option key={job.id} value={job.id}>
                 {job.title} ({job.location || "Location TBD"} · {job.applicants} apps)
               </option>
             ))}
@@ -2830,6 +2918,12 @@ export function PipelinePage() {
             Total in Requisition: <strong>{allCandidatesCount} Active Candidates</strong>
           </span>
         </div>
+        <Input
+          placeholder="Search candidate, job, skill or stage"
+          value={searchQuery}
+          onChange={(event) => setSearchQuery(event.target.value)}
+          className="h-9 text-xs"
+        />
         <div className="flex items-center gap-4 text-xs">
           <span>
             <span className="color-dot green" /> Pipeline candidates:{" "}
@@ -2853,17 +2947,55 @@ export function PipelinePage() {
                   style={{ width: `${Math.min(100, (col.items.length / 3) * 100)}%` }}
                 />
               </div>
-              <span className="text-gray-500 truncate max-w-[80px] font-medium">{col.name.split(". ")[1]}</span>
+              <span className="text-gray-500 truncate max-w-[80px] font-medium">{col.name}</span>
               <strong className="text-gray-900 text-xs">{col.items.length}</strong>
             </div>
           ))}
         </div>
       </div>
 
-      {/* VIEW 1: KANBAN BOARD (14 COLUMNS HORIZONTAL SCROLL) */}
+      {/* Stage Group Tabs (reduces horizontal scroll across 14 stages) */}
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        {(
+          [
+            { id: "all", label: "All Stages (14)", stageIds: null },
+            { id: "screening", label: "Screening", stageIds: stageGroups.screening },
+            { id: "interviews", label: "Interviews", stageIds: stageGroups.interviews },
+            { id: "offers", label: "Offers", stageIds: stageGroups.offers },
+            { id: "closed", label: "Hired / Closed", stageIds: stageGroups.closed },
+          ] as const
+        ).map((tab) => {
+          const count = tab.stageIds
+            ? columns.filter((c) => (tab.stageIds as readonly string[]).includes(c.stageId)).reduce((s, c) => s + c.items.length, 0)
+            : allCandidatesCount
+          const active = stageGroup === tab.id
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStageGroup(tab.id)}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                active
+                  ? "bg-[#0369A1] text-white border-[#0369A1]"
+                  : "bg-white text-gray-700 border-gray-200 hover:border-gray-300"
+              }`}
+            >
+              {tab.label} ({count})
+            </button>
+          )
+        })}
+      </div>
+
+      {/* VIEW 1: KANBAN BOARD (GROUPED OR ALL 14 COLUMNS) */}
       {viewMode === "kanban" && (
         <div className="kanban">
-          {columns.map((col, ci) => (
+          {columns
+            .map((col, ci) => ({ col, ci }))
+            .filter(({ col }) => {
+              if (stageGroup === "all") return true
+              return stageGroups[stageGroup].includes(col.stageId)
+            })
+            .map(({ col, ci }) => (
             <section
               className="kanban-column"
               key={col.name}
@@ -2883,9 +3015,6 @@ export function PipelinePage() {
                   <strong className="text-xs">{col.name}</strong>
                   <b>{col.items.length}</b>
                 </span>
-                <Button variant="ghost" aria-label="Stage actions">
-                  <MoreHorizontal size={14} />
-                </Button>
               </div>
 
               <div className="kanban-stack">
@@ -2934,6 +3063,7 @@ export function PipelinePage() {
                     <div className="mt-2 pt-2 border-t border-gray-100 flex items-center justify-between">
                       <button
                         type="button"
+                        disabled={ci >= 11}
                         className="text-[11px] font-bold text-blue-600 hover:text-blue-800 cursor-pointer"
                         onClick={(e) => {
                           e.stopPropagation()
@@ -3022,6 +3152,7 @@ export function PipelinePage() {
                       <td className="py-3 px-3 text-right">
                         <Button
                           variant="secondary"
+                          disabled={ci >= 11}
                           className="h-7 text-xs px-2.5"
                           onClick={(e) => {
                             e.stopPropagation()
@@ -3083,11 +3214,26 @@ export function PipelinePage() {
             </div>
             <div className="drawer-section">
               <h3>Internal Hiring Note</h3>
+              <div className="space-y-2">
+                {applicationsList.find((app) => app.id === drawer.id)?.notes?.map((note, index) => (
+                  <p key={`${note}-${index}`} className="text-xs">{note}</p>
+                ))}
+              </div>
               <textarea
                 className="textarea"
                 placeholder="Add private evaluation notes for recruiter squad…"
+                value={drawerNote}
+                onChange={(event) => setDrawerNote(event.target.value)}
               />
-              <Button onClick={() => setDrawer(null)}>Save evaluation note</Button>
+              <Button disabled={!drawerNote.trim() || savingNote} onClick={async () => {
+                setSavingNote(true)
+                const saved = await addApplicationNote(drawer.candidateId, drawer.id, drawerNote)
+                setSavingNote(false)
+                if (saved) setDrawerNote("")
+              }}>{savingNote ? "Saving…" : "Save evaluation note"}</Button>
+              <Button variant="secondary" onClick={() => navigate(`/employer/candidates/${encodeURIComponent(drawer.candidateId)}?applicationId=${encodeURIComponent(drawer.id)}`)}>
+                Open candidate profile
+              </Button>
             </div>
           </aside>
         </div>

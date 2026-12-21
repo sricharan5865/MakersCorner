@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useAppState } from "../context/AppStateContext"
 import {
   Check,
@@ -117,10 +117,44 @@ export function BillingPage() {
   const [billingCycle, setBillingCycle] = useState<"monthly" | "annual">("annual")
   const [plans, setPlans] = useState(subscriptionPlans)
   const [bonusCredits, setBonusCredits] = useState(0)
+  const [orgBilling, setOrgBilling] = useState<{
+    plan: string
+    seatsTotal: number
+    seatsUsed: number
+    creditsCap: number
+    creditsUsed: number
+  } | null>(null)
   const [selectedTopUp, setSelectedTopUp] = useState<"1000" | "5000">("1000")
   const [topUpModalOpen, setTopUpModalOpen] = useState(false)
   const [upgradePlanModal, setUpgradePlanModal] = useState<BillingPlan | null>(null)
   const [toast, setToast] = useState("")
+
+  useEffect(() => {
+    let active = true
+    fetch("/api/settings/billing", { credentials: "include" })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as {
+          billing?: {
+            plan: string
+            seatsTotal: number
+            seatsUsed: number
+            creditsCap: number
+            creditsUsed: number
+          }
+        }
+        if (active && data.billing) {
+          setOrgBilling(data.billing)
+          const p = data.billing.plan.toUpperCase()
+          const mappedId = p === "ENTERPRISE" ? "enterprise" : p === "SCALE" ? "professional" : "starter"
+          setPlans((prev) => prev.map((pl) => ({ ...pl, current: pl.id === mappedId })))
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
 
   const currentPlan = plans.find((p) => p.current) || plans[2]
 
@@ -128,8 +162,8 @@ export function BillingPage() {
   const usage = {
     jobsUsed: jobsList.length,
     jobsMax: currentPlan.id === "free" ? 1 : currentPlan.id === "starter" ? 5 : currentPlan.id === "professional" ? 20 : 100,
-    resumesUnlocked: 0,
-    resumesMax: (currentPlan.id === "free" ? 50 : currentPlan.id === "starter" ? 500 : 2500) + bonusCredits,
+    resumesUnlocked: orgBilling?.creditsUsed ?? 0,
+    resumesMax: (orgBilling?.creditsCap ?? (currentPlan.id === "free" ? 50 : currentPlan.id === "starter" ? 500 : 2500)) + bonusCredits,
     outreachSent: 0,
     outreachMax: 500,
     agentHours: 0,
@@ -205,7 +239,7 @@ export function BillingPage() {
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
             {usage.jobsMax - usage.jobsUsed} Available
           </strong>
-          <Progress value={(usage.jobsUsed / usage.jobsMax) * 100} tone="blue" />
+          <Progress value={usage.jobsMax > 0 ? Math.min(100, (usage.jobsUsed / usage.jobsMax) * 100) : 0} tone="blue" />
           <small className="text-xs text-gray-500 mt-1 block">
             {usage.jobsMax > 0
               ? `${Math.round((usage.jobsUsed / usage.jobsMax) * 100)}% quota utilized`
@@ -221,7 +255,7 @@ export function BillingPage() {
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
             {usage.resumesMax - usage.resumesUnlocked} Remaining
           </strong>
-          <Progress value={(usage.resumesUnlocked / usage.resumesMax) * 100} tone="purple" />
+          <Progress value={usage.resumesMax > 0 ? Math.min(100, (usage.resumesUnlocked / usage.resumesMax) * 100) : 0} tone="purple" />
           <small className="text-xs text-gray-500 mt-1 block">Refreshes in 18 days</small>
         </Card>
 
@@ -436,7 +470,7 @@ export function BillingPage() {
                   const add = selectedTopUp === "5000" ? 2500 : 1000
                   setBonusCredits((c) => c + add)
                   setTopUpModalOpen(false)
-                  setToast(`Added ${add.toLocaleString()} bonus credits to your workspace.`)
+                  setToast(`Preview only: added ${add.toLocaleString()} credits locally (no UPI payment was processed).`)
                 }}
               >
                 {selectedTopUp === "5000" ? "Pay ₹7,499 + GST via UPI" : "Pay ₹4,999 + GST via UPI"}
@@ -497,7 +531,7 @@ export function BillingPage() {
                   const target = upgradePlanModal
                   setPlans((prev) => prev.map((item) => ({ ...item, current: item.id === target.id })))
                   setUpgradePlanModal(null)
-                  setToast(`Switched subscription to ${target.name}.`)
+                  setToast(`Preview only: selected ${target.name} locally. Live plan changes require platform admin billing update.`)
                 }}
               >
                 Confirm Plan Change

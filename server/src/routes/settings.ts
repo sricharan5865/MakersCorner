@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
+import type { UserRole } from "@prisma/client";
 import prisma from "../lib/prisma";
+import { EMPLOYER_ROLES } from "../lib/roles";
 import { handleRouteError } from "../lib/routeHelpers";
 import { encryptSecret } from "../lib/secrets";
 import { assertSafeHostname, assertSafeServiceUrl, UnsafeUrlError } from "../lib/urlSafety";
@@ -11,7 +13,7 @@ import {
   invalidateAISettingsCache,
 } from "../services/aiProvider";
 import { syncImapInbox } from "../services/emailSourcing";
-import { testSmtpConnection } from "../services/emailAutomation";
+import { sendDirectEmail, testSmtpConnection } from "../services/emailAutomation";
 
 const router = Router();
 
@@ -353,9 +355,214 @@ router.post(
         res.status(400).json(result);
         return;
       }
-      res.status(200).json(result);
+
+      const rawToEmail =
+        typeof req.body?.toEmail === "string" ? req.body.toEmail.trim() : "";
+      if (rawToEmail) {
+        const emailCheck = z.string().email().safeParse(rawToEmail);
+        if (!emailCheck.success) {
+          res.status(400).json({ ok: false, error: "Enter a valid test recipient email address." });
+          return;
+        }
+        const sendResult = await sendDirectEmail({
+          organizationId: orgId,
+          toEmail: rawToEmail,
+          subject: "MakersCorner SMTP Test Email",
+          body: "Your MakersCorner Platform Mail Delivery (Google / Outlook) is connected and working.",
+          templateKey: "smtp_test",
+        });
+        if (!sendResult.ok) {
+          res.status(400).json({
+            ok: false,
+            error: sendResult.error || "SMTP connected, but sending test email failed.",
+          });
+          return;
+        }
+        res.status(200).json({
+          ok: true,
+          message: `Test email delivered to ${rawToEmail} (Message ID: ${sendResult.messageId ?? "sent"}).`,
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ...result,
+        message: "SMTP connection verified (enter a Test Recipient Email to send a live test message).",
+      });
     } catch (err) {
       handleRouteError(res, err, "settings/smtp-test");
+    }
+  },
+);
+
+const automationRuleSchema = z.object({
+  id: z.string().max(100),
+  name: z.string().min(1).max(200),
+  triggerEvent: z.string().max(200).optional(),
+  condition: z.string().max(400).optional(),
+  action: z.string().max(400).optional(),
+  status: z.enum(["Active", "Paused"]).optional(),
+  runs: z.number().int().nonnegative().optional(),
+  lastTriggered: z.string().max(100).optional(),
+});
+
+const updateAutomationsSchema = z.object({
+  rules: z.array(automationRuleSchema).max(100),
+});
+
+router.get(
+  "/billing",
+  requireAuth,
+  requireRole("COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    try {
+      const requestedOrgId = typeof req.query.organizationId === "string" ? req.query.organizationId.trim() : undefined;
+      const orgId = req.user!.role === "SUPER_ADMIN" && requestedOrgId ? requestedOrgId : req.user!.organizationId;
+      if (!orgId) {
+        res.status(403).json({ error: "Organization membership required" });
+        return;
+      }
+      const org = await prisma.organization.findUnique({
+        where: { id: orgId },
+        select: {
+          id: true,
+          name: true,
+          plan: true,
+          status: true,
+          seatsTotal: true,
+          seatsUsed: true,
+          creditsCap: true,
+          creditsUsed: true,
+          region: true,
+        },
+      });
+      if (!org) {
+        res.status(404).json({ error: "Organization not found" });
+        return;
+      }
+      res.status(200).json({ billing: org });
+    } catch (err) {
+      handleRouteError(res, err, "settings/billing:get");
+    }
+  },
+);
+
+// Direct plan/quota mutation is restricted to SUPER_ADMIN until a verified
+// payment webhook / checkout integration is wired up.
+router.put(
+  "/billing",
+  requireAuth,
+  requireRole("SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const plan = typeof req.body?.plan === "string" ? req.body.plan.toUpperCase() : "";
+    if (!["GROWTH", "SCALE", "ENTERPRISE"].includes(plan)) {
+      res.status(400).json({ error: "Plan must be GROWTH, SCALE, or ENTERPRISE" });
+      return;
+    }
+    try {
+      const requestedOrgId = typeof req.body?.organizationId === "string" ? req.body.organizationId.trim() : undefined;
+      const orgId = requestedOrgId || req.user!.organizationId;
+      if (!orgId) {
+        res.status(400).json({ error: "organizationId is required" });
+        return;
+      }
+      const seatsMap: Record<string, number> = { GROWTH: 15, SCALE: 50, ENTERPRISE: 200 };
+      const creditsMap: Record<string, number> = { GROWTH: 3000, SCALE: 10000, ENTERPRISE: 50000 };
+      const existingOrg = await prisma.organization.findUnique({
+        where: { id: orgId },
+        select: { seatsUsed: true },
+      });
+      if (!existingOrg) {
+        res.status(404).json({ error: "Organization not found" });
+        return;
+      }
+      if (existingOrg.seatsUsed > seatsMap[plan]) {
+        res.status(400).json({
+          error: `Cannot downgrade to ${plan} (${seatsMap[plan]} seats) while ${existingOrg.seatsUsed} active seats are in use.`,
+        });
+        return;
+      }
+      const updated = await prisma.organization.update({
+        where: { id: orgId },
+        data: {
+          plan: plan as "GROWTH" | "SCALE" | "ENTERPRISE",
+          seatsTotal: seatsMap[plan],
+          creditsCap: creditsMap[plan],
+        },
+        select: {
+          id: true,
+          name: true,
+          plan: true,
+          status: true,
+          seatsTotal: true,
+          seatsUsed: true,
+          creditsCap: true,
+          creditsUsed: true,
+          region: true,
+        },
+      });
+      await prisma.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "BILLING_PLAN_UPDATED",
+          targetType: "Organization",
+          targetId: orgId,
+          metadata: { plan: updated.plan, seatsTotal: updated.seatsTotal, creditsCap: updated.creditsCap },
+        },
+      });
+      res.status(200).json({ billing: updated });
+    } catch (err) {
+      handleRouteError(res, err, "settings/billing:put");
+    }
+  },
+);
+
+router.get(
+  "/automations",
+  requireAuth,
+  requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[])),
+  async (req: Request, res: Response) => {
+    try {
+      const orgId = req.user!.organizationId;
+      if (!orgId) {
+        res.status(200).json({ rules: [] });
+        return;
+      }
+      const org = await prisma.organization.findUnique({
+        where: { id: orgId },
+        select: { automationRulesJson: true },
+      });
+      res.status(200).json({ rules: Array.isArray(org?.automationRulesJson) ? org.automationRulesJson : [] });
+    } catch (err) {
+      handleRouteError(res, err, "settings/automations:get");
+    }
+  },
+);
+
+router.put(
+  "/automations",
+  requireAuth,
+  requireRole("COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const parsed = updateAutomationsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Valid rules array is required" });
+      return;
+    }
+    try {
+      const orgId = req.user!.organizationId;
+      if (!orgId) {
+        res.status(403).json({ error: "Organization membership required" });
+        return;
+      }
+      const updated = await prisma.organization.update({
+        where: { id: orgId },
+        data: { automationRulesJson: JSON.parse(JSON.stringify(parsed.data.rules)) },
+        select: { automationRulesJson: true },
+      });
+      res.status(200).json({ rules: updated.automationRulesJson });
+    } catch (err) {
+      handleRouteError(res, err, "settings/automations:put");
     }
   },
 );

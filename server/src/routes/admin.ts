@@ -8,6 +8,11 @@ import { EMPLOYER_ROLES } from "../lib/roles"
 import { handleRouteError } from "../lib/routeHelpers"
 import { assertSafeServiceUrl, UnsafeUrlError } from "../lib/urlSafety"
 import { scoreCandidateForJob } from "../services/intelligenceEngine"
+import { invalidateAISettingsCache } from "../services/aiProvider"
+import { notifyOrgRoles, notifyUser } from "../services/notificationService"
+import { sendDirectEmail } from "../services/emailAutomation"
+import { getDomainEventMetrics } from "../lib/events"
+import { getOutboxStats } from "../lib/outboxWorker"
 
 const router = Router()
 
@@ -76,6 +81,31 @@ router.patch("/organizations/:id/approve", requireAuth, requireRole("SUPER_ADMIN
         metadata: { orgName: org.name },
       },
     })
+    void notifyOrgRoles(org.id, ["COMPANY_ADMIN"], {
+      category: "ORGANIZATION",
+      title: "Organization approved",
+      detail: `${org.name} is now active. You can post jobs and invite your hiring team.`,
+      to: "/employer",
+    })
+    void prisma.user
+      .findMany({
+        where: { organizationId: org.id, role: "COMPANY_ADMIN", isActive: true },
+        select: { email: true, fullName: true },
+      })
+      .then((admins) =>
+        Promise.all(
+          admins.map((a) =>
+            sendDirectEmail({
+              organizationId: null,
+              toEmail: a.email,
+              subject: `${org.name} is approved on MakersCorner`,
+              body: `Hi ${a.fullName},\n\nGreat news! Your organization "${org.name}" has been approved and is now active on MakersCorner. You can now post jobs, search talent, and invite your team.`,
+              templateKey: "org_approved",
+            }),
+          ),
+        ),
+      )
+      .catch(() => undefined)
     res.json({ organization: org })
   } catch (err) {
     handleRouteError(res, err, "admin/approve-organization")
@@ -87,19 +117,62 @@ router.patch("/organizations/:id/reject", requireAuth, requireRole("SUPER_ADMIN"
     const orgId = String(req.params.id)
     const parsed = z.object({ reason: z.string().max(500).optional() }).safeParse(req.body ?? {})
     const reason = parsed.success ? parsed.data.reason?.trim() || "Rejected by platform admin" : "Rejected by platform admin"
-    const org = await prisma.organization.update({
-      where: { id: orgId },
-      data: { status: "REJECTED", rejectionReason: reason },
+    const org = await prisma.$transaction(async (tx) => {
+      const existingOrg = await tx.organization.findUnique({ where: { id: orgId } })
+      if (!existingOrg) {
+        throw Object.assign(new Error("Organization not found"), { statusCode: 404 })
+      }
+      if (existingOrg.status === "REJECTED") {
+        throw Object.assign(new Error("Organization is already rejected"), { statusCode: 400 })
+      }
+      const updatedOrg = await tx.organization.update({
+        where: { id: orgId },
+        data: { status: "REJECTED", rejectionReason: reason },
+      })
+      await tx.user.updateMany({
+        where: { organizationId: orgId },
+        data: { isActive: false, tokenVersion: { increment: 1 } },
+      })
+      await tx.job.updateMany({
+        where: { organizationId: orgId, status: "ACTIVE" },
+        data: { status: "PAUSED" },
+      })
+      await tx.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "EMPLOYER_REJECTED",
+          targetType: "Organization",
+          targetId: updatedOrg.id,
+          metadata: { orgName: updatedOrg.name, reason },
+        },
+      })
+      return updatedOrg
     })
-    await prisma.auditLog.create({
-      data: {
-        actorId: req.user!.id,
-        action: "EMPLOYER_REJECTED",
-        targetType: "Organization",
-        targetId: org.id,
-        metadata: { orgName: org.name, reason },
-      },
+    void notifyOrgRoles(org.id, ["COMPANY_ADMIN"], {
+      category: "ORGANIZATION",
+      title: "Organization application rejected",
+      detail: `${org.name}: ${reason}`,
+      to: "/employer/settings",
     })
+    void prisma.user
+      .findMany({
+        where: { organizationId: org.id, role: "COMPANY_ADMIN" },
+        select: { email: true, fullName: true },
+      })
+      .then((admins) =>
+        Promise.all(
+          admins.map((a) =>
+            sendDirectEmail({
+              organizationId: null,
+              toEmail: a.email,
+              subject: `Update on ${org.name} verification`,
+              body: `Hi ${a.fullName},\n\nYour organization verification for "${org.name}" was not approved at this time.\n\nReason: ${reason}\n\nPlease reply to this email if you believe this is an error.`,
+              templateKey: "org_rejected",
+            }),
+          ),
+        ),
+      )
+      .catch(() => undefined)
     res.json({ organization: org })
   } catch (err) {
     handleRouteError(res, err, "admin/reject-organization")
@@ -127,6 +200,9 @@ router.post("/organizations", requireAuth, requireRole("SUPER_ADMIN"), async (re
       return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid organization payload" })
     }
     const { name, industry, plan, seatsTotal, adminName, adminEmail, adminPassword } = parsed.data
+    if (Boolean(adminEmail) !== Boolean(adminPassword)) {
+      return res.status(400).json({ error: "Both adminEmail and adminPassword are required when provisioning an org admin" })
+    }
     const hasAdmin = Boolean(adminEmail && adminPassword)
     const passwordHash = hasAdmin ? await bcrypt.hash(adminPassword!, 10) : null
 
@@ -218,6 +294,17 @@ router.patch("/organizations/:id", requireAuth, requireRole("SUPER_ADMIN"), asyn
         },
       })
 
+      if (parsed.data.status === "SUSPENDED" || parsed.data.status === "REJECTED") {
+        await tx.user.updateMany({
+          where: { organizationId: orgId },
+          data: { isActive: false, tokenVersion: { increment: 1 } },
+        })
+        await tx.job.updateMany({
+          where: { organizationId: orgId, status: "ACTIVE" },
+          data: { status: "PAUSED" },
+        })
+      }
+
       await tx.auditLog.create({
         data: {
           actorId: req.user!.id,
@@ -255,7 +342,7 @@ router.delete("/organizations/:id", requireAuth, requireRole("SUPER_ADMIN"), asy
       })
       await tx.user.updateMany({
         where: { organizationId: orgId },
-        data: { isActive: false },
+        data: { isActive: false, tokenVersion: { increment: 1 } },
       })
       await tx.job.updateMany({
         where: { organizationId: orgId, status: "ACTIVE" },
@@ -280,7 +367,7 @@ router.delete("/organizations/:id", requireAuth, requireRole("SUPER_ADMIN"), asy
 
 router.post("/organizations/:id/credits", requireAuth, requireRole("SUPER_ADMIN"), async (req, res) => {
   try {
-    const parsed = z.object({ addCredits: z.number().int().positive().default(5000) }).safeParse(req.body)
+    const parsed = z.object({ addCredits: z.number().int().positive().max(10_000_000).default(5000) }).safeParse(req.body)
     if (!parsed.success) return res.status(400).json({ error: "Invalid credits payload" })
     const orgId = String(req.params.id)
     const org = await prisma.$transaction(async (tx) => {
@@ -303,6 +390,12 @@ router.post("/organizations/:id/credits", requireAuth, requireRole("SUPER_ADMIN"
         },
       })
       return updated
+    })
+    void notifyOrgRoles(orgId, ["COMPANY_ADMIN"], {
+      category: "BILLING",
+      title: `Bonus credits added (+${parsed.data.addCredits.toLocaleString()})`,
+      detail: `Your organization credit cap is now ${org.creditsCap.toLocaleString()}.`,
+      to: "/employer/billing",
     })
     res.json({ organization: org })
   } catch (err) {
@@ -357,44 +450,58 @@ router.patch("/users/:id/status", requireAuth, requireRole("SUPER_ADMIN"), async
     if (userId === req.user!.id && !parsed.data.isActive) {
       return res.status(400).json({ error: "Cannot suspend your own active admin account" })
     }
-    const targetUser = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { id: true, role: true, isActive: true, organizationId: true },
-    })
-    if (!targetUser) return res.status(404).json({ error: "User not found" })
-    if (targetUser.role === "SUPER_ADMIN" && targetUser.isActive && !parsed.data.isActive) {
-      const activeAdmins = await prisma.user.count({
-        where: { role: "SUPER_ADMIN", isActive: true },
+    const { targetUser, updated } = await prisma.$transaction(async (tx) => {
+      const existing = await tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, role: true, isActive: true, organizationId: true },
       })
-      if (activeAdmins <= 1) {
-        return res.status(400).json({ error: "Cannot suspend the last active super admin" })
+      if (!existing) {
+        throw Object.assign(new Error("User not found"), { statusCode: 404 })
       }
-    }
-    const updated = await prisma.user.update({
-      where: { id: userId },
-      data: {
-        isActive: parsed.data.isActive,
-        tokenVersion: { increment: 1 },
-      },
-      select: { id: true, fullName: true, email: true, role: true, isActive: true },
+      if (existing.role === "SUPER_ADMIN" && existing.isActive && !parsed.data.isActive) {
+        const activeAdmins = await tx.user.count({
+          where: { role: "SUPER_ADMIN", isActive: true },
+        })
+        if (activeAdmins <= 1) {
+          throw Object.assign(new Error("Cannot suspend the last active super admin"), { statusCode: 400 })
+        }
+      }
+      const nextUser = await tx.user.update({
+        where: { id: userId },
+        data: {
+          isActive: parsed.data.isActive,
+          tokenVersion: { increment: 1 },
+        },
+        select: { id: true, fullName: true, email: true, role: true, isActive: true },
+      })
+      if (existing.organizationId && existing.isActive !== parsed.data.isActive) {
+        const activeSeatCount = await tx.user.count({
+          where: { organizationId: existing.organizationId, isActive: true },
+        })
+        await tx.organization.update({
+          where: { id: existing.organizationId },
+          data: { seatsUsed: activeSeatCount },
+        })
+      }
+      await tx.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: parsed.data.isActive ? "USER_ACCESS_RESTORED" : "USER_ACCESS_SUSPENDED",
+          targetType: "User",
+          targetId: nextUser.id,
+          metadata: { email: nextUser.email },
+        },
+      })
+      return { targetUser: existing, updated: nextUser }
     })
-    if (targetUser.organizationId && targetUser.isActive !== parsed.data.isActive) {
-      const activeSeatCount = await prisma.user.count({
-        where: { organizationId: targetUser.organizationId, isActive: true },
-      })
-      await prisma.organization.update({
-        where: { id: targetUser.organizationId },
-        data: { seatsUsed: activeSeatCount },
-      })
-    }
-    await prisma.auditLog.create({
-      data: {
-        actorId: req.user!.id,
-        action: parsed.data.isActive ? "USER_ACCESS_RESTORED" : "USER_ACCESS_SUSPENDED",
-        targetType: "User",
-        targetId: updated.id,
-        metadata: { email: updated.email },
-      },
+    void notifyUser(updated.id, {
+      organizationId: targetUser.organizationId,
+      category: "SECURITY",
+      title: parsed.data.isActive ? "Account access restored" : "Account access suspended",
+      detail: parsed.data.isActive
+        ? "An administrator has restored access to your account."
+        : "Your account access was suspended by a platform administrator.",
+      to: targetUser.role === "CANDIDATE" ? "/candidate/settings" : "/employer/settings",
     })
     res.json({ user: updated })
   } catch (err) {
@@ -750,9 +857,9 @@ router.get("/integrations", requireAuth, requireRole("SUPER_ADMIN"), async (_req
 })
 
 const configureIntegrationSchema = z.object({
-  webhookUrl: z.string().trim().url("Valid webhook URL is required"),
-  apiKey: z.string().trim().optional(),
-  syncCadence: z.string().trim().min(1),
+  webhookUrl: z.string().trim().url("Valid webhook URL is required").max(2048),
+  apiKey: z.string().trim().max(500).optional(),
+  syncCadence: z.string().trim().min(1).max(60),
   connect: z.boolean().optional(),
 })
 
@@ -865,9 +972,10 @@ router.post("/integrations/sync", requireAuth, requireRole("SUPER_ADMIN"), async
         const safe = assertSafeServiceUrl(item.webhookUrl, { label: "Webhook URL" })
         const probe = await fetch(safe.url, {
           method: "HEAD",
+          redirect: "manual",
           signal: AbortSignal.timeout(3000),
         })
-        if (probe.status < 500) {
+        if (probe.ok) {
           await prisma.platformIntegration.update({
             where: { id: item.id },
             data: { lastSyncAt: now },
@@ -985,5 +1093,146 @@ router.get("/agent-runs", requireAuth, requireRole(...([...EMPLOYER_ROLES, "SUPE
     handleRouteError(res, err, "admin/agent-runs")
   }
 })
+
+// GET /api/admin/agents/control — Kill switch, spend cap & paused agents
+router.get(
+  "/agents/control",
+  requireAuth,
+  requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[])),
+  async (_req, res) => {
+    try {
+      const globalSettings = await prisma.aISettings.findFirst({
+        where: { organizationId: null },
+        select: { agentKillSwitch: true, monthlySpendCapUsd: true, pausedAgents: true },
+      })
+      res.status(200).json({
+        control: {
+          agentKillSwitch: globalSettings?.agentKillSwitch ?? false,
+          monthlySpendCapUsd: globalSettings?.monthlySpendCapUsd ?? 500,
+          pausedAgents: globalSettings?.pausedAgents ?? [],
+        },
+      })
+    } catch (err) {
+      handleRouteError(res, err, "admin/agents/control:get")
+    }
+  },
+)
+
+const agentControlSchema = z.object({
+  agentKillSwitch: z.boolean().optional(),
+  monthlySpendCapUsd: z.number().finite().int().min(0).max(1_000_000).optional(),
+  pausedAgents: z.array(z.string().trim().min(1).max(100)).max(30).optional(),
+})
+
+// PUT /api/admin/agents/control — Persist global kill switch, spend cap & paused agents (SUPER_ADMIN only)
+router.put(
+  "/agents/control",
+  requireAuth,
+  requireRole("SUPER_ADMIN"),
+  async (req, res) => {
+    const parsed = agentControlSchema.safeParse(req.body)
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid agent control settings" })
+      return
+    }
+    try {
+      const { agentKillSwitch, monthlySpendCapUsd, pausedAgents } = parsed.data
+
+      const existing = await prisma.aISettings.findFirst({ where: { organizationId: null } })
+      const updated = existing
+        ? await prisma.aISettings.update({
+            where: { id: existing.id },
+            data: {
+              ...(agentKillSwitch !== undefined ? { agentKillSwitch } : {}),
+              ...(monthlySpendCapUsd !== undefined ? { monthlySpendCapUsd } : {}),
+              ...(pausedAgents !== undefined ? { pausedAgents } : {}),
+            },
+            select: { agentKillSwitch: true, monthlySpendCapUsd: true, pausedAgents: true },
+          })
+        : await prisma.aISettings.create({
+            data: {
+              organizationId: null,
+              agentKillSwitch: agentKillSwitch ?? false,
+              monthlySpendCapUsd: monthlySpendCapUsd ?? 500,
+              pausedAgents: pausedAgents ?? [],
+            },
+            select: { agentKillSwitch: true, monthlySpendCapUsd: true, pausedAgents: true },
+          })
+
+      invalidateAISettingsCache(null)
+
+      await prisma.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "AGENT_CONTROL_UPDATED",
+          targetType: "AISettings",
+          targetId: existing?.id ?? "global",
+          metadata: {
+            agentKillSwitch: updated.agentKillSwitch,
+            monthlySpendCapUsd: updated.monthlySpendCapUsd,
+            pausedAgents: updated.pausedAgents,
+          },
+        },
+      })
+
+      res.status(200).json({ control: updated })
+    } catch (err) {
+      handleRouteError(res, err, "admin/agents/control:put")
+    }
+  },
+)
+
+// GET /api/admin/security — Live security posture metrics
+router.get(
+  "/security",
+  requireAuth,
+  requireRole("SUPER_ADMIN"),
+  async (_req, res) => {
+    try {
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
+      const [activeUsers, inactiveUsers, totalOrgs, pendingOrgs, auditLogs24h, recentLogs] = await Promise.all([
+        prisma.user.count({ where: { isActive: true } }),
+        prisma.user.count({ where: { isActive: false } }),
+        prisma.organization.count(),
+        prisma.organization.count({ where: { status: "PENDING_APPROVAL" } }),
+        prisma.auditLog.count({ where: { createdAt: { gte: since24h } } }),
+        prisma.auditLog.findMany({
+          orderBy: { createdAt: "desc" },
+          take: 8,
+          select: { id: true, action: true, targetType: true, createdAt: true },
+        }),
+      ])
+      res.status(200).json({
+        security: {
+          activeUsers,
+          inactiveUsers,
+          totalOrgs,
+          pendingOrgs,
+          auditLogs24h,
+          httpOnlyCookies: true,
+          csrfOriginCheck: true,
+          rateLimitingEnabled: true,
+          recentLogs,
+        },
+      })
+    } catch (err) {
+      handleRouteError(res, err, "admin/security")
+    }
+  },
+)
+
+router.get(
+  "/events/health",
+  requireAuth,
+  requireRole("SUPER_ADMIN"),
+  async (_req, res) => {
+    try {
+      const outbox = await getOutboxStats()
+      res.json({ events: getDomainEventMetrics(), outbox })
+    } catch (err) {
+      handleRouteError(res, err, "admin/events-health")
+    }
+  },
+)
 
 export default router

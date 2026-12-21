@@ -37,64 +37,60 @@ export function AdminUsersPage() {
     { id: string; name: string; email: string; org: string; role: string; status: "Active" | "Suspended" }[]
   >([])
 
+  const [reload, setReload] = useState(0)
+  const [loadError, setLoadError] = useState("")
+  const [loading, setLoading] = useState(true)
   useEffect(() => {
+    const controller = new AbortController()
     const token = getToken()
-    if (!token) return
-    let active = true
-    void fetch("/api/admin/users", {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { users?: Array<{
-        id: string
-        fullName: string
-        email: string
-        role: string
-        isActive: boolean
-        organization?: { name: string } | null
-      }> } | null) => {
-        if (!active || !data?.users) return
-        setUsersList(
-          data.users.map((u) => ({
-            id: u.id,
-            name: u.fullName,
-            email: u.email,
-            org: u.organization?.name || (u.role === "CANDIDATE" ? "Candidate" : "MakersCorner HQ"),
-            role: u.role.replace(/_/g, " "),
-            status: u.isActive ? "Active" : "Suspended",
-          })),
-        )
-      })
-      .catch(() => undefined)
-    return () => {
-      active = false
-    }
-  }, [])
+    setLoading(true)
+    setLoadError("")
+    void (async () => {
+      const rows: typeof usersList = []
+      for (let page = 1; ; page++) {
+        const response = await fetch(`/api/admin/users?page=${page}&limit=100`, {
+          credentials: "include", signal: controller.signal,
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        })
+        if (!response.ok) throw new Error(`Unable to load accounts (HTTP ${response.status})`)
+        const data: {total:number; users:Array<{id:string; fullName:string; email:string; role:string; isActive:boolean; organization?:{name:string} | null}>} = await response.json()
+        for (const user of data.users) rows.push({
+          id: user.id, name: user.fullName, email: user.email, role: user.role.replace(/_/g, " "),
+          org: user.organization?.name || (user.role === "CANDIDATE" ? "Candidate" : "MakersCorner HQ"),
+          status: user.isActive ? "Active" : "Suspended",
+        })
+        if (data.users.length < 100 || rows.length >= data.total) break
+      }
+      if (!controller.signal.aborted) setUsersList(rows)
+    })().catch(error => {
+      if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : "Unable to load accounts")
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [reload])
 
   const toggleStatus = async (id: string) => {
     const target = usersList.find((u) => u.id === id)
     if (!target) return
     const nextActive = target.status !== "Active"
     const token = getToken()
-    if (token) {
-      try {
-        const res = await fetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ isActive: nextActive }),
-        })
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string }
-          setToast(errBody.error || "Failed to update user status")
-          return
-        }
-      } catch {
-        setToast("Network error updating user status")
+    try {
+      const res = await fetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ isActive: nextActive }),
+      })
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string }
+        setToast(errBody.error || "Failed to update user status")
         return
       }
+    } catch {
+      setToast("Network error updating user status")
+      return
     }
     setUsersList((prev) =>
       prev.map((u) =>
@@ -104,11 +100,12 @@ export function AdminUsersPage() {
     setToast(`${nextActive ? "Restored" : "Suspended"} access for ${target.name}`)
   }
 
+  const normalizedQuery = query.trim().toLowerCase()
   const filtered = usersList.filter(
     (u) =>
-      u.name.toLowerCase().includes(query.toLowerCase()) ||
-      u.email.toLowerCase().includes(query.toLowerCase()) ||
-      u.org.toLowerCase().includes(query.toLowerCase()),
+      u.name.toLowerCase().includes(normalizedQuery) ||
+      u.email.toLowerCase().includes(normalizedQuery) ||
+      u.org.toLowerCase().includes(normalizedQuery),
   )
 
   return (
@@ -142,7 +139,8 @@ export function AdminUsersPage() {
           />
         </div>
         <div className="text-xs text-gray-500 font-medium">
-          Showing {filtered.length} of {usersList.length} accounts
+          {loadError ? <span role="alert">{loadError} <Button onClick={() => setReload(value => value + 1)}>Retry</Button></span> :
+            loading ? <span role="status">Loading accounts…</span> : `Showing ${filtered.length} of ${usersList.length} accounts`}
         </div>
       </div>
 
@@ -200,87 +198,87 @@ export function AdminUsersPage() {
   )
 }
 
-// 2. ADMIN SECURITY & DPDPA PAGE
+// 2. ADMIN SECURITY & COMPLIANCE PAGE
 export function AdminSecurityPage() {
-  const [toast, setToast] = useState("")
-  const [mfaEnforced, setMfaEnforced] = useState(true)
-  const [dpdpStrict, setDpdpStrict] = useState(true)
+  const [liveSec, setLiveSec] = useState<{
+    activeUsers: number
+    inactiveUsers: number
+    totalOrgs: number
+    pendingOrgs: number
+    auditLogs24h: number
+    httpOnlyCookies: boolean
+    csrfOriginCheck: boolean
+    rateLimitingEnabled: boolean
+  } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    fetch("/api/admin/security", { credentials: "include" })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { security?: typeof liveSec }
+        if (active && data.security) setLiveSec(data.security)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
       <div className="border-b border-gray-200 pb-4">
         <div className="flex items-center gap-2">
           <span className="eyebrow text-emerald-700">Security Posture</span>
-          <Badge tone="green">SOC2 Type II Ready</Badge>
-          <Badge tone="blue">India DPDPA 2023 Compliant</Badge>
+          <Badge tone="blue">Live Runtime Controls</Badge>
         </div>
         <h1 className="text-2xl font-extrabold text-gray-900 mt-1">
-          Security & Compliance Hub
+          Security &amp; Compliance Hub
         </h1>
         <p className="text-xs text-gray-600 mt-0.5">
-          AES-256-GCM encryption at rest, TLS 1.3 in transit, and immutable WORM audit trails.
+          {liveSec
+            ? `Live telemetry: ${liveSec.activeUsers} active users · ${liveSec.totalOrgs} organizations (${liveSec.pendingOrgs} pending) · ${liveSec.auditLogs24h} audit events in last 24h.`
+            : "Loading runtime security telemetry..."}
         </p>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card className="p-4 border-l-4 border-l-emerald-600 space-y-2">
           <div className="flex items-center justify-between">
-            <strong className="text-sm font-bold text-gray-900">DPDPA 2023 Consent</strong>
-            <Badge tone="green">Enforced</Badge>
+            <strong className="text-sm font-bold text-gray-900">Session Cookies</strong>
+            <Badge tone={liveSec?.httpOnlyCookies ? "green" : "neutral"}>
+              {liveSec ? (liveSec.httpOnlyCookies ? "HttpOnly Enabled" : "Check Config") : "—"}
+            </Badge>
           </div>
           <p className="text-xs text-gray-600">
-            Automated purpose-specific consent logging for all candidate outreach and resume parsing.
+            Authentication tokens are stored in HttpOnly cookies to reduce XSS exposure.
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setDpdpStrict(!dpdpStrict)
-              setToast(`Toggled DPDPA enforcement mode`)
-            }}
-            className="text-xs text-blue-600 font-semibold cursor-pointer hover:underline"
-          >
-            {dpdpStrict ? "Strict Mode Active" : "Permissive Mode"}
-          </button>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-blue-600 space-y-2">
           <div className="flex items-center justify-between">
-            <strong className="text-sm font-bold text-gray-900">Mandatory Enterprise 2FA</strong>
-            <Badge tone={mfaEnforced ? "blue" : "neutral"}>{mfaEnforced ? "Active" : "Disabled"}</Badge>
+            <strong className="text-sm font-bold text-gray-900">CSRF Origin Check</strong>
+            <Badge tone={liveSec?.csrfOriginCheck ? "green" : "neutral"}>
+              {liveSec ? (liveSec.csrfOriginCheck ? "Active" : "Disabled") : "—"}
+            </Badge>
           </div>
           <p className="text-xs text-gray-600">
-            FIDO2 WebAuthn, TOTP, and SMS OTP verification required for all recruiter logins.
+            Mutating cookie-authenticated API requests are validated against allowed origins.
           </p>
-          <button
-            type="button"
-            onClick={() => {
-              setMfaEnforced(!mfaEnforced)
-              setToast(`MFA enforcement updated to ${!mfaEnforced}`)
-            }}
-            className="text-xs text-blue-600 font-semibold cursor-pointer hover:underline"
-          >
-            {mfaEnforced ? "Disable for testing" : "Enforce 2FA"}
-          </button>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-purple-600 space-y-2">
           <div className="flex items-center justify-between">
-            <strong className="text-sm font-bold text-gray-900">India Data Residency</strong>
-            <Badge tone="purple">Mumbai AWS (ap-south-1)</Badge>
+            <strong className="text-sm font-bold text-gray-900">Rate Limiting</strong>
+            <Badge tone={liveSec?.rateLimitingEnabled ? "green" : "neutral"}>
+              {liveSec ? (liveSec.rateLimitingEnabled ? "Active" : "Disabled") : "—"}
+            </Badge>
           </div>
           <p className="text-xs text-gray-600">
-            100% of candidate biometric, resume, and salary data resides strictly within Indian territory.
+            Auth, OTP, and password reset endpoints enforce server-side request throttling.
           </p>
-          <span className="text-xs text-emerald-700 font-bold">Encrypted via HSM KMS</span>
         </Card>
       </div>
-
-      {toast && (
-        <div className="toast">
-          <CheckCircle2 /> {toast}
-          <Button variant="ghost" onClick={() => setToast("")}>×</Button>
-        </div>
-      )}
     </div>
   )
 }
@@ -292,9 +290,9 @@ export function AdminAuditLogsPage() {
 
   useEffect(() => {
     const token = getToken()
-    if (!token) return
     void fetch("/api/admin/audit-logs", {
-      headers: { Authorization: `Bearer ${token}` },
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { logs?: Array<{ id: string; action: string; targetType: string; targetId: string; createdAt: string; metadata?: Record<string, unknown> }> } | null) => {
@@ -319,28 +317,39 @@ export function AdminAuditLogsPage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">Governance & Compliance</span>
-            <Badge tone="purple">Immutable Audit Trail</Badge>
+            <Badge tone="purple">Database Audit Trail</Badge>
           </div>
           <h1 className="text-2xl font-extrabold text-gray-900 mt-1">
-            System & Agentic Audit Logs
+            System &amp; Agentic Audit Logs
           </h1>
           <p className="text-xs text-gray-600 mt-0.5">
-            Cryptographically signed records of all human recruiter decisions and autonomous agent actions.
+            Recorded platform events from authentication, applications, offers, and administrative actions.
           </p>
         </div>
         <Button
-          onClick={() => setToast("Exported immutable audit ledger (JSON-L with SHA-256 signatures)")}
-          className="text-xs bg-blue-600 hover:bg-blue-700 text-white"
+          disabled={logs.length === 0}
+          onClick={() => {
+            const jsonl = logs.map((l) => JSON.stringify(l)).join("\n")
+            const blob = new Blob([jsonl], { type: "application/x-ndjson;charset=utf-8" })
+            const url = URL.createObjectURL(blob)
+            const a = document.createElement("a")
+            a.href = url
+            a.download = `audit-logs-${new Date().toISOString().slice(0, 10)}.jsonl`
+            a.click()
+            URL.revokeObjectURL(url)
+            setToast(`Exported ${logs.length} audit log records as JSON-L`)
+          }}
+          className="text-xs bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
         >
-          <Download size={13} /> Export Ledger
+          <Download size={13} /> Export JSON-L
         </Button>
       </div>
 
       <Card className="p-0 overflow-hidden">
         <div className="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center text-xs">
-          <span className="font-bold text-gray-800">Streaming Live Security Events</span>
+          <span className="font-bold text-gray-800">Recorded Audit Events ({logs.length})</span>
           <span className="text-emerald-700 font-semibold flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" /> WORM Ledger Connected
+            <span className="w-2 h-2 rounded-full bg-emerald-500" /> Loaded from database
           </span>
         </div>
 
@@ -413,11 +422,11 @@ export function AdminIntegrationsPage() {
   const [integrationsList, setIntegrationsList] = useState<PlatformIntegrationItem[]>([])
 
   const loadIntegrations = async () => {
-    if (!token) return
     setLoading(true)
     try {
       const res = await fetch("/api/admin/integrations", {
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
       const data = await res.json()
       if (res.ok && Array.isArray(data.integrations)) {
@@ -443,7 +452,7 @@ export function AdminIntegrationsPage() {
   }
 
   const handleSaveAndConnect = async () => {
-    if (!configureModal || !token) return
+    if (!configureModal) return
     if (apiKey.trim().length < 6 && !configureModal.apiKeyHint) {
       setModalError("Please enter a valid API Key or OAuth Client Secret (minimum 6 characters) to connect.")
       return
@@ -453,9 +462,10 @@ export function AdminIntegrationsPage() {
     try {
       const res = await fetch(`/api/admin/integrations/${configureModal.id}`, {
         method: "PUT",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           webhookUrl,
@@ -482,18 +492,23 @@ export function AdminIntegrationsPage() {
   }
 
   const handleDisconnect = async (item: PlatformIntegrationItem) => {
-    if (!token) return
     try {
       const res = await fetch(`/api/admin/integrations/${item.id}/disconnect`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
-      const data = await res.json()
+      const data = (await res.json().catch(() => ({}))) as {
+        integration?: PlatformIntegrationItem
+        error?: string
+      }
       if (res.ok && data.integration) {
         setIntegrationsList((prev) =>
-          prev.map((row) => (row.id === item.id ? data.integration : row)),
+          prev.map((row) => (row.id === item.id ? data.integration! : row)),
         )
         setToast(`Disconnected ${item.name}`)
+      } else {
+        setToast(data.error || `Failed to disconnect ${item.name}`)
       }
     } catch {
       setToast(`Failed to disconnect ${item.name}`)
@@ -501,15 +516,23 @@ export function AdminIntegrationsPage() {
   }
 
   const handleGlobalSync = async () => {
-    if (!token) return
     try {
       const res = await fetch("/api/admin/integrations/sync", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
-      const data = await res.json()
+      const data = (await res.json().catch(() => ({}))) as {
+        message?: string
+        error?: string
+        synced?: number
+      }
+      if (!res.ok) {
+        setToast(data.error || "Failed to trigger ecosystem sync")
+        return
+      }
       setToast(data.message || "Sync completed")
-      if (data.synced > 0) {
+      if ((data.synced ?? 0) > 0) {
         await loadIntegrations()
       }
     } catch {
@@ -760,10 +783,6 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
   const [loadError, setLoadError] = useState("")
 
   useEffect(() => {
-    if (!token) {
-      setLoading(false)
-      return
-    }
     let active = true
     setLoading(true)
     setLoadError("")
@@ -777,7 +796,8 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
     void (async () => {
       try {
         const res = await fetch(`/api/admin/analytics?timeframe=${tfParam}`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) {
           if (active) setLoadError("Could not load analytics from server.")

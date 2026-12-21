@@ -11,6 +11,10 @@ import {
 import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth, requireRole, type AuthUserPayload } from "../middleware/auth";
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
+import { notifyOrgRoles, notifyUser } from "../services/notificationService";
+import { generateInterviewIcs } from "../lib/ics";
+import { TERMINAL_STAGES } from "../lib/stages";
+import { applyApplicationStageTransition } from "../lib/stageTransitions";
 
 const router = Router();
 
@@ -174,6 +178,7 @@ const publishAvailabilitySchema = z.object({
 
 const bookSlotSchema = z.object({
   slotId: z.string().min(1, "slotId is required"),
+  applicationId: z.string().min(1, "Select an application to book this slot"),
   candidateName: z.string().optional(),
   bookedByCandidateName: z.string().optional(),
 });
@@ -380,7 +385,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
     ]);
 
     const interviewIds = interviews.map((i) => i.id);
-    const feedbacks =
+    const rawFeedbacks =
       interviewIds.length === 0
         ? []
         : await prisma.interviewFeedback.findMany({
@@ -397,6 +402,20 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
             },
             orderBy: { submittedAt: "desc" },
           });
+
+    // Blind scorecards (#172): INTERVIEWER only sees peer feedback on an interview
+    // after submitting their own scorecard, preventing anchoring bias.
+    const feedbacks =
+      user.role === "INTERVIEWER"
+        ? (() => {
+            const submittedInterviewIds = new Set(
+              rawFeedbacks.filter((f) => f.reviewerId === user.id).map((f) => f.interviewId),
+            );
+            return rawFeedbacks.filter(
+              (f) => f.reviewerId === user.id || submittedInterviewIds.has(f.interviewId),
+            );
+          })()
+        : rawFeedbacks;
 
     res.status(200).json({ interviews, availabilities, feedbacks });
   } catch (err) {
@@ -560,19 +579,23 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
         throw new SlotNotFoundError();
       }
 
-      // Booking must attach to the candidate's application, otherwise the
-      // interview never appears in that pipeline.
+      // Serialize concurrent bookings per candidate so overlapping slots cannot both pass (F07).
+      await tx.$queryRaw`SELECT id FROM "CandidateProfile" WHERE id = ${candidateProfileId} FOR UPDATE`;
+
+      // Booking must attach to an eligible (non-terminal) application, honoring explicit applicationId if provided (F04, F06).
       const bookedApplication = await tx.application.findFirst({
         where: {
+          id: data.applicationId,
           candidateId: candidateProfileId,
           job: { organizationId: avail.organizationId },
+          stage: { notIn: [...Array.from(TERMINAL_STAGES), "Rejected"] },
         },
         select: { id: true, stage: true },
         orderBy: { updatedAt: "desc" },
       });
       if (!bookedApplication) {
         throw new PastSlotError(
-          "You can only book interview slots for organizations you have applied to",
+          "No active eligible application found for this organization",
         );
       }
 
@@ -663,18 +686,30 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
         },
       });
 
-      // Move the application into the interview pipeline if it is still in an
-      // early stage; a booked interview used to leave the pipeline untouched.
+      // Move the application into the interview pipeline via the shared transition
+      // service so ApplicationStatusHistory is always recorded atomically (F05).
       const EARLY_STAGES = new Set(["Applied", "Under review", "Shortlisted"]);
       if (EARLY_STAGES.has(bookedApplication.stage)) {
-        await tx.application.update({
-          where: { id: bookedApplication.id },
-          data: { stage: "Interview" },
+        await applyApplicationStageTransition(tx, {
+          applicationId: bookedApplication.id,
+          toStage: "Interview",
+          actorId: req.user?.id ?? null,
+          actorEmail: req.user?.email ?? null,
+          note: "Interview slot self-booked by candidate",
         });
       }
 
       return { interview, slot };
     });
+
+    if (result.interview.organizationId) {
+      void notifyOrgRoles(result.interview.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+        category: "INTERVIEW",
+        title: "Interview slot booked",
+        detail: `${candidateName} booked ${result.interview.roundType}.`,
+        to: "/employer/interviews",
+      });
+    }
 
     res.status(201).json(result);
   } catch (err) {
@@ -855,6 +890,14 @@ router.post(
         },
       });
 
+      if (resolvedCandidateId) {
+        const profile = await prisma.candidateProfile.findUnique({
+          where: { id: resolvedCandidateId }, select: { userId: true },
+        });
+        if (profile) await notifyUser(profile.userId, {
+          category: "INTERVIEW", title: "Interview scheduled", detail: interview.title, to: "/candidate/interviews",
+        });
+      }
       res.status(201).json({ interview });
     } catch (err) {
       handleRouteError(res, err, "interviews/create");
@@ -898,6 +941,10 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       res.status(400).json({ error: "Invalid scheduledAt timestamp" });
       return;
     }
+    if (dt.getTime() < Date.now()) {
+      res.status(400).json({ error: "Cannot reschedule an interview into the past" });
+      return;
+    }
     parsedScheduledAt = dt;
   }
 
@@ -912,6 +959,7 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
         slotId: true,
         applicationId: true,
         candidateName: true,
+        durationMins: true,
         slot: {
           select: {
             bookedByCandidateId: true,
@@ -957,7 +1005,9 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
     // skip the overlap check that direct scheduling performs.
     const proposal = parsedScheduledAt;
     if (proposal && existing.candidateId) {
-      const proposalEnd = new Date(proposal.getTime() + 4 * 60 * 60_000);
+      const proposalEnd = new Date(
+        proposal.getTime() + Math.max(15, existing.durationMins || 45) * 60_000,
+      );
       const others = await prisma.interview.findMany({
         where: {
           id: { not: existing.id },
@@ -1025,6 +1075,37 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       return updated;
     });
 
+    // Cross-portal reschedule / cancellation notifications (#166)
+    if (mappedStatus === InterviewStatus.PENDING_RESCHEDULE && interview.organizationId) {
+      void notifyOrgRoles(interview.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+        category: "INTERVIEW",
+        title: `Reschedule requested: ${interview.candidateName}`,
+        detail: `${interview.roundType} (${interview.role}) — please confirm a new time slot.`,
+        to: "/employer/interviews",
+      });
+    } else if (
+      (mappedStatus === InterviewStatus.CANCELLED || Boolean(parsedScheduledAt)) &&
+      interview.candidateId &&
+      req.user!.role !== "CANDIDATE"
+    ) {
+      const candUser = await prisma.candidateProfile.findUnique({
+        where: { id: interview.candidateId },
+        select: { userId: true },
+      });
+      if (candUser?.userId) {
+        void notifyUser(candUser.userId, {
+          organizationId: interview.organizationId,
+          category: "INTERVIEW",
+          title:
+            mappedStatus === InterviewStatus.CANCELLED
+              ? `Interview cancelled · ${interview.company}`
+              : `Interview rescheduled · ${interview.company}`,
+          detail: `${interview.roundType} (${interview.role})`,
+          to: "/candidate/interviews",
+        });
+      }
+    }
+
     res.status(200).json({ interview });
   } catch (err) {
     handleRouteError(res, err, "interviews/update-status");
@@ -1083,6 +1164,7 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
         slotId: true,
         applicationId: true,
         candidateName: true,
+        durationMins: true,
         slot: {
           select: {
             bookedByCandidateId: true,
@@ -1100,6 +1182,13 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
 
     if (!existing) {
       res.status(404).json({ error: "Interview not found" });
+      return;
+    }
+
+    if (existing.status === InterviewStatus.CANCELLED) {
+      res.status(400).json({
+        error: "Cannot submit feedback for a cancelled interview",
+      });
       return;
     }
 
@@ -1214,11 +1303,129 @@ router.patch(
         data: { sharedWithCandidate: parsed.data.sharedWithCandidate },
       });
 
+      if (parsed.data.sharedWithCandidate && !feedback.sharedWithCandidate) {
+        const interviewRow = await prisma.interview.findUnique({
+          where: { id: feedback.interviewId },
+          select: {
+            roundType: true,
+            company: true,
+            candidate: { select: { userId: true } },
+          },
+        });
+        if (interviewRow?.candidate?.userId) {
+          void notifyUser(interviewRow.candidate.userId, {
+            organizationId: interviewOrgId,
+            category: "INTERVIEW",
+            title: `Interview feedback shared · ${interviewRow.company}`,
+            detail: `Feedback for your ${interviewRow.roundType} interview is now available.`,
+            to: "/candidate/interviews",
+          });
+        }
+      }
+
       res.status(200).json({ feedback: updated });
     } catch (err) {
       handleRouteError(res, err, "interviews/update-feedback-visibility");
     }
   },
 );
+
+// GET /api/interviews/:id/ics — Download calendar invite (.ics) with 1h reminder (#167)
+router.get("/:id/ics", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const interview = await prisma.interview.findUnique({
+      where: { id: String(req.params.id) },
+      include: {
+        candidate: { select: { userId: true } },
+        slot: { select: { availability: { select: { organizationId: true } } } },
+        application: { select: { job: { select: { organizationId: true } } } },
+      },
+    });
+    if (!interview) {
+      res.status(404).json({ error: "Interview not found" });
+      return;
+    }
+    const orgId =
+      interview.organizationId ??
+      interview.slot?.availability?.organizationId ??
+      interview.application?.job?.organizationId ??
+      null;
+    const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+    const isCandidate = req.user!.role === "CANDIDATE" && interview.candidate?.userId === req.user!.id;
+    const isOrgUser = EMPLOYER_ROLES.has(req.user!.role) && orgId != null && orgId === req.user!.organizationId;
+    if (!isSuperAdmin && !isCandidate && !isOrgUser) {
+      res.status(403).json({ error: "You do not have permission to download this invite" });
+      return;
+    }
+    const ics = generateInterviewIcs({
+      uid: interview.id,
+      title: `${interview.roundType}: ${interview.role} (${interview.company})`,
+      description: [
+        `Candidate: ${interview.candidateName}`,
+        `Format: ${interview.format}`,
+        interview.meetingLink ? `Meeting link: ${interview.meetingLink}` : "",
+        !isCandidate && interview.notes ? `Notes: ${interview.notes}` : "",
+      ].filter(Boolean).join("\n"),
+      location: interview.meetingLink || interview.format,
+      start: interview.scheduledAt,
+      durationMins: interview.durationMins,
+      organizerName: interview.company,
+    });
+    res.setHeader("Content-Type", "text/calendar; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="interview-${interview.id}.ics"`);
+    res.status(200).send(ics);
+  } catch (err) {
+    handleRouteError(res, err, "interviews/ics");
+  }
+});
+
+// POST /api/interviews/:id/accommodation — Candidate accessibility/accommodation request (#261)
+router.post("/:id/accommodation", requireAuth, requireRole("CANDIDATE"), async (req: Request, res: Response) => {
+  const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 600) : "";
+  if (!note) {
+    res.status(400).json({ error: "Please describe the accommodation you need" });
+    return;
+  }
+  try {
+    const candidateId = await resolveCandidateProfileId(req.user!);
+    const interview = await prisma.interview.findUnique({
+      where: { id: String(req.params.id) },
+      select: {
+        id: true,
+        candidateId: true,
+        candidateName: true,
+        organizationId: true,
+        roundType: true,
+        role: true,
+        notes: true,
+      },
+    });
+    if (!interview) {
+      res.status(404).json({ error: "Interview not found" });
+      return;
+    }
+    if (!candidateId || interview.candidateId !== candidateId) {
+      res.status(403).json({ error: "You do not have permission to update this interview" });
+      return;
+    }
+    const stamp = `[Accommodation Request ${new Date().toISOString().slice(0, 10)}]: ${note}`;
+    const updatedNotes = interview.notes ? `${interview.notes}\n${stamp}` : stamp;
+    await prisma.interview.update({
+      where: { id: interview.id },
+      data: { notes: updatedNotes },
+    });
+    if (interview.organizationId) {
+      void notifyOrgRoles(interview.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
+        category: "INTERVIEW",
+        title: `Accommodation requested: ${interview.candidateName}`,
+        detail: `${interview.roundType} (${interview.role}) — ${note.slice(0, 140)}`,
+        to: "/employer/interviews",
+      });
+    }
+    res.status(200).json({ ok: true, message: "Accommodation request sent to the hiring team." });
+  } catch (err) {
+    handleRouteError(res, err, "interviews/accommodation");
+  }
+});
 
 export default router;

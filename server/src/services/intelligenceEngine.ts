@@ -169,16 +169,25 @@ export function normalizeCtcToLakhs(raw: string | number | null | undefined): nu
   const isCrore = /\b(cr|crore|crores)\b/.test(text);
   const isLakh = /\b(l|lac|lacs|lakh|lakhs|lpa)\b/.test(text) || /\d\s*l\b/.test(text);
 
-  // Range e.g. "12-18 lpa" or "12 to 18 lpa"
-  const rangeMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)/);
+  // Range e.g. "12-18 lpa" or "8L - 1.2 Cr"
+  const rangeMatch = text.match(/(\d+(?:\.\d+)?)\s*(cr|crore|crores|l|lac|lacs|lakh|lakhs|lpa|k)?\s*(?:-|to)\s*(\d+(?:\.\d+)?)\s*(cr|crore|crores|l|lac|lacs|lakh|lakhs|lpa|k)?/);
   if (rangeMatch) {
     const low = parseFloat(rangeMatch[1]);
-    const high = parseFloat(rangeMatch[2]);
+    const lowUnit = rangeMatch[2] || "";
+    const high = parseFloat(rangeMatch[3]);
+    const highUnit = rangeMatch[4] || "";
+    const unitToLakhs = (val: number, unit: string): number => {
+      if (unit.startsWith("cr")) return val * 100;
+      if (unit === "k") return val / 100;
+      if (unit.startsWith("l")) return val;
+      if (isCrore && !lowUnit && !highUnit) return val * 100;
+      if (isLakh || val <= 1000) return val;
+      return val / 100000;
+    };
     if (Number.isFinite(low) && Number.isFinite(high)) {
-      const mid = (low + high) / 2;
-      if (isCrore) return Number((mid * 100).toFixed(2));
-      if (isLakh || mid <= 1000) return Number(mid.toFixed(2));
-      return Number((mid / 100000).toFixed(2));
+      const lowL = unitToLakhs(low, lowUnit || (highUnit.startsWith("cr") && low > high ? "l" : highUnit));
+      const highL = unitToLakhs(high, highUnit || lowUnit);
+      return Number(((lowL + highL) / 2).toFixed(2));
     }
   }
 
@@ -443,8 +452,9 @@ function computeInterviewAverage(feedbacks: ScorerFeedbackInput[]): number | nul
     ].filter((n): n is number => typeof n === "number" && Number.isFinite(n));
     if (rawNums.length > 0) {
       const avg = rawNums.reduce((a, b) => a + b, 0) / rawNums.length;
-      // Scale 1-5 -> 0-100, 1-10 -> 0-100, else clamp 0-100
-      const scaled = avg <= 5 ? avg * 20 : avg <= 10 ? avg * 10 : avg;
+      const maxVal = Math.max(...rawNums);
+      // Use max value in the feedback record to avoid the 5.0 vs 5.5 cliff on 1-10 rubrics
+      const scaled = maxVal <= 5 ? avg * 20 : maxVal <= 10 ? avg * 10 : avg;
       scores.push(Math.max(0, Math.min(100, scaled)));
     }
   }

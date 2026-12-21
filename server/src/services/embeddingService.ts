@@ -1,4 +1,5 @@
 import type { ResolvedAISettings } from "./aiProvider";
+import { assertSafeServiceUrlResolved } from "../lib/urlSafety";
 
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (!a.length || !b.length || a.length !== b.length) return 0;
@@ -33,6 +34,22 @@ function deterministicHashEmbedding(text: string): number[] {
   return norm > 0 ? vec.map((v) => v / norm) : vec;
 }
 
+export function getEmbeddingMetadata(settings?: ResolvedAISettings): {
+  model: string;
+  dim: number;
+} {
+  if (settings?.activeProvider === "ollama" && settings.ollamaUrl) {
+    return {
+      model: settings.ollamaModel || "nomic-embed-text",
+      dim: Number.parseInt(process.env.QDRANT_VECTOR_DIM ?? "64", 10) || 64,
+    };
+  }
+  return {
+    model: "hash-bow-64",
+    dim: 64,
+  };
+}
+
 export async function embedText(
   text: string,
   settings?: ResolvedAISettings,
@@ -42,7 +59,11 @@ export async function embedText(
 
   if (settings?.activeProvider === "ollama" && settings.ollamaUrl) {
     try {
-      const base = settings.ollamaUrl.replace(/\/+$/, "");
+      const safeOllama = await assertSafeServiceUrlResolved(settings.ollamaUrl, {
+        label: "Ollama URL",
+        env: "OLLAMA_ALLOW_PRIVATE",
+      });
+      const base = safeOllama.url;
       const res = await fetch(`${base}/api/embeddings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

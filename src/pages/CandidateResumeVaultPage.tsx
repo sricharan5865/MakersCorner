@@ -36,7 +36,7 @@ export function CandidateResumeVaultPage() {
     candidateProfile,
     jobsList,
   } = useAppState()
-  const { token } = useAuth()
+  const { token, user } = useAuth()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [selectedFileName, setSelectedFileName] = useState("")
@@ -56,7 +56,8 @@ export function CandidateResumeVaultPage() {
     return () => clearTimeout(timer)
   }, [toast])
 
-  const hasApiToken = Boolean(token && !token.startsWith("demo-local-"))
+  const hasApiToken = Boolean(user && (!token || !token.startsWith("demo-local-")))
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
 
   const setDefaultVersion = async (id: string) => {
     const previousVersions = versions
@@ -67,7 +68,8 @@ export function CandidateResumeVaultPage() {
       try {
         const res = await fetch(`/api/resumes/${encodeURIComponent(id)}/default`, {
           method: "PATCH",
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
         })
         if (!res.ok) {
           setVersions(previousVersions)
@@ -106,7 +108,8 @@ export function CandidateResumeVaultPage() {
     if (hasApiToken && !cv.id.startsWith("cv-ver-")) {
       try {
         const res = await fetch(`/api/resumes/${encodeURIComponent(cv.id)}/download`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
         })
         if (res.ok) {
           const blob = await res.blob()
@@ -145,13 +148,19 @@ export function CandidateResumeVaultPage() {
     }
     const previousVersions = versions
     const target = versions.find((v) => v.id === id)
-    setVersions(versions.filter((v) => v.id !== id))
+    const remaining = versions.filter((v) => v.id !== id)
+    const nextVersions =
+      target?.isDefault && remaining.length > 0
+        ? remaining.map((v, idx) => ({ ...v, isDefault: idx === 0 }))
+        : remaining
+    setVersions(nextVersions)
 
     if (hasApiToken && !id.startsWith("cv-ver-")) {
       try {
         const res = await fetch(`/api/resumes/${encodeURIComponent(id)}`, {
           method: "DELETE",
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
         })
         if (!res.ok) {
           setVersions(previousVersions)
@@ -220,7 +229,8 @@ export function CandidateResumeVaultPage() {
 
         const res = await fetch("/api/resumes/upload", {
           method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
           body: formData,
         })
         if (!res.ok) {
@@ -286,9 +296,10 @@ export function CandidateResumeVaultPage() {
     try {
       const res = await fetch("/api/ai/career-assistant", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...authHeaders,
         },
         body: JSON.stringify({
           prompt: `Suggest concise resume tailoring points for "${target.title}" targeting ${tailorTargetRole}.`,
@@ -341,7 +352,10 @@ export function CandidateResumeVaultPage() {
             Maintain specialized resume variations tailored to different roles (e.g. Fintech UX vs. AI Agent Design). Select the optimal version when applying to maximize ATS recruiter match scores.
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <Button variant="secondary" onClick={() => navigate("/candidate/cv-builder")}>
+            <FilePlus size={15} /> Build ATS CV
+          </Button>
           <Button variant="secondary" onClick={() => navigate("/candidate/application-studio")}>
             <WandSparkles size={15} /> Application Studio
           </Button>

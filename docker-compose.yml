@@ -35,10 +35,64 @@ services:
       SERVE_STATIC: "true"
       TRUST_PROXY_HOPS: "1"
       DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/makerscorner?schema=public"
-      JWT_SECRET: "${JWT_SECRET:-local-dev-docker-secret-change-me}"
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET environment variable must be set}"
     volumes:
       - uploads_data:/app/server/uploads
+
+  opensearch:
+    profiles: ["enterprise-search"]
+    image: opensearchproject/opensearch:2.18.0
+    container_name: makerscorner-opensearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - DISABLE_INSTALL_DEMO_CONFIG=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "127.0.0.1:${OPENSEARCH_HOST_PORT:-9200}:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  qdrant:
+    profiles: ["enterprise-search"]
+    image: qdrant/qdrant:v1.12.6
+    container_name: makerscorner-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QDRANT_HOST_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    profiles: ["enterprise-search"]
+    image: edoburu/pgbouncer:1.23.1-p3
+    container_name: makerscorner-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/makerscorner"
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "500"
+      DEFAULT_POOL_SIZE: "25"
+    ports:
+      - "127.0.0.1:${PGBOUNCER_HOST_PORT:-6432}:5432"
 
 volumes:
   postgres_data:
   uploads_data:
+  opensearch_data:
+  qdrant_data:

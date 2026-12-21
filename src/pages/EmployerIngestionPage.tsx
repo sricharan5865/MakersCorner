@@ -76,7 +76,6 @@ export function EmployerIngestionPage() {
   const [resolving, setResolving] = useState(false)
 
   const fetchData = useCallback(async () => {
-    if (!token) return
     setLoading(true)
     setError("")
     try {
@@ -85,12 +84,15 @@ export function EmployerIngestionPage() {
       if (sourceFilter !== "ALL") params.set("source", sourceFilter)
       const qs = params.toString() ? `?${params.toString()}` : ""
 
+      const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
       const [logsRes, pendingRes] = await Promise.all([
         fetch(`/api/ingestion/logs${qs}`, {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
         }),
         fetch("/api/ingestion/pending-cvs", {
-          headers: { Authorization: `Bearer ${token}` },
+          credentials: "include",
+          headers: authHeaders,
         }),
       ])
 
@@ -168,12 +170,12 @@ export function EmployerIngestionPage() {
   }, [logs])
 
   async function handleReEvaluate(logId: string) {
-    if (!token) return
     setReEvaluatingId(logId)
     try {
       const res = await fetch(`/api/ingestion/logs/${logId}/re-evaluate`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
       const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string }
       if (!res.ok) {
@@ -188,14 +190,15 @@ export function EmployerIngestionPage() {
   }
 
   async function handleResolveDuplicate() {
-    if (!token || !resolveTarget) return
+    if (!resolveTarget) return
     setResolving(true)
     try {
       const res = await fetch("/api/ingestion/resolve-duplicate", {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           logId: resolveTarget.id,
