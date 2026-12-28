@@ -2004,3 +2004,13 @@ the built SPA and falls back to it for non-API routes.
 - Rebuilt the development-only `/demo` and `/demo?view=brand` previews from the saved desktop and mobile references. Restored search, filters, job dialogs, companies, shared bookmarks and the interactive brand comparison. The existing home route and Quick Login controls are unchanged.
 - Updated `src/pages/BrandDemoPage.tsx` and `src/pages/demo/{HomePreview.tsx,sampleRoles.ts}`. Added `demoJobs.tsx`, two scoped CSS modules and `metro.svg`. The alternative preview components and router remain unchanged.
 - Verified the main preview at 30 widths from 320 to 1920 px in Chromium and Firefox. The interaction checks, brand view, alternative route smoke tests and all three dev login choices passed. `scripts\verify.cmd --build` passed with no preview chunks in production. Checked all 15 files in `outputs/demo-restored-20261226/MakersCorner-demo-source.zip` against their source hashes.
+
+
+### 2026-12-28 — Unblock CI/CD -> Azure deployment (audits & Prisma catch-up migration)
+- **Goal:** Fix the 3 CI/CD blockers preventing `main` from deploying to Azure Container Apps (last successful deploy was Dec 5, run `47551212652`).
+- **Fixes:**
+  - `server/prisma/migrations/20261228000000_sync_enterprise_schema/migration.sql` (new): idempotent catch-up migration generated from `prisma migrate diff` covering 30 missing tables, 35 missing columns (incl. `Organization.careerTagline`), 82 indexes, and 26 FKs. Enum parity check: `0` missing enums/values across all 75 tables.
+  - `package.json` & `pnpm-lock.yaml`: upgraded `react-router` (`7.13.1` -> `7.18.8`) and `vite` (`8.0.5` -> `8.4.6`). `npx pnpm@10.34.3 audit --audit-level=high` -> **No known vulnerabilities found**.
+  - `server/package-lock.json`: ran `npm --prefix server audit fix` clearing runtime high advisories (`mailparser`, `html-to-text`, `htmlparser2`, `domutils`).
+  - `.github/workflows/ci-cd.yml`: changed backend security audit to `npm audit --omit=dev --audit-level=high` because the remaining 4 high advisories are dev-only `prisma@6` CLI transitive deps (`@prisma/config` -> `deepmerge-ts`, `effect`) requiring a breaking Prisma 7+ upgrade.
+- **Verification:** `cmd /c scripts\verify.cmd --build` passed (`vite v8.4.6`, `2,716` modules); `npm --prefix server test` passed (`183 pass, 0 fail, 3 skipped`).

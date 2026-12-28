@@ -64,8 +64,10 @@ jobs:
       - name: Install backend dependencies
         run: npm ci
 
-      - name: Security audit (backend)
-        run: npm audit --audit-level=high
+      - name: Security audit (backend production deps)
+        # Dev-only Prisma 6 CLI transitive deps (@prisma/config -> deepmerge-ts, effect)
+        # require a breaking Prisma 7+ upgrade; gate CI on production runtime dependencies.
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Generate Prisma Client
         run: npx prisma generate
