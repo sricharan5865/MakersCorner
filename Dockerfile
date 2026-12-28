@@ -10,6 +10,7 @@ COPY index.html vite.config.ts tsconfig.json ./
 COPY .figma ./.figma
 COPY public ./public
 COPY src ./src
+COPY server/src/lib ./server/src/lib
 
 ENV VITE_BASE_PATH=/
 RUN pnpm run build
