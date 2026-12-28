@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import mammoth from "mammoth";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
@@ -9,6 +10,7 @@ import {
   buildAtsCvPlainText,
   computeAtsCvScore,
   generateAtsCvDocxBuffer,
+  generateReviewedDocx,
 } from "../services/atsCvDocxGenerator";
 import {
   ensureCandidateProfileId,
@@ -16,12 +18,93 @@ import {
   resolveCandidateProfileId,
 } from "../lib/routeHelpers";
 import { EMPLOYER_ROLES } from "../lib/roles";
+import { openReviewJob } from "../lib/resumeReview";
 import { isCandidateDiscoverableToOrg } from "../lib/privacy";
 import { requireAuth } from "../middleware/auth";
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
-import { extractTextFromFile } from "../services/resumeParser";
+import {
+  detectTruncatedResumeText,
+  extractTextFromFile,
+} from "../services/resumeParser";
 import { extractSkillsHeuristic, getEffectiveAISettings, parseResumeWithAI } from "../services/aiProvider";
 import { indexCandidateResume } from "../services/ragSearch";
+import { calculateDeterministicOwnCategory } from "../services/atsScoring";
+import { scoreCandidateForJob } from "../services/intelligenceEngine";
+
+async function rescoreActiveApplications(
+  tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0],
+  candidateId: string,
+): Promise<void> {
+  const [profile, applications] = await Promise.all([
+    tx.candidateProfile.findUnique({
+      where: { id: candidateId },
+      include: {
+        resumeChunks: {
+          select: { section: true, text: true, embedding: true },
+          take: 20,
+        },
+      },
+    }),
+    tx.application.findMany({
+      where: {
+        candidateId,
+        stage: { notIn: ["Rejected", "Withdrawn", "Hired", "Joined"] },
+      },
+      take: 200,
+      include: {
+        job: true,
+        interviews: {
+          include: {
+            feedbacks: {
+              select: {
+                technicalScore: true,
+                problemSolvingScore: true,
+                communicationScore: true,
+                cultureScore: true,
+                recommendation: true,
+              },
+            },
+          },
+        },
+      },
+    }),
+  ]);
+  if (!profile || applications.length === 0) return;
+  const orgIds = Array.from(new Set(applications.map((a) => a.job.organizationId)));
+  const [configs, hireCounts] = await Promise.all([
+    tx.algorithmConfig.findMany({ where: { organizationId: { in: orgIds } }, take: 200 }),
+    Promise.all(
+      orgIds.map(async (orgId) => [
+        orgId,
+        await tx.application.count({
+          where: {
+            stage: { in: ["Hired", "Joined"] },
+            job: { organizationId: orgId },
+          },
+        }),
+      ] as const),
+    ),
+  ]);
+  const configByOrg = new Map(configs.map((c) => [c.organizationId, c]));
+  const countByOrg = new Map(hireCounts);
+  for (const app of applications) {
+    const breakdown = scoreCandidateForJob(
+      profile,
+      app.job,
+      configByOrg.get(app.job.organizationId) ?? null,
+      app.interviews.flatMap((iv) => iv.feedbacks),
+      countByOrg.get(app.job.organizationId) ?? 0,
+    );
+    await tx.application.update({
+      where: { id: app.id },
+      data: {
+        matchScore: breakdown.score,
+        aiDecision: breakdown.aiDecision,
+        scoreBreakdown: JSON.parse(JSON.stringify(breakdown)),
+      },
+    });
+  }
+}
 
 const router = Router();
 
@@ -74,7 +157,12 @@ function handleResumeUpload(req: Request, res: Response, next: NextFunction): vo
       return;
     }
     if (err instanceof Error) {
-      res.status(400).json({ error: err.message });
+      if (err.message === "Only .pdf, .doc, and .docx files are allowed") {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      console.error("[resumes/upload] Unexpected upload error:", err);
+      res.status(500).json({ error: "File upload failed" });
       return;
     }
     next();
@@ -97,7 +185,7 @@ async function hasValidFileSignature(
     if (bytesRead < 4) return false;
 
     if (extension === ".pdf") {
-      return buffer.subarray(0, bytesRead).toString("latin1").includes("%PDF");
+      return buffer.subarray(0, Math.min(bytesRead, 5)).toString("ascii") === "%PDF-";
     }
     if (extension === ".docx") {
       // OOXML files are ZIP containers.
@@ -124,7 +212,9 @@ async function hasValidFileSignature(
   } catch {
     return false;
   } finally {
-    await handle?.close().catch(() => undefined);
+    await handle?.close().catch((err) => {
+      console.warn("[resumes] Failed to close file handle:", err);
+    });
   }
 }
 
@@ -157,8 +247,14 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
       const resumes = await prisma.resumeVersion.findMany({
         where: { candidateId },
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
+        take: 100,
       });
-      res.status(200).json({ resumes });
+      res.status(200).json({
+        resumes: resumes.map((r) => ({
+          ...r,
+          truncationWarning: detectTruncatedResumeText(r.extractedText),
+        })),
+      });
       return;
     }
 
@@ -169,16 +265,21 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         where: targetCandidateId ? { candidateId: targetCandidateId } : undefined,
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
         take: 100,
+        omit: { extractedText: true },
       });
       // Extracted resume text is private candidate data; list views only need
       // metadata.
       res.status(200).json({
-        resumes: resumes.map(({ extractedText: _text, ...rest }) => rest),
+        resumes,
       });
       return;
     }
 
     if (EMPLOYER_ROLES.has(user.role)) {
+      if (user.role === "INTERVIEWER") {
+        res.status(403).json({ error: "Insufficient permissions for this action" });
+        return;
+      }
       if (!user.organizationId || user.organizationId.startsWith("demo-")) {
         res.status(403).json({ error: "Organization membership is required" });
         return;
@@ -189,16 +290,26 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         where: {
           ...(targetCandidateId ? { candidateId: targetCandidateId } : {}),
           candidate: {
-            applications: {
-              some: { job: { organizationId: user.organizationId } },
-            },
+            OR: [
+              {
+                applications: {
+                  some: { job: { organizationId: user.organizationId } },
+                },
+              },
+              {
+                messageThreads: {
+                  some: { organizationId: user.organizationId },
+                },
+              },
+            ],
           },
         },
         orderBy: [{ isDefault: "desc" }, { createdAt: "desc" }],
         take: 100,
+        omit: { extractedText: true },
       });
       res.status(200).json({
-        resumes: resumes.map(({ extractedText: _text, ...rest }) => rest),
+        resumes,
       });
       return;
     }
@@ -338,6 +449,22 @@ router.get("/autofill", requireAuth, async (req: Request, res: Response) => {
   }
 });
 
+const uploadResumeMetaSchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1, "Resume title is required")
+    .max(160, "Resume title is too long (max 160 characters)"),
+  targetRole: z.string().trim().max(200).optional(),
+  atsScore: z.union([z.string().max(40), z.number().finite()]).optional(),
+  primarySkills: z
+    .union([
+      z.string().max(4000),
+      z.array(z.string().max(100)).max(100),
+    ])
+    .optional(),
+});
+
 router.post(
   "/upload",
   requireAuth,
@@ -350,24 +477,17 @@ router.post(
       return;
     }
 
-    const body = req.body as {
-      title?: string;
-      targetRole?: string;
-      atsScore?: string | number;
-      primarySkills?: string | string[];
-    };
+    const parsedBody = uploadResumeMetaSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      await safeUnlink(req.file?.path);
+      res.status(400).json({
+        error: parsedBody.error.issues[0]?.message || "Invalid resume metadata",
+      });
+      return;
+    }
 
-    const title = body.title?.trim();
-    if (!title) {
-      await safeUnlink(req.file?.path);
-      res.status(400).json({ error: "Resume title is required" });
-      return;
-    }
-    if (title.length > 160) {
-      await safeUnlink(req.file?.path);
-      res.status(400).json({ error: "Resume title is too long (max 160 characters)" });
-      return;
-    }
+    const body = parsedBody.data;
+    const title = body.title;
 
     if (!req.file) {
       res.status(400).json({ error: "Resume file (.pdf, .doc, .docx) is required" });
@@ -391,23 +511,40 @@ router.post(
         return;
       }
 
+      // Pre-check 5-resume limit before expensive text extraction and AI parsing (#20).
+      const preCount = await prisma.resumeVersion.count({ where: { candidateId } });
+      if (preCount >= 5) {
+        await safeUnlink(req.file?.path);
+        res.status(400).json({ error: "Maximum of 5 resume versions allowed" });
+        return;
+      }
+
       const file = req.file;
-      const fileName = file.originalname;
+      const fileName = path.basename(file.originalname || "resume.pdf").replace(/[\r\n]/g, "_").slice(0, 200);
       const fileUrl = `/uploads/${file.filename}`;
       const fileSize = `${Math.max(0.1, file.size / (1024 * 1024)).toFixed(1)} MB`;
 
-      let primarySkills: string[] = [];
+      let rawSkills: string[] = [];
       if (Array.isArray(body.primarySkills)) {
-        primarySkills = body.primarySkills;
+        rawSkills = body.primarySkills.map(String);
       } else if (typeof body.primarySkills === "string" && body.primarySkills.trim()) {
         try {
           const parsed = JSON.parse(body.primarySkills);
-          if (Array.isArray(parsed)) primarySkills = parsed.map(String);
+          if (Array.isArray(parsed)) rawSkills = parsed.map(String);
         } catch {
-          primarySkills = body.primarySkills
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
+          rawSkills = body.primarySkills.split(",");
+        }
+      }
+      const skillSeen = new Set<string>();
+      let primarySkills: string[] = [];
+      for (const s of rawSkills) {
+        const trimmed = s.trim().slice(0, 80);
+        if (!trimmed) continue;
+        const key = trimmed.toLowerCase();
+        if (!skillSeen.has(key)) {
+          skillSeen.add(key);
+          primarySkills.push(trimmed);
+          if (primarySkills.length >= 40) break;
         }
       }
 
@@ -423,8 +560,23 @@ router.post(
         primarySkills = aiParsed.skills;
       }
 
-      // BUG-039: Never trust candidate-supplied atsScore; always use AI-computed score.
-      const atsScore = aiParsed.atsScore;
+      // BUG-039: Never trust candidate-supplied atsScore; always compute server-side.
+      // When no AI provider produces a score (aiParsed.atsScore === 0), fall back to
+      // deterministic ATS competency scoring (returns null for blank/scanned PDFs).
+      const detFallback =
+        aiParsed.atsScore > 0
+          ? null
+          : calculateDeterministicOwnCategory({
+              email: req.user!.email,
+              headline: body.targetRole?.trim() || aiParsed.headline || "",
+              summary: aiParsed.summary || "",
+              skills: primarySkills,
+              experienceJson: aiParsed.experience,
+              extractedText,
+              allowAiMatching: false,
+            });
+      const atsScore =
+        aiParsed.atsScore > 0 ? aiParsed.atsScore : detFallback?.score ?? null;
 
       const resume = await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "CandidateProfile" WHERE id = ${candidateId} FOR UPDATE`;
@@ -471,8 +623,8 @@ router.post(
               resumeText: extractedText.slice(0, 25000),
               skills: mergedSkills,
               ...(currentProfile.summary ? {} : { summary: aiParsed.summary }),
-              ...(currentProfile.headline === "Open to opportunities" && aiParsed.headline
-                ? { headline: aiParsed.headline }
+              ...(!currentProfile.headline || currentProfile.headline === "Open to opportunities"
+                ? (aiParsed.headline ? { headline: aiParsed.headline } : {})
                 : {}),
               parsedMetaJson: JSON.parse(
                 JSON.stringify({
@@ -483,6 +635,9 @@ router.post(
               ),
             },
           });
+          if (mergedSkills.length > currentProfile.skills.length) {
+            await rescoreActiveApplications(tx, candidateId);
+          }
         }
 
         return created;
@@ -495,9 +650,17 @@ router.post(
         skills: primarySkills,
         headline: aiParsed.headline,
         organizationId: req.user!.organizationId,
-      }).catch(() => undefined);
+      }).catch((err) => {
+        console.warn("[resumes/upload] Failed to index candidate resume:", err);
+      });
 
-      res.status(201).json({ resume, parsed: aiParsed });
+      res.status(201).json({
+        resume: {
+          ...resume,
+          truncationWarning: detectTruncatedResumeText(extractedText),
+        },
+        parsed: aiParsed,
+      });
     } catch (err) {
       await safeUnlink(req.file?.path);
       if (err instanceof ResumeLimitError) {
@@ -526,7 +689,11 @@ async function authorizeResumeRead(req: Request, resumeId: string) {
   const isOwningCandidate = resume.candidate.userId === user.id;
 
   let isAuthorizedEmployer = false;
-  if (!isSuperAdmin && !isOwningCandidate && user.role !== "CANDIDATE" && user.organizationId) {
+  const isEmployerReadRole =
+    user.role === "RECRUITER" ||
+    user.role === "HIRING_MANAGER" ||
+    user.role === "COMPANY_ADMIN";
+  if (!isSuperAdmin && !isOwningCandidate && isEmployerReadRole && user.organizationId) {
     const [orgLink, callerOrg] = await Promise.all([
       prisma.candidateProfile.findFirst({
         where: {
@@ -599,6 +766,25 @@ router.get("/:id/preview", requireAuth, async (req: Request, res: Response) => {
     const extractedText = resume.extractedText || "";
     const needsOcr = meta.needsOcr === true || (isPdf && !extractedText.trim());
 
+    if (!auth.isOwningCandidate) {
+      await prisma.auditLog.create({
+        data: {
+          actorId: auth.user.id,
+          action: "RESUME_PREVIEWED",
+          targetType: "ResumeVersion",
+          targetId: resume.id,
+          metadata: {
+            candidateId: resume.candidateId,
+            organizationId: auth.user.organizationId ?? null,
+            actorEmail: auth.user.email,
+            fileName: resume.fileName,
+          },
+        },
+      }).catch((err) => {
+        console.warn("[resumes/preview] Failed to write preview audit log:", err);
+      });
+    }
+
     res.setHeader("Cache-Control", "private, no-store");
     res.status(200).json({
       id: resume.id,
@@ -614,6 +800,75 @@ router.get("/:id/preview", requireAuth, async (req: Request, res: Response) => {
     });
   } catch (err) {
     handleRouteError(res, err, "resumes/preview");
+  }
+});
+
+router.get("/:id/html", requireAuth, async (req: Request, res: Response) => {
+  const resumeId = String(req.params.id);
+  try {
+    const auth = await authorizeResumeRead(req, resumeId);
+    if (auth.status !== 200) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+
+    const { resume } = auth;
+    if (!resume.fileUrl || !resume.fileUrl.startsWith("/uploads/")) {
+      res.status(404).json({ error: "No uploaded file available for this resume" });
+      return;
+    }
+
+    const diskPath = path.resolve(uploadsDir, path.basename(resume.fileUrl));
+    if (!diskPath.startsWith(uploadsDir + path.sep)) {
+      res.status(400).json({ error: "Invalid file path" });
+      return;
+    }
+
+    const ext = path.extname(resume.fileName || diskPath).toLowerCase();
+    if (ext !== ".docx") {
+      res.status(415).json({ error: "Inline HTML preview is supported for DOCX files only" });
+      return;
+    }
+
+    try {
+      await fs.promises.access(diskPath, fs.constants.R_OK);
+    } catch {
+      res.status(404).json({ error: "Resume file not found on disk" });
+      return;
+    }
+
+    const result = await mammoth.convertToHtml({ path: diskPath });
+    const sanitizedBody = (result.value || "")
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<iframe[\s\S]*?<\/iframe>/gi, "")
+      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/javascript:/gi, "");
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; color: #0f172a; line-height: 1.55; max-width: 780px; margin: 0 auto; padding: 28px 32px; background: #fff; font-size: 13.5px; }
+  h1, h2, h3 { color: #0f172a; margin-top: 1.1em; margin-bottom: 0.35em; line-height: 1.25; }
+  h1 { font-size: 20px; border-bottom: 1.5px solid #e2e8f0; padding-bottom: 6px; }
+  h2 { font-size: 15px; color: #0369a1; border-bottom: 1px solid #f1f5f9; padding-bottom: 3px; }
+  p { margin: 0.35em 0; }
+  ul, ol { margin: 0.35em 0; padding-left: 20px; }
+  li { margin: 0.18em 0; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+  td, th { border: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
+</style>
+</head>
+<body>${sanitizedBody}</body>
+</html>`;
+
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.json({ html, fileName: resume.fileName });
+  } catch (err) {
+    handleRouteError(res, err, "resumes/html");
   }
 });
 
@@ -648,7 +903,7 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
       return;
     }
 
-    if (!isOwningCandidate && !inline) {
+    if (!isOwningCandidate) {
       await prisma.auditLog.create({
         data: {
           actorId: user.id,
@@ -660,9 +915,12 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
             organizationId: user.organizationId ?? null,
             actorEmail: user.email,
             fileName: resume.fileName,
+            inline,
           },
         },
-      }).catch(() => undefined);
+      }).catch((err) => {
+        console.warn("[resumes/download] Failed to write download audit log:", err);
+      });
     }
 
     const downloadName = path.basename(resume.fileName || "resume.pdf").replace(/["\r\n]/g, "_");
@@ -678,6 +936,7 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
       res.setHeader("Content-Type", "application/msword");
     }
     res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader(
       "Content-Disposition",
       `${inline ? "inline" : "attachment"}; filename="${downloadName}"`,
@@ -723,6 +982,7 @@ router.patch("/:id/default", requireAuth, async (req: Request, res: Response) =>
 
     const targetCandidateId = existing.candidateId;
     const resume = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "CandidateProfile" WHERE id = ${targetCandidateId} FOR UPDATE`;
       await tx.resumeVersion.updateMany({
         where: { candidateId: targetCandidateId },
         data: { isDefault: false },
@@ -773,30 +1033,39 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
       return;
     }
 
-    // Deleting a resume used to null out Application.resumeId on every past
-    // application, silently detaching it from hiring history (#21).
-    const linkedApplications = await prisma.application.count({
-      where: { resumeId },
-    });
-    // Nobody, including a platform admin, may detach a resume from the hiring
-    // record it is attached to.
-    if (linkedApplications > 0) {
-      res.status(409).json({
-        error: `This resume is attached to ${linkedApplications} application${
-          linkedApplications === 1 ? "" : "s"
-        } in hiring history and cannot be deleted. Set another resume as default instead.`,
-      });
-      return;
-    }
+    // Lock ResumeVersion & CandidateProfile and check linked applications inside
+    // the transaction to prevent TOCTOU races with apply / default swap (#21, #46).
+    const deleteResult = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "CandidateProfile" WHERE id = ${existing.candidateId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "ResumeVersion" WHERE id = ${resumeId} FOR UPDATE`;
 
-    const deleted = await prisma.$transaction(async (tx) => {
+      const current = await tx.resumeVersion.findUnique({
+        where: { id: resumeId },
+        select: { id: true, candidateId: true, fileUrl: true, isDefault: true },
+      });
+      if (!current) {
+        return { status: 404 as const, error: "Resume not found" };
+      }
+
+      const linkedApplications = await tx.application.count({
+        where: { resumeId },
+      });
+      if (linkedApplications > 0) {
+        return {
+          status: 409 as const,
+          error: `This resume is attached to ${linkedApplications} application${
+            linkedApplications === 1 ? "" : "s"
+          } in hiring history and cannot be deleted. Set another resume as default instead.`,
+        };
+      }
+
       const removed = await tx.resumeVersion.delete({
         where: { id: resumeId },
       });
 
-      if (existing.isDefault) {
+      if (current.isDefault) {
         const newestRemaining = await tx.resumeVersion.findFirst({
-          where: { candidateId: existing.candidateId },
+          where: { candidateId: current.candidateId },
           orderBy: { createdAt: "desc" },
           select: { id: true },
         });
@@ -808,8 +1077,14 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
         }
       }
 
-      return removed;
+      return { status: 200 as const, removed };
     });
+
+    if (deleteResult.status !== 200) {
+      res.status(deleteResult.status).json({ error: deleteResult.error });
+      return;
+    }
+    const deleted = deleteResult.removed;
 
     if (deleted.fileUrl && deleted.fileUrl.startsWith("/uploads/")) {
       const diskPath = path.resolve(
@@ -891,7 +1166,7 @@ const atsCvSchema = z.object({
   setAsDefault: z.boolean().optional(),
 });
 
-router.post("/build-download", requireAuth, async (req: Request, res: Response) => {
+router.post("/build-download", requireAuth, resumeUploadLimiter, async (req: Request, res: Response) => {
   const parsed = atsCvSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid CV payload" });
@@ -915,6 +1190,52 @@ router.post("/build-download", requireAuth, async (req: Request, res: Response) 
   }
 });
 
+router.post("/reviewed", requireAuth, resumeUploadLimiter, async (req: Request,res: Response) => {
+  if (req.user!.role !== "CANDIDATE") { res.status(403).json({error:"Candidate access required."}); return; }
+  const input=z.object({
+    resumeId:z.string().min(1).max(100), jobId:z.string().min(1).max(100),
+    text:z.string().trim().min(30).max(25000), reviewed:z.literal(true)
+  }).safeParse(req.body);
+  if(!input.success){res.status(400).json({error:"Review the draft and confirm 30 to 25,000 characters."});return;}
+  const {resumeId,jobId,text}=input.data;
+  let pendingFile:string|null=null;
+  try {
+    const candidateId=await resolveCandidateProfileId(req.user!);
+    if(!candidateId){res.status(404).json({error:"Candidate profile not found."});return;}
+    const job=await prisma.job.findFirst({where:openReviewJob(jobId),select:{title:true,organization:{select:{name:true}}}});
+    if(!job){res.status(404).json({error:"This job is no longer open."});return;}
+    const file=generateReviewedDocx(text);
+    const filename=crypto.randomUUID()+".docx";
+    const pathOnDisk=path.resolve(uploadsDir,filename);
+    const title=(job.title+" · "+job.organization.name).slice(0,160);
+    const skills=extractSkillsHeuristic(text);
+    const saved=await prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM "CandidateProfile" WHERE id = ${candidateId} FOR UPDATE`;
+      const source=await tx.resumeVersion.findFirst({where:{id:resumeId,candidateId},select:{id:true}});
+      if(!source)return null;
+      if(await tx.resumeVersion.count({where:{candidateId}})>=5)throw new ResumeLimitError();
+      await fs.promises.mkdir(uploadsDir,{recursive:true});
+      pendingFile=pathOnDisk;
+      await fs.promises.writeFile(pathOnDisk,file,{flag:"wx"});
+      const generated=await tx.resumeVersion.create({data:{
+        candidateId,title,fileName:"Tailored_CV.docx",fileUrl:"/uploads/"+filename,
+        fileSize:Math.ceil(file.length/1024)+" KB",targetRole:job.title,primarySkills:skills,
+        extractedText:text,isDefault:false
+      }, select:{id:true,title:true,fileName:true,targetRole:true,fileSize:true,primarySkills:true,isDefault:true}});
+      await tx.auditLog.create({data:{actorId:req.user!.id,action:"RESUME_TAILORED",targetType:"ResumeVersion",
+        targetId:generated.id,metadata:{sourceId:resumeId,jobId}}});
+      return generated;
+    });
+    if(!saved){res.status(404).json({error:"The original résumé is unavailable."});return;}
+    pendingFile=null;
+    res.status(201).json({resume:saved});
+  } catch(err){
+    await safeUnlink(pendingFile);
+    if(err instanceof ResumeLimitError){res.status(409).json({error:err.message});return;}
+    handleRouteError(res,err,"resumes/reviewed");
+  }
+});
+
 router.post("/build", requireAuth, resumeUploadLimiter, async (req: Request, res: Response) => {
   if (req.user!.role !== "CANDIDATE") {
     res.status(403).json({ error: "Only candidates can save built resumes to a resume vault" });
@@ -931,6 +1252,12 @@ router.post("/build", requireAuth, resumeUploadLimiter, async (req: Request, res
     const candidateId = await ensureCandidateProfileId(req.user!);
     if (!candidateId) {
       res.status(404).json({ error: "Candidate profile not found" });
+      return;
+    }
+    // Pre-check 5-resume limit before generating DOCX and writing to disk (#20).
+    const preCount = await prisma.resumeVersion.count({ where: { candidateId } });
+    if (preCount >= 5) {
+      res.status(400).json({ error: "Maximum of 5 resume versions allowed" });
       return;
     }
     const cv = parsed.data;
@@ -960,6 +1287,7 @@ router.post("/build", requireAuth, resumeUploadLimiter, async (req: Request, res
       const existing = await tx.resumeVersion.findMany({
         where: { candidateId },
         select: { id: true, isDefault: true },
+        take: 100,
       });
       if (existing.length >= 5) {
         throw new ResumeLimitError();
@@ -995,17 +1323,21 @@ router.post("/build", requireAuth, resumeUploadLimiter, async (req: Request, res
         const mergedSkills = Array.from(
           new Set([...(currentProfile.skills ?? []), ...primarySkills]),
         ).slice(0, 30);
-        await tx.candidateProfile.update({
-          where: { id: candidateId },
-          data: {
-            resumeText: plainText.slice(0, 25000),
-            skills: mergedSkills,
-            ...(currentProfile.summary ? {} : { summary: cv.summary.trim().slice(0, 600) }),
-            ...(currentProfile.headline === "Open to opportunities" && cv.headline?.trim()
-              ? { headline: cv.headline.trim() }
-              : {}),
-          },
-        });
+          await tx.candidateProfile.update({
+            where: { id: candidateId },
+            data: {
+              resumeText: plainText.slice(0, 25000),
+              skills: mergedSkills,
+              ...(currentProfile.summary ? {} : { summary: cv.summary.trim().slice(0, 600) }),
+              ...((!currentProfile.headline || currentProfile.headline === "Open to opportunities") &&
+              cv.headline?.trim()
+                ? { headline: cv.headline.trim() }
+                : {}),
+            },
+          });
+          if (mergedSkills.length > (currentProfile.skills ?? []).length) {
+            await rescoreActiveApplications(tx, candidateId);
+          }
       }
 
       return created;
@@ -1018,7 +1350,9 @@ router.post("/build", requireAuth, resumeUploadLimiter, async (req: Request, res
       skills: primarySkills,
       headline: cv.headline?.trim() || cv.targetRole?.trim() || "",
       organizationId: req.user!.organizationId,
-    }).catch(() => undefined);
+    }).catch((err) => {
+      console.warn("[resumes/build] Failed to index candidate resume:", err);
+    });
 
     res.status(201).json({ resume, atsScore });
   } catch (err) {

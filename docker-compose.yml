@@ -1,3 +1,11 @@
+# Required environment variables (set in shell or .env file; never commit real secrets):
+#   POSTGRES_PASSWORD              - Password for the PostgreSQL database user (required)
+#   JWT_SECRET                     - Secret for signing/verifying JWTs (required for app profile)
+#   SECRET_ENCRYPTION_KEY          - Key for encrypting stored secrets at rest (required for app profile)
+#   CLIENT_ORIGIN                  - Allowed frontend origin URL for CORS/links (required for app profile)
+# Optional environment variables:
+#   OPENSEARCH_DISABLE_SECURITY_PLUGIN - Set to "true" only for local dev (defaults to "false")
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,7 +15,7 @@ services:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
       POSTGRES_DB: makerscorner
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -34,8 +42,10 @@ services:
       PORT: 4000
       SERVE_STATIC: "true"
       TRUST_PROXY_HOPS: "1"
-      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/makerscorner?schema=public"
+      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/makerscorner?schema=public"
       JWT_SECRET: "${JWT_SECRET:?JWT_SECRET environment variable must be set}"
+      SECRET_ENCRYPTION_KEY: "${SECRET_ENCRYPTION_KEY:?Set SECRET_ENCRYPTION_KEY}"
+      CLIENT_ORIGIN: "${CLIENT_ORIGIN:?Set CLIENT_ORIGIN}"
     volumes:
       - uploads_data:/app/server/uploads
 
@@ -46,7 +56,8 @@ services:
     restart: unless-stopped
     environment:
       - discovery.type=single-node
-      - DISABLE_SECURITY_PLUGIN=true
+      # Security plugin is enabled by default; set OPENSEARCH_DISABLE_SECURITY_PLUGIN=true only for local dev.
+      - DISABLE_SECURITY_PLUGIN=${OPENSEARCH_DISABLE_SECURITY_PLUGIN:-false}
       - DISABLE_INSTALL_DEMO_CONFIG=true
       - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
     ports:
@@ -84,7 +95,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: "postgresql://postgres:postgres@postgres:5432/makerscorner"
+      DATABASE_URL: "postgresql://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/makerscorner"
       POOL_MODE: transaction
       MAX_CLIENT_CONN: "500"
       DEFAULT_POOL_SIZE: "25"

@@ -17,24 +17,30 @@ import {
 } from "../components/ui"
 import { useAuth } from "../context/AuthContext"
 import { useAppState } from "../context/AppStateContext"
+import { fetchWithTimeout } from "../lib/apiClient"
 
 interface ChatMessage {
   id: string
   sender: "candidate" | "ai"
   text: string
   time: string
+  sourceVersion?: string
 }
 
 export function CandidateAssistantPage() {
   const navigate = useNavigate()
   const { user, token } = useAuth()
-  const { candidateProfile, jobsList } = useAppState()
+  const { candidateProfile, jobsList, resumeVersions } = useAppState("jobs", "profile", "resumes")
   const liveSalaries = jobsList
     .filter((job) => job.status === "Active" && job.salary)
     .slice(0, 3)
     .map((job) => ({ id: job.id, company: job.company, salary: job.salary }))
   const firstName = (user?.fullName || "there").trim().split(/\s+/)[0]
   const roleContext = candidateProfile.headline || "Candidate"
+  const activeResume = resumeVersions.find((r) => r.isDefault) || resumeVersions[0] || null
+  const currentSourceVersion = activeResume
+    ? `${activeResume.title} (${activeResume.fileName}${activeResume.lastUpdated ? `, updated ${activeResume.lastUpdated}` : ""})`
+    : `Profile (${roleContext})`
   const welcomeMessages = (): ChatMessage[] => [
     {
       id: "m-1",
@@ -55,31 +61,66 @@ export function CandidateAssistantPage() {
     messageIdRef.current += 1
     return `${prefix}-${messageIdRef.current}`
   }
+  const JOURNAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
+  const JOURNAL_MAX_MESSAGES = 100
   const journalKey = user?.id ? `tn-career-journal-${user.id}` : null
 
   useEffect(() => {
     if (!journalKey) return
     try {
-      const raw = localStorage.getItem(journalKey)
-      if (!raw) return
-      const stored = JSON.parse(raw) as ChatMessage[]
-      if (Array.isArray(stored) && stored.length > 0) setMessages(stored)
+      // Scrub any legacy localStorage copy from earlier versions
+      localStorage.removeItem(journalKey)
     } catch {
-      // ignore corrupt journal entries
+      // ignore storage errors
+    }
+    try {
+      const raw = sessionStorage.getItem(journalKey)
+      if (!raw) return
+      const parsed = JSON.parse(raw) as { savedAt?: unknown; messages?: unknown }
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.savedAt !== "number" ||
+        Date.now() - parsed.savedAt > JOURNAL_TTL_MS ||
+        !Array.isArray(parsed.messages)
+      ) {
+        sessionStorage.removeItem(journalKey)
+        return
+      }
+      const stored = parsed.messages.slice(-JOURNAL_MAX_MESSAGES) as ChatMessage[]
+      if (stored.length > 0) {
+        const maxId = stored.reduce((max, item) => {
+          const m = String(item.id || "").match(/(\d+)$/)
+          return m ? Math.max(max, Number(m[1])) : max
+        }, 0)
+        messageIdRef.current = Math.max(messageIdRef.current, maxId)
+        setMessages(stored)
+      }
+    } catch {
+      try {
+        sessionStorage.removeItem(journalKey)
+      } catch {
+        // ignore storage errors
+      }
     }
   }, [journalKey])
 
   useEffect(() => {
-    void fetch("/api/ai/status", {
+    const controller = new AbortController()
+    void fetchWithTimeout("/api/ai/status", {
       credentials: "include",
       headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: controller.signal,
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { configured?: boolean; provider?: string } | null) => {
-        if (!data) return
+        if (!data || controller.signal.aborted) return
         setAiStatus({ configured: Boolean(data.configured), provider: data.provider || "none" })
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (!controller.signal.aborted) console.warn("[CandidateAssistantPage] load AI status failed", err)
+      })
+    return () => controller.abort()
   }, [token])
 
   // This page only renders for candidates, so the old
@@ -94,6 +135,7 @@ export function CandidateAssistantPage() {
   ]
 
   const handleSend = async (textToSend?: string) => {
+    if (isTyping) return
     const text = (textToSend || inputText).trim()
     if (!text) return
 
@@ -108,7 +150,7 @@ export function CandidateAssistantPage() {
     setIsTyping(true)
 
     try {
-      const res = await fetch("/api/ai/career-assistant", {
+      const res = await fetchWithTimeout("/api/ai/career-assistant", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -139,7 +181,13 @@ export function CandidateAssistantPage() {
       }
       setMessages((prev) => [
         ...prev,
-        { id: nextMessageId("ai"), sender: "ai", text: data.text!, time: "Just now" },
+        {
+          id: nextMessageId("ai"),
+          sender: "ai",
+          text: data.text!,
+          time: "Just now",
+          sourceVersion: currentSourceVersion,
+        },
       ])
     } catch {
       setMessages((prev) => [
@@ -186,7 +234,12 @@ export function CandidateAssistantPage() {
                 return
               }
               try {
-                localStorage.setItem(journalKey, JSON.stringify(messages))
+                const payload = {
+                  savedAt: Date.now(),
+                  messages: messages.slice(-JOURNAL_MAX_MESSAGES),
+                }
+                sessionStorage.setItem(journalKey, JSON.stringify(payload))
+                localStorage.removeItem(journalKey)
                 setToast("Saved conversation session to Career Journal")
               } catch {
                 setToast("Could not save the session in this browser")
@@ -246,9 +299,10 @@ export function CandidateAssistantPage() {
                 variant="ghost"
                 className="h-8 text-xs text-gray-500 hover:text-gray-900"
                 onClick={() => {
-                  setMessages(messages.slice(0, 1))
+                  setMessages(welcomeMessages())
                   if (journalKey) {
                     try {
+                      sessionStorage.removeItem(journalKey)
                       localStorage.removeItem(journalKey)
                     } catch {
                       // ignore storage errors
@@ -277,18 +331,38 @@ export function CandidateAssistantPage() {
                   >
                     <p className="whitespace-pre-wrap">{m.text}</p>
                     <div
-                      className={`flex items-center justify-between mt-2 pt-2 border-t ${
+                      className={`flex flex-wrap items-center justify-between gap-2 mt-2 pt-2 border-t ${
                         m.sender === "candidate" ? "border-blue-500 text-blue-200" : "border-gray-100 text-gray-400"
                       } text-[10px]`}
                     >
-                      <span>{m.time}</span>
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        <span>{m.time}</span>
+                        {m.sender === "ai" && m.sourceVersion && (
+                          <span
+                            className={
+                              m.sourceVersion !== currentSourceVersion
+                                ? "rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800"
+                                : "text-gray-400"
+                            }
+                          >
+                            {m.sourceVersion !== currentSourceVersion ? "Older source: " : "Source: "}
+                            {m.sourceVersion}
+                          </span>
+                        )}
+                      </span>
                       {m.sender === "ai" && (
                         <button
                           type="button"
                           className="font-bold text-purple-700 hover:underline cursor-pointer"
                           onClick={() => {
-                            void navigator.clipboard?.writeText(m.text)
-                            setToast("Reply copied to clipboard")
+                            if (!navigator.clipboard?.writeText) {
+                              setToast("Clipboard access is unavailable in this browser.")
+                              return
+                            }
+                            void navigator.clipboard
+                              .writeText(m.text)
+                              .then(() => setToast("Reply copied to clipboard"))
+                              .catch(() => setToast("Could not copy reply to clipboard."))
                           }}
                         >
                           Copy reply

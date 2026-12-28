@@ -13,6 +13,7 @@
     "typecheck:server": "npm --prefix server run typecheck",
     "test:server": "npm --prefix server run test",
     "test:e2e": "playwright test",
+    "check:benchmark": "node ./scripts/check-employer-benchmark.mjs",
     "verify": "bash ./scripts/verify.sh",
     "verify:build": "bash ./scripts/verify.sh --build"
   },
@@ -24,6 +25,7 @@
     "recharts": "^3.10.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

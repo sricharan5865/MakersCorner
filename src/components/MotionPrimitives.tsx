@@ -17,8 +17,8 @@ export function SkeletonCard({ rows = 3 }: { rows?: number }) {
       aria-label="Loading"
     >
       <SkeletonLine className="h-5 w-2/5" />
-      {Array.from({ length: rows }).map((_, i) => (
-        <SkeletonLine key={i} className={`h-3.5 ${i === rows - 1 ? "w-3/5" : "w-full"}`} />
+      {Array.from({ length: rows }, (_, n) => n + 1).map((rowNum) => (
+        <SkeletonLine key={`skeleton-row-${rowNum}`} className={`h-3.5 ${rowNum === rows ? "w-3/5" : "w-full"}`} />
       ))}
     </div>
   )
@@ -255,6 +255,152 @@ export function StickyActionBar({
       className={`fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 px-4 py-3 shadow-lg ${className}`}
     >
       <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">{children}</div>
+    </div>
+  )
+}
+
+/** #2 Full-page route transition skeleton (for Suspense fallbacks) */
+export function PageSkeleton() {
+  return (
+    <div
+      className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      aria-label="Loading page"
+    >
+      <div className="flex items-center justify-between gap-4">
+        <div className="space-y-2 w-1/2">
+          <SkeletonLine className="h-7 w-2/3" />
+          <SkeletonLine className="h-4 w-1/2" />
+        </div>
+        <SkeletonLine className="h-9 w-28 rounded-lg" />
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((n) => (
+          <div key={`kpi-skel-${n}`} className="card p-4 space-y-2.5">
+            <SkeletonLine className="h-3.5 w-1/2" />
+            <SkeletonLine className="h-7 w-2/5" />
+            <SkeletonLine className="h-3 w-3/4" />
+          </div>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 card p-5 space-y-3">
+          <SkeletonLine className="h-5 w-1/3" />
+          <SkeletonLine className="h-3.5 w-full" />
+          <SkeletonLine className="h-3.5 w-11/12" />
+          <SkeletonLine className="h-3.5 w-4/5" />
+          <div className="pt-2 space-y-2">
+            <SkeletonLine className="h-10 w-full rounded-lg" />
+            <SkeletonLine className="h-10 w-full rounded-lg" />
+          </div>
+        </div>
+        <div className="card p-5 space-y-3">
+          <SkeletonLine className="h-5 w-1/2" />
+          <SkeletonLine className="h-16 w-full rounded-lg" />
+          <SkeletonLine className="h-16 w-full rounded-lg" />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/** #2 Two-column detail skeleton for public job, career, profile, and apply views */
+export function DetailPageSkeleton({ twoColumn = true }: { twoColumn?: boolean }) {
+  return (
+    <div
+      className={twoColumn ? "grid grid-cols-1 lg:grid-cols-3 gap-6" : "space-y-4"}
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      aria-label="Loading details"
+    >
+      <div className={twoColumn ? "lg:col-span-2 space-y-4" : "space-y-4"}>
+        <div className="card p-6 space-y-4">
+          <div className="flex items-start gap-4">
+            <SkeletonLine className="h-12 w-12 rounded-xl shrink-0" />
+            <div className="space-y-2 flex-1">
+              <SkeletonLine className="h-6 w-3/4" />
+              <SkeletonLine className="h-4 w-1/2" />
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <SkeletonLine className="h-6 w-20 rounded-full" />
+            <SkeletonLine className="h-6 w-24 rounded-full" />
+            <SkeletonLine className="h-6 w-28 rounded-full" />
+          </div>
+        </div>
+        <div className="card p-6 space-y-3">
+          <SkeletonLine className="h-5 w-1/3" />
+          <SkeletonLine className="h-3.5 w-full" />
+          <SkeletonLine className="h-3.5 w-11/12" />
+          <SkeletonLine className="h-3.5 w-5/6" />
+          <SkeletonLine className="h-3.5 w-full" />
+          <SkeletonLine className="h-3.5 w-2/3" />
+        </div>
+      </div>
+      {twoColumn && (
+        <div className="space-y-4">
+          <div className="card p-5 space-y-3">
+            <SkeletonLine className="h-5 w-2/3" />
+            <SkeletonLine className="h-10 w-full rounded-lg" />
+            <SkeletonLine className="h-10 w-full rounded-lg" />
+            <SkeletonLine className="h-3.5 w-4/5" />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** #2 Dashboard KPI + activity cards skeleton */
+export function DashboardSkeleton() {
+  return (
+    <div
+      className="space-y-5"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      aria-label="Loading dashboard"
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((n) => (
+          <div key={`dash-kpi-${n}`} className="card p-4 space-y-2">
+            <SkeletonLine className="h-3.5 w-1/2" />
+            <SkeletonLine className="h-7 w-1/3" />
+            <SkeletonLine className="h-3 w-3/4" />
+          </div>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <SkeletonCard rows={4} />
+        <SkeletonCard rows={4} />
+      </div>
+    </div>
+  )
+}
+
+/** #2 Compact list row skeleton for inboxes, referrals, integrations, approvals, and feeds */
+export function ListSkeleton({ rows = 4, showAvatar = true }: { rows?: number; showAvatar?: boolean }) {
+  return (
+    <div
+      className="space-y-3"
+      role="status"
+      aria-live="polite"
+      aria-busy="true"
+      aria-label="Loading list"
+    >
+      {Array.from({ length: rows }, (_, n) => n + 1).map((rowNum) => (
+        <div key={`list-skel-${rowNum}`} className="card p-4 flex items-center gap-3">
+          {showAvatar && <SkeletonLine className="h-9 w-9 rounded-full shrink-0" />}
+          <div className="flex-1 space-y-2 min-w-0">
+            <SkeletonLine className="h-4 w-2/5" />
+            <SkeletonLine className="h-3 w-3/4" />
+          </div>
+          <SkeletonLine className="h-6 w-16 rounded-full shrink-0" />
+        </div>
+      ))}
     </div>
   )
 }

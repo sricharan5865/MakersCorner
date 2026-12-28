@@ -11,10 +11,19 @@ export const WHATSAPP_STAGES = [
   "Opted Out",
 ] as const;
 
-export function normalizeWhatsAppPhone(raw: string): string {
-  const digits = raw.replace(/\D/g, "");
+export function normalizeWhatsAppPhone(
+  raw: string,
+  defaultCountryCode = (process.env.DEFAULT_COUNTRY_CODE || "91").replace(/\D/g, ""),
+): string {
+  const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, "");
   if (!digits) return "";
-  if (digits.length === 10) return `91${digits}`;
+  if (trimmed.startsWith("+") || trimmed.startsWith("00")) {
+    return trimmed.startsWith("00") ? digits.slice(2) : digits;
+  }
+  if (digits.length === 10 && defaultCountryCode) {
+    return `${defaultCountryCode}${digits}`;
+  }
   return digits;
 }
 
@@ -94,7 +103,17 @@ export async function sendWhatsAppMessage(
   const accessToken = config?.accessToken ? decryptSecret(config.accessToken) : "";
   const phoneNumberId = config?.phoneNumberId?.trim() ?? "";
 
-  if (config?.mode === "CLOUD_API" && phoneNumberId && accessToken) {
+  if (config?.mode === "CLOUD_API") {
+    if (!phoneNumberId || !accessToken) {
+      return {
+        ok: false,
+        mode: "CLOUD_API",
+        status: "FAILED",
+        waMessageId: null,
+        error:
+          "WhatsApp Cloud API mode is enabled, but Phone Number ID or Access Token is missing or could not be decrypted.",
+      };
+    }
     try {
       const payload =
         params.messageType === "TEMPLATE" && params.templateName

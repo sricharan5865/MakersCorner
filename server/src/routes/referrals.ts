@@ -48,22 +48,35 @@ function resolveScopedOrgId(req: Request, explicitOrgId?: string): string | null
   return user.organizationId;
 }
 
+const REFERRAL_STATUSES = [
+  "SUBMITTED",
+  "APPLIED",
+  "REVIEWING",
+  "SHORTLISTED",
+  "INTERVIEWING",
+  "OFFERED",
+  "HIRED",
+  "PAID",
+  "REJECTED",
+  "WITHDRAWN",
+] as const;
+
 const createReferralSchema = z.object({
-  organizationId: z.string().min(1).optional(),
-  jobId: z.string().min(1).optional(),
+  organizationId: z.string().min(1).max(200).optional(),
+  jobId: z.string().min(1).max(200).optional(),
   referrerName: z.string().trim().min(1, "referrerName is required").max(160),
   referrerEmail: z.string().trim().email("Valid referrerEmail is required").max(254),
   candidateName: z.string().trim().min(1, "candidateName is required").max(160),
   candidateEmail: z.string().trim().email("Valid candidateEmail is required").max(254),
   candidatePhone: z.string().trim().max(40).optional(),
-  status: z.string().trim().min(1).max(40).optional(),
+  status: z.enum(REFERRAL_STATUSES).optional(),
   bonusAmount: z.number().int().nonnegative().optional(),
   notes: z.string().trim().max(2000).optional(),
 });
 
 const updateReferralSchema = z
   .object({
-    status: z.string().trim().min(1).max(40).optional(),
+    status: z.enum(REFERRAL_STATUSES).optional(),
     bonusAmount: z.number().int().nonnegative().optional(),
     notes: z.string().trim().max(2000).nullable().optional(),
   })
@@ -101,7 +114,7 @@ router.get(
       const referrals = await prisma.referral.findMany({
         where: {
           ...(orgId ? { organizationId: orgId } : {}),
-          ...(status ? { status } : {}),
+          ...(status ? { status: { equals: status, mode: "insensitive" } } : {}),
           ...(jobId ? { jobId } : {}),
         },
         orderBy: { createdAt: "desc" },
@@ -134,31 +147,40 @@ router.get(
         return;
       }
 
-      const referrals = await prisma.referral.findMany({
-        where: orgId ? { organizationId: orgId } : {},
-        orderBy: { createdAt: "desc" },
-        // Bounded: analytics aggregates the results in memory, so an uncapped
-        // read makes this an easy memory/DoS amplifier on a large table.
-        take: 5000,
-      });
+      const where = orgId ? { organizationId: orgId } : {};
+      const [statusGroups, aggregate, referrals] = await Promise.all([
+        prisma.referral.groupBy({
+          by: ["status"],
+          where,
+          _count: { _all: true },
+        }),
+        prisma.referral.aggregate({
+          where,
+          _count: { _all: true },
+          _sum: { bonusAmount: true },
+        }),
+        prisma.referral.findMany({
+          where,
+          orderBy: { createdAt: "desc" },
+          take: 200,
+        }),
+      ]);
 
       const statusBreakdown: Record<string, number> = {};
       let hiredCount = 0;
-      let totalBonusAmount = 0;
-
-      for (const ref of referrals) {
-        const key = ref.status || "SUBMITTED";
-        statusBreakdown[key] = (statusBreakdown[key] ?? 0) + 1;
-        if (key.toUpperCase() === "HIRED") {
-          hiredCount += 1;
+      for (const group of statusGroups) {
+        const key = group.status || "SUBMITTED";
+        const count = group._count._all;
+        statusBreakdown[key] = (statusBreakdown[key] ?? 0) + count;
+        if (key.toUpperCase() === "HIRED" || key.toUpperCase() === "PAID") {
+          hiredCount += count;
         }
-        totalBonusAmount += ref.bonusAmount ?? 0;
       }
 
       res.status(200).json({
-        totalReferrals: referrals.length,
+        totalReferrals: aggregate._count._all,
         hiredCount,
-        totalBonusAmount,
+        totalBonusAmount: aggregate._sum.bonusAmount ?? 0,
         statusBreakdown,
         referrals,
       });
@@ -203,31 +225,56 @@ router.post(
 
       if (jobId) {
         const job = await prisma.job.findFirst({
-          where: { id: jobId, organizationId: orgId },
+          where: { id: jobId, organizationId: orgId, status: "ACTIVE" },
           select: { id: true },
         });
         if (!job) {
-          res.status(404).json({ error: "Job not found in this organization" });
+          res.status(404).json({ error: "Active job not found in this organization" });
           return;
         }
       }
 
+      const normalizedReferrerEmail = referrerEmail.toLowerCase();
+      const normalizedCandidateEmail = candidateEmail.toLowerCase();
+      if (normalizedReferrerEmail === normalizedCandidateEmail) {
+        res.status(400).json({ error: "Self-referrals are not permitted" });
+        return;
+      }
+
       const referralCode = await generateUniqueReferralCode();
 
-      const referral = await prisma.referral.create({
-        data: {
-          organizationId: orgId,
-          jobId: jobId ?? null,
-          referrerName,
-          referrerEmail: referrerEmail.toLowerCase(),
-          candidateName,
-          candidateEmail: candidateEmail.toLowerCase(),
-          candidatePhone: candidatePhone || null,
-          referralCode,
-          status: status || "SUBMITTED",
-          bonusAmount: bonusAmount ?? 0,
-          notes: notes || null,
-        },
+      const referral = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`referral:${orgId}:${jobId ?? "general"}:${normalizedCandidateEmail}`}))`;
+        const duplicate = await tx.referral.findFirst({
+          where: {
+            organizationId: orgId,
+            candidateEmail: { equals: normalizedCandidateEmail, mode: "insensitive" },
+            ...(jobId ? { jobId } : { jobId: null }),
+          },
+          select: { id: true },
+        });
+        if (duplicate) {
+          throw Object.assign(
+            new Error("This candidate has already been referred for this role"),
+            { statusCode: 409 },
+          );
+        }
+
+        return tx.referral.create({
+          data: {
+            organizationId: orgId,
+            jobId: jobId ?? null,
+            referrerName,
+            referrerEmail: normalizedReferrerEmail,
+            candidateName,
+            candidateEmail: normalizedCandidateEmail,
+            candidatePhone: candidatePhone || null,
+            referralCode,
+            status: "SUBMITTED",
+            bonusAmount: bonusAmount ?? 0,
+            notes: notes || null,
+          },
+        });
       });
 
       res.status(201).json({ referral });
@@ -268,6 +315,20 @@ router.patch(
       ) {
         res.status(403).json({ error: "You do not have permission to update this referral" });
         return;
+      }
+
+      if (existing.status === "PAID") {
+        if (parsed.data.status !== undefined && parsed.data.status !== "PAID") {
+          res.status(409).json({ error: "A paid referral cannot be reverted to another status." });
+          return;
+        }
+        if (
+          parsed.data.bonusAmount !== undefined &&
+          parsed.data.bonusAmount !== existing.bonusAmount
+        ) {
+          res.status(409).json({ error: "Bonus amount cannot be modified after a referral is paid." });
+          return;
+        }
       }
 
       const referral = await prisma.referral.update({

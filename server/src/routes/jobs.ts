@@ -1,3 +1,4 @@
+import { statedPeriods, type PayPeriod } from "../lib/jobCompensation";
 import { Router, type Request, type Response } from "express";
 import { JobStatus, JobType, Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -17,8 +18,10 @@ import {
 import { callAIProvider, getEffectiveAISettings } from "../services/aiProvider";
 import { embedText } from "../services/embeddingService";
 import { extractChecklistFromJob } from "../services/intelligenceEngine";
+import { analyzeJobDescription } from "../services/jdBiasCheck";
 import { notifyMatchingJobAlerts } from "../services/jobAlerts";
 import { buildJobSearchAndConditions, parseJobSearchTerms } from "../lib/jobSearch";
+import { buildCsv } from "../lib/csv";
 
 const router = Router();
 
@@ -46,31 +49,90 @@ const createJobSchema = z.object({
   salaryMin: z.number().int().nonnegative().optional(),
   salaryMax: z.number().int().nonnegative().optional(),
   salaryDisplay: z.string().max(120).optional(),
+  payPeriod: z.enum(["annual", "monthly", "daily", "hourly"]).optional(),
   salary: z.string().max(120).optional(),
   experience: z.string().max(120).optional(),
   hiringManager: z.string().max(120).optional(),
   openings: z.number().int().positive().optional(),
-  applicationDeadline: z.string().optional(),
-  type: z.string().optional(),
-  status: z.string().optional(),
+  applicationDeadline: z.string().max(100).optional(),
+  type: z.string().max(40).optional(),
+  status: z.string().max(40).optional(),
   description: z.string().max(10000).optional(),
-  skills: z.array(z.string()).optional(),
-  screeningQuestions: z.array(z.string()).optional(),
+  skills: z.array(z.string().trim().max(200)).max(50).optional(),
+  screeningQuestions: z.array(z.string().trim().max(200)).max(50).optional(),
   autoShortlistThreshold: z.number().int().min(0).max(100).optional(),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
+  businessUnitId: z.string().max(120).nullable().optional(),
+  qualityOverrideReason: z.string().trim().max(500).optional(),
 });
 
-function parseSalaryRange(display?: string): { min: number; max: number } {
+function normalizeJobKeyPart(value?: string | null): string {
+  return (value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+async function findDuplicateOpenJobs(params: {
+  organizationId: string;
+  title: string;
+  location?: string | null;
+  department?: string | null;
+  excludeJobId?: string;
+}) {
+  const normTitle = normalizeJobKeyPart(params.title);
+  const normLocation = normalizeJobKeyPart(params.location);
+  const normDepartment = normalizeJobKeyPart(params.department);
+  if (!normTitle) return [];
+
+  const candidates = await prisma.job.findMany({
+    where: {
+      organizationId: params.organizationId,
+      status: { in: [JobStatus.ACTIVE, JobStatus.DRAFT, JobStatus.PAUSED] },
+      ...(params.excludeJobId ? { id: { not: params.excludeJobId } } : {}),
+    },
+    select: {
+      id: true,
+      title: true,
+      department: true,
+      location: true,
+      status: true,
+      createdAt: true,
+    },
+    orderBy: { createdAt: "desc" },
+    take: 250,
+  });
+
+  return candidates.filter((job) => {
+    return (
+      normalizeJobKeyPart(job.title) === normTitle &&
+      normalizeJobKeyPart(job.location) === normLocation &&
+      normalizeJobKeyPart(job.department) === normDepartment
+    );
+  });
+}
+
+function validatePeriod(text: string, period: PayPeriod | null, min: number, max: number) {
+  if (min > 2147483647 || max > 2147483647) return "Salary exceeds the supported range";
+  if (statedPeriods(text).some((p) => p !== period)) return "Salary text and pay period must agree";
+  if ((min || max || /\d/.test(text)) && !period) return "Choose a pay period for this salary";
+  return null;
+}
+
+function parseSalaryRange(display?: string, period?: PayPeriod | null): { min: number; max: number } {
   if (!display) return { min: 0, max: 0 };
 
-  const normalized = display.replace(/,/g, "");
+  const normalized = display
+    .replace(/,/g, "")
+    // Strip non-salary duration clauses like "3 yrs:", "2-5 years", "6 months"
+    .replace(/\b\d+(?:\.\d+)?\s*(?:(?:-|–|to)\s*\d+(?:\.\d+)?)?\s*(?:yrs?|years?|months?|mo|days?|exp(?:erience)?)\b/gi, " ");
+  // Do not interpret non-INR currencies (USD/EUR/GBP) as Indian Rupees / Lakhs.
+  if (/[$€£]|\b(?:usd|eur|gbp)\b/i.test(normalized)) return { min: 0, max: 0 };
   const matches = Array.from(
     normalized.matchAll(/(\d+(?:\.\d+)?)\s*(Cr|crore|LPA|L|lac|lakh|k|K)?/gi),
   ).filter((m) => Number.isFinite(Number.parseFloat(m[1])));
   if (matches.length === 0) return { min: 0, max: 0 };
 
   // A suffix anywhere in the string applies to the whole range, so "15-20k"
-  // is ₹15,000–₹20,000 instead of treating 15 as lakh (#30).
+  // is ₹15,000–₹20,000 and "1.2-1.8 Cr" is ₹1.2Cr–₹1.8Cr (#30).
+  const hasCrore = matches.some((m) => /^cr/i.test(m[2] || ""));
   const hasLakh = matches.some((m) => /^l/i.test(m[2] || ""));
   const hasThousand = matches.some((m) => /^k/i.test(m[2] || ""));
 
@@ -78,12 +140,14 @@ function parseSalaryRange(display?: string): { min: number; max: number } {
     const n = Number.parseFloat(raw);
     if (!Number.isFinite(n)) return 0;
     const normalizedUnit = (unit || "").toLowerCase();
+    if (normalizedUnit.startsWith("cr")) return Math.round(n * 10000000);
     if (normalizedUnit.startsWith("l")) return Math.round(n * 100000);
     if (normalizedUnit === "k") return Math.round(n * 1000);
+    if (hasCrore) return Math.round(n * 10000000);
     if (hasLakh) return Math.round(n * 100000);
     if (hasThousand) return Math.round(n * 1000);
     // Bare small numbers are conventionally lakhs in Indian job posts.
-    return n < 200 ? Math.round(n * 100000) : Math.round(n);
+    return period === "annual" && n < 200 ? Math.round(n * 100000) : Math.round(n);
   };
 
   const nums = matches
@@ -116,9 +180,9 @@ class JobStatusConflictError extends Error {
 }
 
 const updateStatusSchema = z.object({
-  status: z.string().min(1, "Status is required"),
+  status: z.string().min(1, "Status is required").max(40),
   // Optional optimistic-concurrency guard (#33).
-  expectedStatus: z.string().optional(),
+  expectedStatus: z.string().max(40).optional(),
 });
 
 async function parseOptionalUser(req: Request): Promise<AuthUserPayload | null> {
@@ -177,6 +241,185 @@ async function parseOptionalUser(req: Request): Promise<AuthUserPayload | null> 
   }
 }
 
+router.get(
+  "/duplicates",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const user = req.user!;
+    const isSuperAdmin = user.role === "SUPER_ADMIN";
+    const requestedOrgId =
+      typeof req.query.organizationId === "string" && req.query.organizationId.trim()
+        ? req.query.organizationId.trim()
+        : undefined;
+    if (!isSuperAdmin && !user.organizationId) {
+      res.status(403).json({ error: "Organization membership is required" });
+      return;
+    }
+
+    try {
+      const organizationId = isSuperAdmin
+        ? requestedOrgId
+          ? requestedOrgId
+          : user.organizationId ?? undefined
+        : user.organizationId!;
+
+      const title = typeof req.query.title === "string" ? req.query.title.trim() : "";
+      const location = typeof req.query.location === "string" ? req.query.location.trim() : "";
+      const department = typeof req.query.department === "string" ? req.query.department.trim() : "";
+
+      if (title) {
+        if (!organizationId) {
+          res.status(400).json({ error: "organizationId is required when checking duplicates by title as SUPER_ADMIN" });
+          return;
+        }
+        const matches = await findDuplicateOpenJobs({
+          organizationId,
+          title,
+          location,
+          department,
+        });
+        res.status(200).json({ duplicates: matches, count: matches.length });
+        return;
+      }
+
+      const openJobs = await prisma.job.findMany({
+        where: {
+          status: { in: [JobStatus.ACTIVE, JobStatus.DRAFT, JobStatus.PAUSED] },
+          ...(organizationId ? { organizationId } : {}),
+        },
+        select: {
+          id: true,
+          organizationId: true,
+          title: true,
+          department: true,
+          location: true,
+          status: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 500,
+      });
+
+      const groups = new Map<string, typeof openJobs>();
+      for (const job of openJobs) {
+        const key = [
+          job.organizationId,
+          normalizeJobKeyPart(job.title),
+          normalizeJobKeyPart(job.location),
+          normalizeJobKeyPart(job.department),
+        ].join("::");
+        const list = groups.get(key) ?? [];
+        list.push(job);
+        groups.set(key, list);
+      }
+
+      const duplicateGroups = Array.from(groups.values())
+        .filter((list) => list.length > 1)
+        .map((list) => ({
+          organizationId: list[0].organizationId,
+          title: list[0].title,
+          location: list[0].location,
+          department: list[0].department,
+          count: list.length,
+          jobs: list,
+        }));
+
+      res.status(200).json({
+        duplicates: duplicateGroups,
+        count: duplicateGroups.length,
+      });
+    } catch (err) {
+      handleRouteError(res, err, "jobs/duplicates");
+    }
+  },
+);
+
+router.get("/options", requireAuth, requireRole("RECRUITER", "HIRING_MANAGER", "INTERVIEWER", "COMPANY_ADMIN", "SUPER_ADMIN"), async (req, res) => {
+  const user = req.user!;
+  if (user.role !== "SUPER_ADMIN" && !user.organizationId) {
+    res.status(403).json({ error: "Organization membership is required" });
+    return;
+  }
+  try {
+    const jobs = await prisma.job.findMany({
+      where: user.role === "SUPER_ADMIN" ? {} : { organizationId: user.organizationId! },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true, title: true },
+      take: 500,
+    });
+    res.json({ jobs });
+  } catch (error) {
+    handleRouteError(res, error, "jobs/options");
+  }
+});
+
+router.get(
+  "/export.csv",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req: Request, res: Response) => {
+    const user = req.user!;
+    if (user.role !== "SUPER_ADMIN" && !user.organizationId) {
+      res.status(403).json({ error: "Organization membership is required" });
+      return;
+    }
+    try {
+      const jobs = await prisma.job.findMany({
+        where: user.role === "SUPER_ADMIN" ? {} : { organizationId: user.organizationId! },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: 1000,
+        include: {
+          organization: { select: { name: true } },
+          _count: { select: { applications: true } },
+        },
+      });
+
+      const headers = [
+        "ID",
+        "Title",
+        "Organization",
+        "Department",
+        "Location",
+        "Work Mode",
+        "Type",
+        "Status",
+        "Experience",
+        "Salary",
+        "Openings",
+        "Applications",
+        "Deadline",
+        "Created At",
+      ];
+
+      const rows = jobs.map((job) => [
+        job.id,
+        job.title,
+        job.organization?.name ?? "",
+        job.department,
+        job.location,
+        job.workMode,
+        job.type,
+        job.status,
+        job.experience,
+        job.salaryDisplay,
+        job.openings,
+        job._count.applications,
+        job.applicationDeadline ? job.applicationDeadline.toISOString() : "",
+        job.createdAt.toISOString(),
+      ]);
+
+      const csv = buildCsv(headers, rows);
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="jobs-export.csv"');
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.status(200).send(csv);
+    } catch (error) {
+      handleRouteError(res, error, "jobs/export.csv");
+    }
+  },
+);
+
 router.get("/", async (req: Request, res: Response) => {
   try {
     // `scope=public` forces the anonymous view, so public pages never inherit
@@ -189,6 +432,7 @@ router.get("/", async (req: Request, res: Response) => {
 
     let whereClause: Record<string, unknown> = {
       status: JobStatus.ACTIVE,
+      openings: { gt: 0 },
       organization: { status: { in: ["ACTIVE", "TRIAL"] } },
       // A job whose deadline has passed is no longer open, even if nobody
       // flipped its status.
@@ -203,6 +447,14 @@ router.get("/", async (req: Request, res: Response) => {
     ) {
       // Scope employer job listing to their own organization's jobs.
       whereClause = { organizationId: caller.organizationId };
+    }
+
+    const businessUnitIdFilter =
+      typeof req.query.businessUnitId === "string" && req.query.businessUnitId.trim()
+        ? req.query.businessUnitId.trim()
+        : "";
+    if (businessUnitIdFilter) {
+      whereClause = { ...whereClause, businessUnitId: businessUnitIdFilter };
     }
 
     const rawQ =
@@ -266,7 +518,7 @@ const generateJobSchema = z.object({
   experience: z.string().max(120).optional(),
   location: z.string().max(160).optional(),
   workMode: z.string().max(80).optional(),
-  skills: z.array(z.string()).optional(),
+  skills: z.array(z.string().trim().max(200)).max(50).optional(),
   notes: z.string().max(2000).optional(),
 });
 
@@ -414,10 +666,16 @@ router.post(
     }
 
     const salaryText = data.salaryDisplay?.trim() || data.salary?.trim() || "";
-    const parsedRange = parseSalaryRange(salaryText);
+    const payPeriod = data.payPeriod ?? statedPeriods(salaryText)[0] ?? null;
+    const parsedRange = parseSalaryRange(salaryText, payPeriod);
     const salaryMin = data.salaryMin ?? parsedRange.min;
     const salaryMax = data.salaryMax ?? parsedRange.max;
-    if (salaryMax > 0 && salaryMax < salaryMin) {
+    const issue = validatePeriod(salaryText, payPeriod, salaryMin, salaryMax);
+    if (issue) {
+      res.status(400).json({ error: issue });
+      return;
+    }
+    if ((salaryMin > 0 || salaryMax > 0) && salaryMax < salaryMin) {
       res.status(400).json({
         error: "salaryMax must be greater than or equal to salaryMin",
       });
@@ -455,7 +713,54 @@ router.post(
             data.organizationId || req.user?.organizationId,
           )
         : req.user!.organizationId!;
+
+      let resolvedBusinessUnitId: string | null = null;
+      if (data.businessUnitId) {
+        const bu = await prisma.businessUnit.findFirst({
+          where: { id: data.businessUnitId, organizationId },
+          select: { id: true },
+        });
+        if (!bu) {
+          res.status(404).json({ error: "Business unit not found in this organization" });
+          return;
+        }
+        resolvedBusinessUnitId = bu.id;
+      }
+
       const actorId = await resolveActorId(req.user);
+
+      // R11: Detect duplicate open postings in the same organization.
+      const duplicateMatches = await findDuplicateOpenJobs({
+        organizationId,
+        title: data.title,
+        location: data.location,
+        department: data.department,
+      });
+
+      // R10: Automated job quality & inclusive-language verification before publishing.
+      const qualityText = [
+        data.title.trim(),
+        data.description?.trim(),
+        (data.skills ?? []).join(", "),
+      ]
+        .filter(Boolean)
+        .join("\n");
+      const qualityReport = analyzeJobDescription(qualityText);
+      const hasCriticalQualityIssues =
+        mappedStatus === JobStatus.ACTIVE && qualityReport.hints.length > 0;
+      const overrideReason = data.qualityOverrideReason?.trim() || "";
+
+      if (hasCriticalQualityIssues && !overrideReason) {
+        res.status(422).json({
+          error:
+            "Job quality verification flagged inclusive-language or bias issues. Fix the flagged terms or provide qualityOverrideReason to publish.",
+          code: "JOB_QUALITY_CHECK_FAILED",
+          qualityReport,
+          duplicateMatches,
+        });
+        return;
+      }
+
       const settings = await getEffectiveAISettings(organizationId);
       const jobText = [
         data.title.trim(),
@@ -475,6 +780,8 @@ router.post(
         const created = await tx.job.create({
           data: {
             organizationId,
+            businessUnitId: resolvedBusinessUnitId,
+            createdById: req.user!.id,
             title: data.title.trim(),
             // Untouched fields stay empty rather than inventing Engineering /
             // Bengaluru / Hybrid / Competitive data (#31).
@@ -484,6 +791,7 @@ router.post(
             salaryMin,
             salaryMax,
             salaryDisplay: salaryText || "",
+            payPeriod,
             experience: data.experience?.trim() || "",
             hiringManager: data.hiringManager?.trim() || "",
             openings: data.openings ?? 1,
@@ -513,16 +821,56 @@ router.post(
               title: created.title,
               status: created.status,
               actorEmail: req.user?.email ?? null,
+              qualityScore: qualityReport.score,
+              duplicateMatchCount: duplicateMatches.length,
             },
           },
         });
+
+        if (hasCriticalQualityIssues && overrideReason) {
+          await tx.auditLog.create({
+            data: {
+              actorId,
+              organizationId,
+              action: "JOB_QUALITY_OVERRIDE",
+              targetType: "Job",
+              targetId: created.id,
+              metadata: {
+                reason: overrideReason,
+                score: qualityReport.score,
+                hints: qualityReport.hints.map((h) => ({
+                  term: h.term,
+                  category: h.category,
+                  suggestion: h.suggestion,
+                })),
+                actorEmail: req.user?.email ?? null,
+              },
+            },
+          });
+        }
 
         return created;
       });
 
       if (job.status === JobStatus.ACTIVE) void notifyMatchingJobAlerts(job.id);
       const { jobEmbedding: _emb, ...publicJob } = job;
-      res.status(201).json({ job: publicJob });
+      const warnings: string[] = [];
+      if (duplicateMatches.length > 0) {
+        warnings.push(
+          `Found ${duplicateMatches.length} potential duplicate open job posting(s) with matching title, location, and department.`,
+        );
+      }
+      if (qualityReport.hints.length > 0) {
+        warnings.push(
+          `Job quality check flagged ${qualityReport.hints.length} inclusive-language hint(s)${overrideReason ? " (override recorded)" : ""}.`,
+        );
+      }
+      res.status(201).json({
+        job: publicJob,
+        qualityReport,
+        duplicateMatches,
+        warnings,
+      });
     } catch (err) {
       handleRouteError(res, err, "jobs/create");
     }
@@ -597,14 +945,22 @@ router.patch(
         mappedStatus = candidateStatus;
       }
 
-      // Openings cannot drop below the people already hired for the role.
-      if (data.openings !== undefined) {
-        const hiredCount = await prisma.application.count({
-          where: { jobId: existing.id, stage: { in: ["Hired", "Joined"] } },
-        });
-        if (data.openings < Math.max(1, hiredCount)) {
+      // Guard any non-ACTIVE -> ACTIVE transition against 0 remaining openings or expired deadline.
+      const nextOpenings = data.openings ?? existing.openings;
+      if (existing.status !== JobStatus.ACTIVE && mappedStatus === JobStatus.ACTIVE) {
+        if (nextOpenings <= 0) {
           res.status(400).json({
-            error: `Openings cannot be lower than the ${hiredCount} candidate(s) already hired`,
+            error: "Cannot activate a job with 0 remaining openings. Increase openings first.",
+          });
+          return;
+        }
+        const checkDeadline =
+          data.applicationDeadline !== undefined
+            ? (data.applicationDeadline ? new Date(data.applicationDeadline) : null)
+            : existing.applicationDeadline;
+        if (checkDeadline && checkDeadline.getTime() < Date.now()) {
+          res.status(400).json({
+            error: "Cannot activate a job whose application deadline has passed.",
           });
           return;
         }
@@ -614,7 +970,9 @@ router.patch(
         data.salaryDisplay !== undefined || data.salary !== undefined
           ? data.salaryDisplay?.trim() || data.salary?.trim() || ""
           : existing.salaryDisplay;
-      const parsedRange = parseSalaryRange(salaryText);
+      const changesSalary = [data.salaryDisplay, data.salary, data.salaryMin, data.salaryMax, data.payPeriod].some(v => v !== undefined);
+      const payPeriod = data.payPeriod ?? statedPeriods(salaryText)[0] ?? existing.payPeriod;
+      const parsedRange = parseSalaryRange(salaryText, payPeriod);
       const salaryMin =
         data.salaryMin ??
         (data.salaryDisplay !== undefined || data.salary !== undefined
@@ -625,7 +983,14 @@ router.patch(
         (data.salaryDisplay !== undefined || data.salary !== undefined
           ? parsedRange.max
           : existing.salaryMax);
-      if (salaryMax > 0 && salaryMax < salaryMin) {
+      if (changesSalary) {
+        const issue = validatePeriod(salaryText, payPeriod, salaryMin, salaryMax);
+        if (issue) {
+          res.status(400).json({ error: issue });
+          return;
+        }
+      }
+      if ((salaryMin > 0 || salaryMax > 0) && salaryMax < salaryMin) {
         res.status(400).json({
           error: "salaryMax must be greater than or equal to salaryMin",
         });
@@ -657,20 +1022,54 @@ router.patch(
       const nextDescription = data.description?.trim() ?? existing.description;
       const nextSkills = data.skills ?? existing.skills;
 
-      const settings = await getEffectiveAISettings(existing.organizationId);
-      const jobText = [
-        nextTitle,
-        nextDepartment,
-        nextExperience,
-        nextSkills.join(", "),
-        nextDescription,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      const [jobEmbedding, checklist] = await Promise.all([
-        embedText(jobText, settings),
-        extractChecklistFromJob(jobText, settings),
-      ]);
+      const skillsChanged =
+        data.skills !== undefined &&
+        (nextSkills.length !== existing.skills.length ||
+          nextSkills.some((skill, idx) => skill !== existing.skills[idx]));
+      const semanticFieldsChanged =
+        nextTitle !== existing.title ||
+        nextDepartment !== existing.department ||
+        nextExperience !== existing.experience ||
+        nextDescription !== existing.description ||
+        skillsChanged;
+
+      let nextJobEmbedding: unknown = existing.jobEmbedding;
+      let nextChecklist: unknown = existing.checklistJson;
+      if (semanticFieldsChanged) {
+        const settings = await getEffectiveAISettings(existing.organizationId);
+        const jobText = [
+          nextTitle,
+          nextDepartment,
+          nextExperience,
+          nextSkills.join(", "),
+          nextDescription,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const [jobEmbedding, checklist] = await Promise.all([
+          embedText(jobText, settings),
+          extractChecklistFromJob(jobText, settings),
+        ]);
+        nextJobEmbedding = jobEmbedding;
+        nextChecklist = checklist;
+      }
+
+      let nextBusinessUnitId = existing.businessUnitId;
+      if (data.businessUnitId !== undefined) {
+        if (data.businessUnitId === null || data.businessUnitId === "") {
+          nextBusinessUnitId = null;
+        } else {
+          const bu = await prisma.businessUnit.findFirst({
+            where: { id: data.businessUnitId, organizationId: existing.organizationId },
+            select: { id: true },
+          });
+          if (!bu) {
+            res.status(404).json({ error: "Business unit not found in this organization" });
+            return;
+          }
+          nextBusinessUnitId = bu.id;
+        }
+      }
 
       const actorId = await resolveActorId(req.user);
       const job = await prisma.$transaction(async (tx) => {
@@ -678,26 +1077,33 @@ router.patch(
           where: { id: jobId },
           data: {
             title: nextTitle,
+            businessUnitId: nextBusinessUnitId,
             department: nextDepartment,
             location: data.location?.trim() ?? existing.location,
             workMode: data.workMode?.trim() ?? existing.workMode,
             salaryMin,
             salaryMax,
             salaryDisplay: salaryText,
+            payPeriod: changesSalary ? payPeriod : existing.payPeriod,
             experience: nextExperience,
             hiringManager: data.hiringManager?.trim() ?? existing.hiringManager,
             openings: data.openings ?? existing.openings,
             applicationDeadline: deadlineDate,
             type: mappedType,
             status: mappedStatus,
+            ...(mappedStatus !== existing.status ? { autoClosed: false } : {}),
             description: nextDescription,
             skills: nextSkills,
             screeningQuestions:
               data.screeningQuestions ?? existing.screeningQuestions,
             autoShortlistThreshold:
               data.autoShortlistThreshold ?? existing.autoShortlistThreshold,
-            jobEmbedding: jobEmbedding as unknown as Prisma.InputJsonValue,
-            checklistJson: checklist as unknown as Prisma.InputJsonValue,
+            ...(semanticFieldsChanged
+              ? {
+                  jobEmbedding: nextJobEmbedding as Prisma.InputJsonValue,
+                  checklistJson: nextChecklist as Prisma.InputJsonValue,
+                }
+              : {}),
           },
           include: {
             organization: { select: { id: true, name: true } },
@@ -789,7 +1195,14 @@ router.patch(
         return;
       }
 
-      const currentStatus = expectedStatus ?? existing.status;
+      if (expectedStatus && existing.status !== expectedStatus) {
+        res.status(409).json({
+          error: "This job's status changed since you loaded it. Refresh and try again.",
+        });
+        return;
+      }
+
+      const currentStatus = existing.status;
       if (!canTransitionJob(currentStatus, mappedStatus)) {
         res.status(400).json({
           error: `A job in ${currentStatus} cannot move to ${mappedStatus}.`,
@@ -814,7 +1227,7 @@ router.patch(
         // Compare-and-set: last write used to win with no concurrency check (#33).
         const guard = await tx.job.updateMany({
           where: { id: jobId, status: currentStatus },
-          data: { status: mappedStatus },
+          data: { status: mappedStatus, autoClosed: false },
         });
         if (guard.count === 0) {
           throw new JobStatusConflictError();

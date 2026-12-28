@@ -81,19 +81,19 @@ export function computeAtsCvScore(cv: AtsCvPayload): number {
   if (cv.summary.trim().length >= 60) score += 15;
   else if (cv.summary.trim().length >= 20) score += 8;
 
-  const skillCount = cv.skills.filter((s) => s.trim()).length;
+  const skillCount = (cv.skills ?? []).filter((s) => s?.trim()).length;
   if (skillCount >= 6) score += 15;
   else if (skillCount >= 3) score += 10;
   else if (skillCount >= 1) score += 5;
 
-  const validExp = cv.experience.filter((e) => e.role.trim() && e.company.trim());
+  const validExp = (cv.experience ?? []).filter((e) => e?.role?.trim() && e?.company?.trim());
   if (validExp.length >= 2) score += 15;
   else if (validExp.length === 1) score += 10;
 
-  const hasBullets = validExp.some((e) => e.bullets.some((b) => b.trim().length >= 15));
+  const hasBullets = validExp.some((e) => (e.bullets ?? []).some((b) => b?.trim().length >= 15));
   if (hasBullets) score += 5;
 
-  const validEdu = cv.education.filter((e) => e.degree.trim() && e.institution.trim());
+  const validEdu = (cv.education ?? []).filter((e) => e?.degree?.trim() && e?.institution?.trim());
   if (validEdu.length >= 1) score += 10;
 
   return Math.min(100, score);
@@ -116,7 +116,7 @@ export function buildAtsCvPlainText(cv: AtsCvPayload): string {
     lines.push("");
   }
 
-  const skills = cv.skills.map((s) => s.trim()).filter(Boolean);
+  const skills = (cv.skills ?? []).map((s) => s.trim()).filter(Boolean);
   if (skills.length > 0) {
     lines.push("HARD SKILLS");
     lines.push(skills.join(", "));
@@ -137,37 +137,37 @@ export function buildAtsCvPlainText(cv: AtsCvPayload): string {
     lines.push("");
   }
 
-  const internships = (cv.internships ?? []).filter((e) => e.role.trim() || e.company.trim());
-  if (internships.length > 0) {
-    lines.push("INTERNSHIPS");
-    for (const intern of internships) {
-      const header = [intern.role.trim(), intern.company.trim(), intern.location?.trim(), intern.period.trim()]
-        .filter(Boolean)
-        .join(" — ");
-      lines.push(header);
-      for (const b of intern.bullets) {
-        if (b.trim()) lines.push(`• ${b.trim()}`);
-      }
-      lines.push("");
-    }
-  }
-
-  const exps = cv.experience.filter((e) => e.role.trim() || e.company.trim());
+  const exps = (cv.experience ?? []).filter((e) => e?.role?.trim() || e?.company?.trim());
   if (exps.length > 0) {
     lines.push("WORK EXPERIENCE");
     for (const exp of exps) {
-      const header = [exp.role.trim(), exp.company.trim(), exp.location?.trim(), exp.period.trim()]
+      const header = [exp.role?.trim(), exp.company?.trim(), exp.location?.trim(), exp.period?.trim()]
         .filter(Boolean)
         .join(" — ");
       lines.push(header);
-      for (const b of exp.bullets) {
-        if (b.trim()) lines.push(`• ${b.trim()}`);
+      for (const b of exp.bullets ?? []) {
+        if (b?.trim()) lines.push(`• ${b.trim()}`);
       }
       lines.push("");
     }
   }
 
-  const edus = cv.education.filter((e) => e.degree.trim() || e.institution.trim());
+  const internships = (cv.internships ?? []).filter((e) => e?.role?.trim() || e?.company?.trim());
+  if (internships.length > 0) {
+    lines.push("INTERNSHIPS");
+    for (const intern of internships) {
+      const header = [intern.role?.trim(), intern.company?.trim(), intern.location?.trim(), intern.period?.trim()]
+        .filter(Boolean)
+        .join(" — ");
+      lines.push(header);
+      for (const b of intern.bullets ?? []) {
+        if (b?.trim()) lines.push(`• ${b.trim()}`);
+      }
+      lines.push("");
+    }
+  }
+
+  const edus = (cv.education ?? []).filter((e) => e?.degree?.trim() || e?.institution?.trim());
   if (edus.length > 0) {
     lines.push("EDUCATION");
     for (const edu of edus) {
@@ -222,7 +222,7 @@ export function generateAtsCvDocxBuffer(cv: AtsCvPayload): Buffer {
   }
 
   // Skills
-  const skills = cv.skills.map((s) => s.trim()).filter(Boolean);
+  const skills = (cv.skills ?? []).map((s) => s.trim()).filter(Boolean);
   if (skills.length > 0) {
     bodyParts.push(pHeading("HARD SKILLS", accentHex));
     bodyParts.push(pText(skills.join(", "), { size: 20, after: 60 }));
@@ -239,18 +239,18 @@ export function generateAtsCvDocxBuffer(cv: AtsCvPayload): Buffer {
   }
 
   // Experience
-  const exps = cv.experience.filter((e) => e.role.trim() || e.company.trim());
+  const exps = (cv.experience ?? []).filter((e) => e?.role?.trim() || e?.company?.trim());
   if (exps.length > 0) {
     bodyParts.push(pHeading("WORK EXPERIENCE", accentHex));
     for (const exp of exps) {
-      const titleLine = [exp.role.trim(), exp.company.trim()].filter(Boolean).join(" — ");
-      const metaLine = [exp.location?.trim(), exp.period.trim()].filter(Boolean).join(" | ");
+      const titleLine = [exp.role?.trim(), exp.company?.trim()].filter(Boolean).join(" — ");
+      const metaLine = [exp.location?.trim(), exp.period?.trim()].filter(Boolean).join(" | ");
       bodyParts.push(pText(titleLine, { bold: true, size: 21, color: "0F172A", after: 20 }));
       if (metaLine) {
         bodyParts.push(pText(metaLine, { italic: true, size: 19, color: "475569", after: 40 }));
       }
-      for (const b of exp.bullets) {
-        if (b.trim()) {
+      for (const b of exp.bullets ?? []) {
+        if (b?.trim()) {
           bodyParts.push(pText(`•  ${b.trim()}`, { size: 20, after: 40, indent: 240 }));
         }
       }
@@ -258,18 +258,18 @@ export function generateAtsCvDocxBuffer(cv: AtsCvPayload): Buffer {
   }
 
   // Internships
-  const internships = (cv.internships ?? []).filter((e) => e.role.trim() || e.company.trim());
+  const internships = (cv.internships ?? []).filter((e) => e?.role?.trim() || e?.company?.trim());
   if (internships.length > 0) {
     bodyParts.push(pHeading("INTERNSHIPS", accentHex));
     for (const intern of internships) {
-      const titleLine = [intern.role.trim(), intern.company.trim()].filter(Boolean).join(" — ");
-      const metaLine = [intern.location?.trim(), intern.period.trim()].filter(Boolean).join(" | ");
+      const titleLine = [intern.role?.trim(), intern.company?.trim()].filter(Boolean).join(" — ");
+      const metaLine = [intern.location?.trim(), intern.period?.trim()].filter(Boolean).join(" | ");
       bodyParts.push(pText(titleLine, { bold: true, size: 21, color: "0F172A", after: 20 }));
       if (metaLine) {
         bodyParts.push(pText(metaLine, { italic: true, size: 19, color: "475569", after: 40 }));
       }
-      for (const b of intern.bullets) {
-        if (b.trim()) {
+      for (const b of intern.bullets ?? []) {
+        if (b?.trim()) {
           bodyParts.push(pText(`•  ${b.trim()}`, { size: 20, after: 40, indent: 240 }));
         }
       }
@@ -277,7 +277,7 @@ export function generateAtsCvDocxBuffer(cv: AtsCvPayload): Buffer {
   }
 
   // Education
-  const edus = cv.education.filter((e) => e.degree.trim() || e.institution.trim());
+  const edus = (cv.education ?? []).filter((e) => e?.degree?.trim() || e?.institution?.trim());
   if (edus.length > 0) {
     bodyParts.push(pHeading("EDUCATION", accentHex));
     for (const edu of edus) {
@@ -312,6 +312,18 @@ export function generateAtsCvDocxBuffer(cv: AtsCvPayload): Buffer {
     }
   }
 
+  return packResume(bodyParts);
+}
+
+export function generateReviewedDocx(text: string): Buffer {
+  const lines = text.trim().split(/\r?\n/);
+  return packResume(lines.map((line,index) => {
+    if (index === 0) return pText(line, { bold:true, size:28, color:"0F172A", after:120 });
+    return /^[A-Z][A-Z &/]{2,48}$/.test(line.trim()) ? pHeading(line.trim()) : pText(line);
+  }));
+}
+
+function packResume(bodyParts: string[]): Buffer {
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>

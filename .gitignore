@@ -24,3 +24,8 @@ logs/
 # beside it.
 /.plugins/
 /.opencode-skills/
+
+# Generated test & tool artifacts
+outputs/
+test-results/
+playwright-report/

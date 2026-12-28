@@ -48,6 +48,7 @@ export const employerNav: NavItem[] = [
     badgeTone: "red",
     description: "High-visibility requisition for urgent team hiring",
   },
+  { label: "Programs & support", icon: <Network />, to: "/employer/network", group: "Hiring", description: "Agency clients, campus drives, referral partners and support" },
   {
     label: "Quick Job Post",
     icon: <Zap className="text-amber-500" />,
@@ -263,6 +264,7 @@ export const candidateNav: NavItem[] = [
     group: "Discover",
     description: "Personalized career momentum, interviews & top matches",
   },
+  { label: "Placement groups", icon: <Network />, to: "/candidate/network", group: "Apply & Prepare", description: "Join a college or agency group and control sharing" },
   {
     label: "Find Jobs",
     icon: <Compass />,
@@ -388,6 +390,7 @@ export const adminNav: NavItem[] = [
     group: "Platform Core",
     description: "Multi-tenant health, uptime & usage telemetry",
   },
+  { label: "Programs & support", icon: <Network />, to: "/admin/network", group: "Platform Core", description: "Review programs, partner rewards and support cases" },
   {
     label: "Organizations",
     icon: <Building2 />,
@@ -433,6 +436,15 @@ export const adminNav: NavItem[] = [
     badge: "14",
     badgeTone: "purple",
     description: "Govern autonomous agents & human-in-the-loop policies",
+  },
+  {
+    label: "Platform Ops Suite",
+    icon: <Gauge />,
+    to: "/admin/platform-ops",
+    group: "AI & Orchestration",
+    badge: "New",
+    badgeTone: "blue",
+    description: "Growth cohorts, unit economics, vendors, contracts & AI evaluations",
   },
   {
     label: "Automations",

@@ -1,9 +1,21 @@
 {
-  "name": "MakersCorner — AI Career Platform",
+  "name": "MakersCorner — Intelligence OS",
   "short_name": "MakersCorner",
-  "description": "AI talent recruitment, ATS CV builder, job alerts, and career toolkit.",
-  "start_url": "/candidate",
+  "description": "AI Talent Recruitment Platform for Candidates, Employers, and Admins",
+  "start_url": "/",
   "display": "standalone",
-  "background_color": "#F8FAFC",
-  "theme_color": "#0369A1"
+  "background_color": "#f8fafc",
+  "theme_color": "#0369a1",
+  "icons": [
+    {
+      "src": "/makerscorner-logo.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/makerscorner-logo.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
 }

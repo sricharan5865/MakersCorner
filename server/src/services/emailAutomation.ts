@@ -1,6 +1,7 @@
 import nodemailer from "nodemailer";
 import type { EmailTemplate } from "@prisma/client";
 import prisma from "../lib/prisma";
+import { assertSafeHostnameResolved } from "../lib/urlSafety";
 import { getEffectiveAISettings } from "./aiProvider";
 
 export type LifecycleTemplateKey =
@@ -176,13 +177,21 @@ export async function testSmtpConnection(organizationId?: string | null): Promis
     return { ok: false, error: smtp.error };
   }
   try {
+    const safeHost = await assertSafeHostnameResolved(smtp.host, "SMTP host");
     const transporter = nodemailer.createTransport({
-      host: smtp.host,
+      host: safeHost,
       port: smtp.port,
       secure: smtp.secure,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
       auth: { user: smtp.user, pass: smtp.pass },
     });
-    await transporter.verify();
+    try {
+      await transporter.verify();
+    } finally {
+      transporter.close();
+    }
     return { ok: true, host: smtp.host, user: smtp.user };
   } catch (err) {
     return {
@@ -222,6 +231,7 @@ export async function getOrgEmailTemplates(
   const existing = await prisma.emailTemplate.findMany({
     where: { organizationId },
     orderBy: { key: "asc" },
+    take: 200,
   });
 
   // Backfill any missing default. Seeding only when the org had zero templates
@@ -245,6 +255,7 @@ export async function getOrgEmailTemplates(
     return prisma.emailTemplate.findMany({
       where: { organizationId },
       orderBy: { key: "asc" },
+      take: 200,
     });
   }
 
@@ -282,34 +293,44 @@ async function deliverAndLogEmail(params: {
   }
 
   try {
+    const safeHost = await assertSafeHostnameResolved(smtp.host, "SMTP host");
     const transporter = nodemailer.createTransport({
-      host: smtp.host,
+      host: safeHost,
       port: smtp.port,
       secure: smtp.secure,
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 15_000,
       auth: {
         user: smtp.user,
         pass: smtp.pass,
       },
     });
 
-    const info = await transporter.sendMail({
-      from: smtp.from,
-      to: params.toEmail,
-      subject: params.subject,
-      text: params.body,
-      attachments: params.attachments?.map((att) => ({
-        filename: att.filename,
-        content: att.content,
-        contentType: att.contentType,
-      })),
-    });
+    let info;
+    const safeSubject = String(params.subject || "").replace(/[\r\n]+/g, " ").trim();
+    try {
+      info = await transporter.sendMail({
+        from: smtp.from,
+        to: params.toEmail,
+        subject: safeSubject,
+        text: params.body,
+        attachments: params.attachments?.map((att) => ({
+          filename: att.filename,
+          content: att.content,
+          contentType: att.contentType,
+        })),
+      });
+    } finally {
+      transporter.close();
+    }
 
     const log = await prisma.emailLog.create({
       data: {
         organizationId: params.organizationId ?? null,
         candidateId: params.candidateId ?? null,
         toEmail: params.toEmail,
-        subject: params.subject,
+        subject: safeSubject,
         templateKey: params.templateKey ?? null,
         status: "SENT",
         error: null,
@@ -368,14 +389,14 @@ export async function sendTemplatedEmail(params: {
   const templates = await getOrgEmailTemplates(params.organizationId);
   const template = templates.find((t) => t.key === params.templateKey);
 
-  if (!template && (!params.subjectOverride || !params.bodyOverride)) {
+  if (!template && (!params.subjectOverride?.trim() || !params.bodyOverride?.trim())) {
     const error = `Email template "${params.templateKey}" not found`;
     const log = await prisma.emailLog.create({
       data: {
         organizationId: params.organizationId,
         candidateId: params.candidateId ?? null,
         toEmail: params.toEmail,
-        subject: params.subjectOverride || `[Missing template: ${params.templateKey}]`,
+        subject: params.subjectOverride?.trim() || `[Missing template: ${params.templateKey}]`,
         templateKey: params.templateKey,
         status: "FAILED",
         error,
@@ -392,23 +413,6 @@ export async function sendTemplatedEmail(params: {
         candidateId: params.candidateId ?? null,
         toEmail: params.toEmail,
         subject: template.subject,
-        templateKey: params.templateKey,
-        status: "FAILED",
-        error,
-      },
-    });
-    return { ok: false, logId: log.id, error };
-  }
-
-  // A missing template plus no overrides used to dereference undefined.
-  if (!template && (!params.subjectOverride?.trim() || !params.bodyOverride?.trim())) {
-    const error = `Email template "${params.templateKey}" was not found`;
-    const log = await prisma.emailLog.create({
-      data: {
-        organizationId: params.organizationId,
-        candidateId: params.candidateId ?? null,
-        toEmail: params.toEmail,
-        subject: params.subjectOverride?.trim() || "(missing template)",
         templateKey: params.templateKey,
         status: "FAILED",
         error,

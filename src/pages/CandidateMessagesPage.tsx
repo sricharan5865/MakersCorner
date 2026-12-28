@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   CheckCircle2,
   Inbox,
@@ -9,6 +9,7 @@ import {
   XCircle,
 } from "lucide-react"
 import { useNavigate } from "react-router"
+import { fetchWithTimeout } from "../lib/apiClient"
 import { getToken } from "../lib/authToken"
 import {
   Avatar,
@@ -18,6 +19,7 @@ import {
   EmptyState,
   Input,
 } from "../components/ui"
+import { ListSkeleton } from "../components/MotionPrimitives"
 
 interface ThreadMessage {
   id: string
@@ -35,6 +37,7 @@ interface CandidateThreadSummary {
   channel: string
   updatedAt: string
   messageCount: number
+  unreadCount?: number
   lastMessage: ThreadMessage | null
 }
 
@@ -62,70 +65,181 @@ export function CandidateMessagesPage() {
   const [activeTab, setActiveTab] = useState<"invites" | "messages">("invites")
   const [selectedOrgId, setSelectedOrgId] = useState<string>("")
   const [messagesByOrg, setMessagesByOrg] = useState<Record<string, ThreadMessage[]>>({})
+  const [hasMoreByOrg, setHasMoreByOrg] = useState<Record<string, boolean>>({})
+  const [cursorsByOrg, setCursorsByOrg] = useState<Record<string, { createdAt: string; id: string } | null>>({})
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
   const [replyDraft, setReplyDraft] = useState("")
   const [loading, setLoading] = useState(true)
   const [sending, setSending] = useState(false)
   const [respondingId, setRespondingId] = useState<string>("")
   const [error, setError] = useState("")
+  const [readReceiptError, setReadReceiptError] = useState<{ threadId: string; orgId: string; message: string } | null>(null)
+  const selectedOrgIdRef = useRef(selectedOrgId)
+  selectedOrgIdRef.current = selectedOrgId
+  const inboxAbortRef = useRef<AbortController | null>(null)
+  const pollDelayRef = useRef(20_000)
+  const pollTimerRef = useRef<number | null>(null)
 
-  const loadInbox = async () => {
-    setLoading(true)
-    setError("")
+  const loadInbox = useCallback(async (opts?: { silent?: boolean }): Promise<boolean> => {
+    inboxAbortRef.current?.abort()
+    const controller = new AbortController()
+    inboxAbortRef.current = controller
+    if (!opts?.silent) setLoading(true)
+    if (!opts?.silent) setError("")
     try {
       const token = getToken()
-      const res = await fetch("/api/messages/threads/me", {
+      const res = await fetchWithTimeout("/api/messages/threads/me", {
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
       })
       const data = await res.json().catch(() => ({}))
+      if (controller.signal.aborted) return false
       if (!res.ok) {
-        setError(data.error || "Unable to load messages")
-        return
+        if (!opts?.silent) setError(data.error || "Unable to load messages")
+        return false
       }
       setCandidateId(data.candidateId || "")
       const loadedThreads: CandidateThreadSummary[] = Array.isArray(data.threads) ? data.threads : []
       const loadedInvites: RecruiterInvite[] = Array.isArray(data.invites) ? data.invites : []
       setThreads(loadedThreads)
       setInvites(loadedInvites)
-      if (!selectedOrgId && loadedThreads.length > 0) {
+      if (!selectedOrgIdRef.current && loadedThreads.length > 0) {
         setSelectedOrgId(loadedThreads[0].organizationId)
       }
-      if (loadedInvites.length === 0 && loadedThreads.length > 0) {
+      if (!opts?.silent && loadedInvites.length === 0 && loadedThreads.length > 0) {
         setActiveTab("messages")
       }
-    } catch {
-      setError("Network error while loading your inbox")
+      return true
+    } catch (err) {
+      if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") return false
+      if (!opts?.silent) setError("Network error while loading your inbox")
+      return false
     } finally {
-      setLoading(false)
+      if (!opts?.silent && !controller.signal.aborted) setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    void loadInbox()
+    let cancelled = false
+    const scheduleNext = () => {
+      if (cancelled) return
+      pollTimerRef.current = window.setTimeout(async () => {
+        if (cancelled) return
+        if (document.visibilityState === "visible" && navigator.onLine) {
+          const ok = await loadInbox({ silent: true })
+          pollDelayRef.current = ok ? 20_000 : Math.min(pollDelayRef.current * 2, 160_000)
+        }
+        scheduleNext()
+      }, pollDelayRef.current)
+    }
+    void loadInbox().then((ok) => {
+      pollDelayRef.current = ok ? 20_000 : 40_000
+      scheduleNext()
+    })
+    return () => {
+      cancelled = true
+      if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current)
+      inboxAbortRef.current?.abort()
+    }
+  }, [loadInbox])
+
+  const markThreadRead = useCallback(async (threadId: string, orgId: string) => {
+    try {
+      const token = getToken()
+      const res = await fetchWithTimeout(`/api/messages/${encodeURIComponent(threadId)}/read`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(20000),
+      })
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        setReadReceiptError({
+          threadId,
+          orgId,
+          message: body.error || "Failed to mark conversation as read.",
+        })
+        console.warn("[CandidateMessagesPage] mark thread read failed", res.status, threadId)
+        return
+      }
+      setReadReceiptError((prev) => (prev?.threadId === threadId ? null : prev))
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId || t.organizationId === orgId
+            ? { ...t, unreadCount: 0 }
+            : t,
+        ),
+      )
+    } catch (err) {
+      setReadReceiptError({
+        threadId,
+        orgId,
+        message: "Network error while marking conversation as read.",
+      })
+      console.warn("[CandidateMessagesPage] mark thread read error", err)
+    }
   }, [])
 
   useEffect(() => {
     if (!candidateId || !selectedOrgId) return
     let cancelled = false
     const token = getToken()
-    fetch(
+    fetchWithTimeout(
       `/api/messages/${encodeURIComponent(candidateId)}?organizationId=${encodeURIComponent(selectedOrgId)}`,
       {
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(20000),
       },
     )
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!cancelled && data && Array.isArray(data.messages)) {
-          setMessagesByOrg((prev) => ({ ...prev, [selectedOrgId]: data.messages }))
+        if (cancelled || !data || !Array.isArray(data.messages)) return
+        setMessagesByOrg((prev) => ({ ...prev, [selectedOrgId]: data.messages }))
+        setHasMoreByOrg((prev) => ({ ...prev, [selectedOrgId]: Boolean(data.hasMore) }))
+        setCursorsByOrg((prev) => ({ ...prev, [selectedOrgId]: data.nextCursor ?? null }))
+        if (data.thread?.id) {
+          void markThreadRead(data.thread.id, selectedOrgId)
         }
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (!cancelled) console.warn("[CandidateMessagesPage] load thread messages failed", err)
+      })
     return () => {
       cancelled = true
     }
-  }, [candidateId, selectedOrgId])
+  }, [candidateId, selectedOrgId, markThreadRead])
+
+  const loadEarlierMessages = async () => {
+    if (!candidateId || !selectedOrgId || loadingEarlier) return
+    const cursor = cursorsByOrg[selectedOrgId]
+    if (!cursor) return
+    setLoadingEarlier(true)
+    try {
+      const token = getToken()
+      const params = new URLSearchParams({
+        organizationId: selectedOrgId,
+        before: cursor.createdAt,
+        beforeId: cursor.id,
+        limit: "100",
+      })
+      const res = await fetchWithTimeout(`/api/messages/${encodeURIComponent(candidateId)}?${params.toString()}`, {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !Array.isArray(data.messages)) return
+      setMessagesByOrg((prev) => ({
+        ...prev,
+        [selectedOrgId]: [...data.messages, ...(prev[selectedOrgId] || [])],
+      }))
+      setHasMoreByOrg((prev) => ({ ...prev, [selectedOrgId]: Boolean(data.hasMore) }))
+      setCursorsByOrg((prev) => ({ ...prev, [selectedOrgId]: data.nextCursor ?? null }))
+    } finally {
+      setLoadingEarlier(false)
+    }
+  }
 
   const handleRespondToInvite = async (invite: RecruiterInvite, action: "ACCEPTED" | "DECLINED") => {
     if (respondingId) return
@@ -133,7 +247,7 @@ export function CandidateMessagesPage() {
     setError("")
     try {
       const token = getToken()
-      const res = await fetch(`/api/messages/nvite/${encodeURIComponent(invite.id)}/respond`, {
+      const res = await fetchWithTimeout(`/api/messages/nvite/${encodeURIComponent(invite.id)}/respond`, {
         method: "PATCH",
         credentials: "include",
         headers: {
@@ -175,7 +289,7 @@ export function CandidateMessagesPage() {
     setError("")
     try {
       const token = getToken()
-      const res = await fetch("/api/messages", {
+      const res = await fetchWithTimeout("/api/messages", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -218,6 +332,9 @@ export function CandidateMessagesPage() {
   const activeOrgId = activeThread?.organizationId ?? pendingOrgInvite?.organizationId ?? ""
   const activeOrgName = activeThread?.organizationName ?? pendingOrgInvite?.organizationName ?? ""
   const activeChannel = activeThread?.channel ?? "In-App"
+  const activeOrgInvite = activeOrgId
+    ? invites.find((inv) => inv.organizationId === activeOrgId) ?? null
+    : null
   const currentMessages = activeOrgId ? messagesByOrg[activeOrgId] || [] : []
 
   return (
@@ -249,9 +366,20 @@ export function CandidateMessagesPage() {
           {error}
         </Card>
       )}
+      {readReceiptError && (
+        <Card className="p-3 mb-4 border-amber-200 bg-amber-50 text-amber-800 text-xs font-semibold flex items-center justify-between gap-3">
+          <span>{readReceiptError.message}</span>
+          <Button
+            variant="secondary"
+            onClick={() => void markThreadRead(readReceiptError.threadId, readReceiptError.orgId)}
+          >
+            Retry
+          </Button>
+        </Card>
+      )}
 
       {loading ? (
-        <Card className="p-8 text-center text-sm text-gray-500">Loading your inbox…</Card>
+        <ListSkeleton rows={5} showAvatar />
       ) : activeTab === "invites" ? (
         invites.length === 0 ? (
           <Card className="p-8">
@@ -349,6 +477,7 @@ export function CandidateMessagesPage() {
           <aside className="chat-list">
             {threads.map((t) => (
               <button
+                type="button"
                 key={t.id}
                 className={`chat-item ${activeOrgId === t.organizationId ? "active" : ""}`}
                 onClick={() => setSelectedOrgId(t.organizationId)}
@@ -366,6 +495,7 @@ export function CandidateMessagesPage() {
             ))}
             {pendingOrgInvite && (
               <button
+                type="button"
                 key={`pending-${pendingOrgInvite.organizationId}`}
                 className="chat-item active"
                 onClick={() => setSelectedOrgId(pendingOrgInvite.organizationId)}
@@ -393,6 +523,24 @@ export function CandidateMessagesPage() {
               </div>
             </header>
             <div className="messages">
+              {activeOrgInvite && (
+                <div className="mx-3 mt-2 mb-1 p-2.5 rounded-lg border border-blue-200 bg-blue-50/70 text-xs text-slate-700">
+                  <strong className="text-blue-900 block">NVite Context: {activeOrgInvite.subject}</strong>
+                  <span className="text-slate-600">{activeOrgInvite.targetSegment} · Status: {activeOrgInvite.status}</span>
+                </div>
+              )}
+              {hasMoreByOrg[activeOrgId] && (
+                <div className="text-center py-1.5">
+                  <Button
+                    variant="ghost"
+                    className="text-xs"
+                    disabled={loadingEarlier}
+                    onClick={() => void loadEarlierMessages()}
+                  >
+                    {loadingEarlier ? "Loading…" : "Load earlier messages"}
+                  </Button>
+                </div>
+              )}
               {currentMessages.length === 0 ? (
                 <div className="message inbound">
                   <p>{activeThread?.lastMessage?.body || pendingOrgInvite?.body || "No messages yet."}</p>

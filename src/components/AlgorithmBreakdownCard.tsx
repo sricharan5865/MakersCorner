@@ -45,6 +45,9 @@ export interface ScoreBreakdownData {
   isHeuristicBaseline?: boolean
   predictionBasis?: string
   summary?: string
+  scoredAt?: string | null
+  jobUpdatedAt?: string | null
+  resumeUpdatedAt?: string | null
 }
 
 export interface AlgorithmBreakdownCardProps {
@@ -69,12 +72,20 @@ export interface AlgorithmBreakdownCardProps {
   orgRecordsCount?: number
   isHeuristicBaseline?: boolean
   summary?: string
+  scoredAt?: string | null
+  jobUpdatedAt?: string | null
+  resumeUpdatedAt?: string | null
   compact?: boolean
   onClose?: () => void
 }
 
 function clampScore(value: number | undefined, fallback = 0): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function optionalScore(value: number | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null
   return Math.max(0, Math.min(100, Math.round(value)))
 }
 
@@ -129,17 +140,20 @@ export function AlgorithmBreakdownCard({
   orgRecordsCount,
   isHeuristicBaseline,
   summary,
+  scoredAt,
+  jobUpdatedAt,
+  resumeUpdatedAt,
   compact = false,
   onClose,
 }: AlgorithmBreakdownCardProps) {
   const composite = clampScore(matchScore)
   const sb = scoreBreakdown || {}
 
-  const skillsScore = clampScore(subScores?.skills ?? sb.skills ?? sb.skillScore, composite)
-  const semanticScore = clampScore(subScores?.semantic ?? sb.semantic ?? sb.semanticScore, Math.max(0, composite - 4))
-  const experienceScore = clampScore(subScores?.experience ?? sb.experience ?? sb.experienceScore, Math.max(0, composite - 6))
-  const locationScore = clampScore(subScores?.location ?? sb.location ?? sb.locationScore, 75)
-  const salaryScore = clampScore(subScores?.salary ?? sb.salary ?? sb.salaryScore, 70)
+  const skillsScore = optionalScore(subScores?.skills ?? sb.skills ?? sb.skillScore)
+  const semanticScore = optionalScore(subScores?.semantic ?? sb.semantic ?? sb.semanticScore)
+  const experienceScore = optionalScore(subScores?.experience ?? sb.experience ?? sb.experienceScore)
+  const locationScore = optionalScore(subScores?.location ?? sb.location ?? sb.locationScore)
+  const salaryScore = optionalScore(subScores?.salary ?? sb.salary ?? sb.salaryScore)
 
   const resolvedMatched = matchedSkills ?? sb.matchedSkills ?? []
   const resolvedMissing = missingSkills ?? sb.missingSkills ?? []
@@ -164,20 +178,33 @@ export function AlgorithmBreakdownCard({
         ? resolvedRecords < 10
         : true)
 
-  const resolvedOfferAcceptance = clampScore(
+  const resolvedOfferAcceptance = optionalScore(
     offerAcceptancePct ?? sb.offerAcceptancePct ?? sb.offerAcceptanceProb,
-    Math.min(94, Math.max(42, Math.round(composite * 0.88 + 10))),
   )
-  const resolvedDropoutRisk =
-    dropoutRisk ??
-    sb.dropoutRisk ??
-    (composite >= 75 ? "LOW" : composite >= 50 ? "MEDIUM" : "HIGH")
+  const resolvedDropoutRisk = dropoutRisk ?? sb.dropoutRisk ?? null
+  const rawTimeToHire = estTimeToHireDays ?? sb.estTimeToHireDays ?? sb.estimatedTthDays
   const resolvedTimeToHire =
-    estTimeToHireDays ??
-    sb.estTimeToHireDays ??
-    sb.estimatedTthDays ??
-    (composite >= 80 ? 14 : composite >= 60 ? 21 : 32)
+    typeof rawTimeToHire === "number" && Number.isFinite(rawTimeToHire)
+      ? Math.round(rawTimeToHire)
+      : null
   const resolvedSummary = summary ?? sb.summary
+
+  const resolvedScoredAt = scoredAt ?? sb.scoredAt ?? null
+  const resolvedJobUpdatedAt = jobUpdatedAt ?? sb.jobUpdatedAt ?? null
+  const resolvedResumeUpdatedAt = resumeUpdatedAt ?? sb.resumeUpdatedAt ?? null
+  const scoredAtMs = resolvedScoredAt ? Date.parse(resolvedScoredAt) : Number.NaN
+  const jobUpdatedAtMs = resolvedJobUpdatedAt ? Date.parse(resolvedJobUpdatedAt) : Number.NaN
+  const resumeUpdatedAtMs = resolvedResumeUpdatedAt ? Date.parse(resolvedResumeUpdatedAt) : Number.NaN
+  const staleReasons: string[] = []
+  if (Number.isFinite(scoredAtMs)) {
+    if (Number.isFinite(jobUpdatedAtMs) && scoredAtMs < jobUpdatedAtMs) {
+      staleReasons.push("the job was updated")
+    }
+    if (Number.isFinite(resumeUpdatedAtMs) && scoredAtMs < resumeUpdatedAtMs) {
+      staleReasons.push("the candidate résumé was updated")
+    }
+  }
+  const isStaleAssessment = staleReasons.length > 0
 
   const decisionMeta = getDecisionMeta(resolvedDecision)
   const confidenceMeta = getConfidenceMeta(resolvedConfidence)
@@ -188,7 +215,7 @@ export function AlgorithmBreakdownCard({
     { label: "Experience", value: experienceScore },
     { label: "Location", value: locationScore },
     { label: "Salary", value: salaryScore },
-  ]
+  ].filter((bar): bar is { label: string; value: number } => bar.value !== null)
 
   const scoreRingColor =
     composite >= 80
@@ -200,11 +227,13 @@ export function AlgorithmBreakdownCard({
           : "bg-rose-50 text-rose-700 border-rose-200"
 
   const dropoutTone =
-    resolvedDropoutRisk.toUpperCase() === "LOW"
-      ? "text-emerald-700 bg-emerald-50 border-emerald-200"
-      : resolvedDropoutRisk.toUpperCase() === "HIGH"
-        ? "text-rose-700 bg-rose-50 border-rose-200"
-        : "text-amber-700 bg-amber-50 border-amber-200"
+    !resolvedDropoutRisk
+      ? "text-gray-700 bg-gray-50 border-gray-200"
+      : resolvedDropoutRisk.toUpperCase() === "LOW"
+        ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+        : resolvedDropoutRisk.toUpperCase() === "HIGH"
+          ? "text-rose-700 bg-rose-50 border-rose-200"
+          : "text-amber-700 bg-amber-50 border-amber-200"
 
   return (
     <Card className={`${compact ? "p-4" : "p-5"} space-y-4 border border-gray-200 bg-white`}>
@@ -251,6 +280,23 @@ export function AlgorithmBreakdownCard({
         </div>
       </div>
 
+      {/* Stale Assessment Warning (MC-013) */}
+      {isStaleAssessment && resolvedScoredAt && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-xl bg-orange-50 border border-orange-200 px-3 py-2 text-xs text-orange-900"
+        >
+          <AlertTriangle size={14} className="text-orange-600 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">Stale assessment</span>{" "}
+            <span className="text-orange-800">
+              — Last scored on {new Date(resolvedScoredAt).toLocaleString()}, before{" "}
+              {staleReasons.join(" and ")}. Re-score to reflect the latest details.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Heuristic Baseline Indicator */}
       {showHeuristicBaseline && (
         <div className="flex items-start gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
@@ -272,22 +318,26 @@ export function AlgorithmBreakdownCard({
         </p>
       )}
 
-      {/* 5 Sub-Score Bars */}
+      {/* Sub-Score Bars */}
       <div className="space-y-2.5">
         <div className="text-xs font-bold text-gray-700 uppercase tracking-wider">
           Sub-Score Breakdown
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2.5">
-          {bars.map((bar) => (
-            <div key={bar.label} className="space-y-1">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-gray-700">{bar.label}</span>
-                <span className="font-bold text-gray-900 tabular-nums">{bar.value}%</span>
+        {bars.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2.5">
+            {bars.map((bar) => (
+              <div key={bar.label} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-gray-700">{bar.label}</span>
+                  <span className="font-bold text-gray-900 tabular-nums">{bar.value}%</span>
+                </div>
+                <Progress value={bar.value} tone={getScoreTone(bar.value)} />
               </div>
-              <Progress value={bar.value} tone={getScoreTone(bar.value)} />
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-gray-500">Sub-score breakdown unavailable.</p>
+        )}
       </div>
 
       {/* Matched & Missing Skills Pills */}
@@ -348,7 +398,7 @@ export function AlgorithmBreakdownCard({
               <TrendingUp size={12} className="text-emerald-600" /> Offer Acceptance
             </div>
             <div className="text-base font-extrabold text-gray-900 mt-1 tabular-nums">
-              {resolvedOfferAcceptance}%
+              {resolvedOfferAcceptance !== null ? `${resolvedOfferAcceptance}%` : "N/A"}
             </div>
           </div>
 
@@ -357,7 +407,7 @@ export function AlgorithmBreakdownCard({
               <AlertTriangle size={12} /> Dropout Risk
             </div>
             <div className="text-base font-extrabold mt-1 uppercase">
-              {resolvedDropoutRisk}
+              {resolvedDropoutRisk ?? "N/A"}
             </div>
           </div>
 
@@ -366,7 +416,7 @@ export function AlgorithmBreakdownCard({
               <Clock size={12} className="text-blue-600" /> Est. Time-to-Hire
             </div>
             <div className="text-base font-extrabold text-gray-900 mt-1 tabular-nums">
-              {resolvedTimeToHire} days
+              {resolvedTimeToHire !== null ? `${resolvedTimeToHire} days` : "N/A"}
             </div>
           </div>
         </div>

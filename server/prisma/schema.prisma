@@ -64,6 +64,7 @@ enum Recommendation {
 }
 
 model Organization {
+  networkPrograms NetworkProgram[]
   id              String    @id @default(cuid())
   name            String
   industry        String    @default("Technology")
@@ -78,6 +79,7 @@ model Organization {
   slug            String?   @unique
   careerTagline   String    @default("")
   automationRulesJson Json  @default("[]")
+  securityPolicyJson  Json  @default("{}")
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
@@ -101,14 +103,20 @@ model Organization {
 }
 
 model User {
+  partnerConversion PartnerConversion?
+  networkCases NetworkCase[]
   id             String        @id @default(cuid())
   email          String        @unique
   passwordHash   String
   fullName       String
-  role           UserRole      @default(CANDIDATE)
-  isActive       Boolean       @default(true)
-  tokenVersion   Int           @default(0)
-  organizationId String?
+  role               UserRole      @default(CANDIDATE)
+  isActive           Boolean       @default(true)
+  tokenVersion       Int           @default(0)
+  mfaEnabled         Boolean       @default(false)
+  mfaSecretEncrypted String?
+  mfaRecoveryCodes   String[]      @default([])
+  lastTotpStep       Int?
+  organizationId     String?
   organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
@@ -132,6 +140,7 @@ model LoginOtp {
   id         String    @id @default(cuid())
   userId     String
   user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose    String    @default("LOGIN")
   codeHash   String
   attempts   Int       @default(0)
   expiresAt  DateTime
@@ -139,9 +148,11 @@ model LoginOtp {
   createdAt  DateTime  @default(now())
 
   @@index([userId, createdAt])
+  @@index([userId, purpose, consumedAt])
 }
 
 model CandidateProfile {
+  networkEnrollments NetworkEnrollment[]
   id                     String   @id @default(cuid())
   userId                 String   @unique
   user                   User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -164,6 +175,8 @@ model CandidateProfile {
   expectedCtcLakhs       Float?
   noticePeriodDays       Int?
   savedJobIds            String[] @default([])
+  todosJson              Json     @default("[]")
+  followedCompanies      String[] @default([])
   privacyJson            Json     @default("{}")
   createdAt              DateTime @default(now())
   updatedAt              DateTime @updatedAt
@@ -187,6 +200,11 @@ model CandidateProfile {
   careerPlan        CareerPlan?
   profileViews     ProfileView[]
   experienceFeedbacks CandidateExperienceFeedback[]
+
+  @@index([experienceYears])
+  @@index([expectedCtcLakhs])
+  @@index([noticePeriodDays])
+  @@index([city])
 }
 
 model ResumeVersion {
@@ -231,8 +249,9 @@ model AISettings {
   id             String   @id @default(cuid())
   organizationId String?  @unique
   activeProvider String   @default("ollama")
-  ollamaUrl      String   @default("http://127.0.0.1:11434")
-  ollamaModel    String   @default("llama3.2:3b")
+  ollamaUrl            String   @default("http://127.0.0.1:11434")
+  ollamaModel          String   @default("llama3.2:3b")
+  ollamaEmbeddingModel String   @default("")
   geminiApiKey   String   @default("")
   openaiApiKey   String   @default("")
   claudeApiKey   String   @default("")
@@ -249,6 +268,7 @@ model AISettings {
   agentKillSwitch Boolean @default(false)
   monthlySpendCapUsd Int  @default(500)
   pausedAgents   String[] @default([])
+  platformPolicyJson Json @default("{}")
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 }
@@ -256,20 +276,31 @@ model AISettings {
 model SourcedEmail {
   id             String   @id @default(cuid())
   organizationId String?
-  messageId      String   @unique
+  messageId      String
   fromEmail      String
   subject        String
+  bodySnippet    String   @default("")
   category       String   @default("Other")
   candidateId    String?
   status         String   @default("Processed")
   receivedAt     DateTime @default(now())
   createdAt      DateTime @default(now())
 
+  @@unique([organizationId, messageId])
   @@index([organizationId])
   @@index([category])
+  @@index([candidateId])
+}
+
+enum PayPeriod {
+  annual
+  monthly
+  hourly
+  daily
 }
 
 model Job {
+  networkOpenings NetworkOpening[]
   id                     String       @id @default(cuid())
   organizationId         String
   organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -280,8 +311,11 @@ model Job {
   salaryMin              Int          @default(0)
   salaryMax              Int          @default(0)
   salaryDisplay          String       @default("")
+  payPeriod              PayPeriod?
   experience             String       @default("")
   hiringManager          String       @default("")
+  createdById            String?
+  businessUnitId         String?
   openings               Int          @default(1)
   applicationDeadline    DateTime?
   type                   JobType      @default(STANDARD)
@@ -303,6 +337,8 @@ model Job {
 
   @@index([organizationId])
   @@index([status])
+  @@index([createdById])
+  @@index([businessUnitId])
 }
 
 model Application {
@@ -495,6 +531,7 @@ model Offer {
   joiningDate    String
   status         String            @default("Pending Approval")
   expiresAt      DateTime?
+  acceptedAt     DateTime?
   declineReason  String?
   createdAt      DateTime          @default(now())
   updatedAt      DateTime          @updatedAt
@@ -505,36 +542,42 @@ model Offer {
   @@index([jobId])
   @@index([candidateId])
   @@index([applicationId])
+  @@index([status])
 }
 
 model AuditLog {
-  id         String   @id @default(cuid())
-  actorId    String?
-  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
-  action     String
-  targetType String
-  targetId   String
-  metadata   Json     @default("{}")
-  createdAt  DateTime @default(now())
+  id             String   @id @default(cuid())
+  actorId        String?
+  actor          User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  organizationId String?
+  action         String
+  targetType     String
+  targetId       String
+  metadata       Json     @default("{}")
+  chainHash      String?
+  createdAt      DateTime @default(now())
 
   @@index([actorId])
+  @@index([organizationId])
   @@index([createdAt])
   @@index([targetType, targetId])
+  @@index([action])
 }
 
 model PlatformIntegration {
-  id          String    @id
-  name        String
-  category    String
-  description String
-  authType    String
-  status      String    @default("Available")
-  webhookUrl  String?
-  apiKeyHint  String?
-  syncCadence String    @default("Realtime Event Streaming (Webhook Push)")
-  lastSyncAt  DateTime?
-  eventsCount Int       @default(0)
-  updatedAt   DateTime  @updatedAt
+  id              String    @id
+  name            String
+  category        String
+  description     String
+  authType        String
+  status          String    @default("Available")
+  webhookUrl      String?
+  apiKeyHint      String?
+  apiKeyEncrypted String?
+  syncCadence     String    @default("Realtime Event Streaming (Webhook Push)")
+  lastSyncAt      DateTime?
+  eventsCount     Int       @default(0)
+  updatedAt       DateTime  @updatedAt
 }
 
 model EmailTemplate {
@@ -562,6 +605,7 @@ model EmailLog {
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
+  @@index([candidateId])
 }
 
 model IngestionLog {
@@ -575,6 +619,7 @@ model IngestionLog {
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
+  @@index([candidateId])
 }
 
 model Referral {
@@ -596,11 +641,14 @@ model Referral {
   createdAt      DateTime @default(now())
 
   @@index([organizationId])
+  @@index([jobId])
+  @@index([candidateId])
+  @@index([applicationId])
 }
 
 model AlgorithmConfig {
   id                     String        @id @default(cuid())
-  organizationId         String?
+  organizationId         String?       @unique
   organization           Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   skillWeight            Int           @default(40)
   semanticWeight         Int           @default(25)
@@ -611,8 +659,6 @@ model AlgorithmConfig {
   interviewThreshold     Int           @default(65)
   autoRejectThreshold    Int           @default(35)
   updatedAt              DateTime      @updatedAt
-
-  @@index([organizationId])
 }
 
 model OutreachCampaign {
@@ -688,6 +734,7 @@ model WhatsAppContact {
   @@unique([organizationId, phone])
   @@index([organizationId, stage])
   @@index([organizationId, lastMessageAt])
+  @@index([candidateId])
 }
 
 model WhatsAppMessage {
@@ -704,6 +751,7 @@ model WhatsAppMessage {
   senderName   String          @default("")
   createdAt    DateTime        @default(now())
 
+  @@unique([organizationId, waMessageId])
   @@index([contactId, createdAt])
   @@index([organizationId, createdAt])
 }
@@ -992,6 +1040,8 @@ model CommunityPost {
   replies        CommunityReply[]
 
   @@index([audience, organizationId, createdAt])
+  @@index([authorId])
+  @@index([organizationId])
 }
 
 model CommunityReply {
@@ -1004,6 +1054,7 @@ model CommunityReply {
   createdAt DateTime      @default(now())
 
   @@index([postId, createdAt])
+  @@index([authorId])
 }
 
 model ProfileView {
@@ -1060,4 +1111,345 @@ model DomainEventOutbox {
 
   @@index([status, nextAttemptAt])
   @@index([createdAt])
+}
+
+model RevokedToken {
+  jti       String   @id
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+model JobReport {
+  id             String    @id @default(cuid())
+  jobId          String
+  reporterId     String?
+  reason         String
+  details        String    @default("")
+  status         String    @default("OPEN")
+  resolutionNote String    @default("")
+  resolvedById   String?
+  resolvedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([jobId])
+}
+
+model AutomationRun {
+  id             String   @id @default(cuid())
+  organizationId String
+  ruleId         String
+  ruleName       String
+  event          String
+  targetId       String   @default("")
+  action         String
+  status         String   @default("EXECUTED")
+  detail         String   @default("")
+  dryRun         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId, createdAt])
+  @@index([event])
+}
+
+model AiUsageLog {
+  id               String   @id @default(cuid())
+  organizationId   String?
+  provider         String
+  model            String   @default("")
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  monthKey         String
+  createdAt        DateTime @default(now())
+
+  @@index([organizationId, monthKey])
+  @@index([monthKey])
+}
+
+model AgentApproval {
+  id             String    @id @default(cuid())
+  organizationId String
+  agentName      String
+  actionType     String
+  targetType     String
+  targetId       String
+  summary        String
+  payloadJson    Json      @default("{}")
+  status         String    @default("PENDING")
+  requestedById  String?
+  reviewedById   String?
+  reviewNote     String    @default("")
+  reviewedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([organizationId, status, createdAt])
+  @@index([status, createdAt])
+}
+
+model BusinessUnit {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  code           String   @default("")
+  headName       String   @default("")
+  description    String   @default("")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model ConsentEvent {
+  id            String   @id @default(cuid())
+  userId        String
+  candidateId   String?
+  channel       String
+  granted       Boolean
+  policyVersion String   @default("2026-12")
+  source        String   @default("SETTINGS")
+  createdAt     DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([candidateId, createdAt])
+}
+
+model UserSession {
+  id         String    @id @default(cuid())
+  userId     String
+  jti        String    @unique
+  userAgent  String    @default("")
+  ipAddress  String    @default("")
+  lastSeenAt DateTime  @default(now())
+  revokedAt  DateTime?
+  expiresAt  DateTime
+  createdAt  DateTime  @default(now())
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model DeletionRequest {
+  id           String    @id @default(cuid())
+  userId       String    @unique
+  emailHash    String
+  reason       String    @default("")
+  status       String    @default("SCHEDULED")
+  scheduledFor DateTime
+  cancelledAt  DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([status, scheduledFor])
+}
+
+model FeatureFlag {
+  key            String   @id
+  description    String   @default("")
+  enabled        Boolean  @default(false)
+  rolloutPercent Int      @default(100)
+  orgIds         String[] @default([])
+  roles          String[] @default([])
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model WebhookSubscription {
+  id              String    @id @default(cuid())
+  organizationId  String
+  url             String
+  events          String[]  @default([])
+  secretEncrypted String
+  isActive        Boolean   @default(true)
+  lastStatus      String    @default("")
+  lastDeliveredAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  deliveries WebhookDelivery[]
+
+  @@index([organizationId, isActive])
+}
+
+model WebhookDelivery {
+  id             String              @id @default(cuid())
+  subscriptionId String
+  subscription   WebhookSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  event          String
+  payloadJson    Json                @default("{}")
+  status         String              @default("PENDING")
+  attempts       Int                 @default(0)
+  responseCode   Int?
+  lastError      String              @default("")
+  createdAt      DateTime            @default(now())
+
+  @@index([subscriptionId, createdAt])
+  @@index([status])
+}
+
+model CreditLedgerEntry {
+  id             String   @id @default(cuid())
+  organizationId String
+  type           String
+  amount         Int
+  balanceAfter   Int
+  reason         String
+  referenceId    String   @default("")
+  actorId        String?
+  createdAt      DateTime @default(now())
+
+  @@index([organizationId, createdAt])
+}
+
+model PromptTemplate {
+  id           String   @id @default(cuid())
+  agentName    String
+  version      Int      @default(1)
+  systemPrompt String
+  userTemplate String   @default("")
+  isActive     Boolean  @default(true)
+  notes        String   @default("")
+  createdById  String?
+  createdAt    DateTime @default(now())
+
+  @@unique([agentName, version])
+  @@index([agentName, isActive])
+}
+
+model ApiKey {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  keyPrefix      String
+  keyHash        String    @unique
+  scopes         String[]  @default([])
+  lastUsedAt     DateTime?
+  revokedAt      DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+
+  @@index([organizationId])
+}
+
+model RateLimitBucket {
+  key     String   @id
+  count   Int      @default(1)
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+// A verified organization can operate multiple independent programs. Approval
+// is separate from employer signup, and does not grant any additional user role.
+model NetworkProgram {
+  id              String   @id @default(cuid())
+  organizationId  String
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind            String
+  status          String   @default("Pending")
+  description     String
+  termsVersion    String
+  acceptedBy      String
+  acceptedAt      DateTime @default(now())
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  reviewNote      String   @default("")
+  candidateReward Int?
+  employerReward  Int?
+  payoutReference String?
+  groups          NetworkGroup[]
+  @@unique([organizationId, kind])
+  @@index([status, acceptedAt])
+}
+
+model NetworkGroup {
+  id          String   @id @default(cuid())
+  programId   String
+  program     NetworkProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+  name        String
+  segment     String   @default("")
+  code        String   @unique @default(uuid())
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  openings    NetworkOpening[]
+  members     NetworkEnrollment[]
+  leads       PartnerConversion[]
+  @@unique([programId, name])
+}
+
+model NetworkOpening {
+  id           String @id @default(cuid())
+  groupId      String
+  group        NetworkGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  jobId        String
+  job          Job @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  minimumMatch Int @default(0)
+  createdAt    DateTime @default(now())
+  @@unique([groupId, jobId])
+  @@index([jobId])
+}
+
+model NetworkEnrollment {
+  id          String @id @default(cuid())
+  groupId     String
+  group       NetworkGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  candidateId String
+  candidate   CandidateProfile @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  consentAt   DateTime @default(now())
+  status      String @default("Requested")
+  availability String
+  confirmedAt DateTime @default(now())
+  @@unique([groupId, candidateId])
+  @@index([candidateId])
+}
+
+model PartnerConversion {
+  id             String @id @default(cuid())
+  groupId        String
+  group          NetworkGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  userId         String? @unique
+  user           User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  audience       String
+  rewardPaise    Int
+  status         String @default("Submitted")
+  createdAt      DateTime @default(now())
+  reviewedAt     DateTime?
+  paidAt         DateTime?
+  paymentRef     String? @unique
+  decision       String @default("")
+  cases          NetworkCase[]
+  @@index([groupId, status])
+}
+
+model NetworkCase {
+  id             String @id @default(cuid())
+  ownerId        String
+  owner          User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  category       String
+  subject        String
+  conversionId   String?
+  conversion     PartnerConversion? @relation(fields: [conversionId], references: [id], onDelete: SetNull)
+  status         String @default("Open")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  replies        NetworkReply[]
+  @@index([ownerId, updatedAt])
+  @@index([status, updatedAt])
+}
+
+model NetworkReply {
+  id        String @id @default(cuid())
+  caseId    String
+  ticket    NetworkCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  fromAdmin Boolean
+  body      String
+  createdAt DateTime @default(now())
+  @@index([caseId, createdAt])
 }

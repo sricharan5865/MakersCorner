@@ -1,5 +1,7 @@
+import { annualAmount, quotePeriod, type PayPeriod } from "../lib/jobCompensation";
 import { normalizeSkill as normalizeSharedSkill } from "../lib/matching";
 import { callAIProvider, type ResolvedAISettings } from "./aiProvider";
+import { calculateTotalExperience } from "./atsScoring";
 import { cosineSimilarity } from "./embeddingService";
 
 export const ENGINE_VERSION = "1.0.0";
@@ -170,7 +172,7 @@ export function normalizeCtcToLakhs(raw: string | number | null | undefined): nu
   const isLakh = /\b(l|lac|lacs|lakh|lakhs|lpa)\b/.test(text) || /\d\s*l\b/.test(text);
 
   // Range e.g. "12-18 lpa" or "8L - 1.2 Cr"
-  const rangeMatch = text.match(/(\d+(?:\.\d+)?)\s*(cr|crore|crores|l|lac|lacs|lakh|lakhs|lpa|k)?\s*(?:-|to)\s*(\d+(?:\.\d+)?)\s*(cr|crore|crores|l|lac|lacs|lakh|lakhs|lpa|k)?/);
+  const rangeMatch = text.match(/(\d+(?:\.\d+)?)\s*(crores|crore|cr|lakhs|lakh|lacs|lac|lpa|l|k)?\s*(?:-|to)\s*(\d+(?:\.\d+)?)\s*(crores|crore|cr|lakhs|lakh|lacs|lac|lpa|l|k)?/);
   if (rangeMatch) {
     const low = parseFloat(rangeMatch[1]);
     const lowUnit = rangeMatch[2] || "";
@@ -191,15 +193,24 @@ export function normalizeCtcToLakhs(raw: string | number | null | undefined): nu
     }
   }
 
-  const numMatch = text.match(/(\d+(?:\.\d+)?)/);
+  const numMatch = text.match(/(\d+(?:\.\d+)?)\s*(k|thousand)?\b/i);
   if (!numMatch) return null;
   const val = parseFloat(numMatch[1]);
   if (!Number.isFinite(val) || val <= 0) return null;
 
-  if (isCrore) return Number((val * 100).toFixed(2));
-  if (isLakh) return Number(val.toFixed(2));
-  if (val > 1000) return Number((val / 100000).toFixed(2));
-  return Number(val.toFixed(2));
+  const isMonthly = /\b(?:per\s*month|\/mo|\/month|pm|monthly)\b/i.test(text);
+  const isK = Boolean(numMatch[2]);
+  if (isCrore) return Number(((isMonthly ? val * 12 : val) * 100).toFixed(2));
+  if (isLakh) return Number((isMonthly ? val * 12 : val).toFixed(2));
+  if (isK) {
+    const annual = isMonthly ? val * 1_000 * 12 : val * 1_000;
+    return Number((annual / 100_000).toFixed(2));
+  }
+  if (val > 1000) {
+    const annual = isMonthly ? val * 12 : val;
+    return Number((annual / 100_000).toFixed(2));
+  }
+  return Number((isMonthly ? val * 12 : val).toFixed(2));
 }
 
 /**
@@ -330,6 +341,7 @@ export interface ScorerJobInput {
   workMode?: string | null;
   salaryMin?: number | null;
   salaryMax?: number | null;
+  payPeriod?: PayPeriod | null;
   salaryDisplay?: string | null;
   experience?: string | null;
   jobEmbedding?: unknown;
@@ -415,11 +427,11 @@ function normalizeCity(raw: string | null | undefined): string {
 function parseExperienceRange(raw: string | null | undefined): { min: number; max: number } | null {
   if (!raw) return null;
   const text = raw.toLowerCase();
-  const range = text.match(/(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)/);
+  const range = text.match(/(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)\s*(?:yr|yrs|year|years)\b/);
   if (range) {
     return { min: parseFloat(range[1]), max: parseFloat(range[2]) };
   }
-  const single = text.match(/(\d+(?:\.\d+)?)\s*\+?\s*(?:yr|yrs|year|years)?/);
+  const single = text.match(/(\d+(?:\.\d+)?)\s*\+?\s*(?:yr|yrs|year|years)\b/);
   if (single) {
     const min = parseFloat(single[1]);
     return { min, max: min + 4 };
@@ -431,12 +443,9 @@ function estimateCandidateExperienceYears(candidate: ScorerCandidateInput): numb
   if (typeof candidate.experienceYears === "number" && Number.isFinite(candidate.experienceYears)) {
     return candidate.experienceYears;
   }
-  if (Array.isArray(candidate.experienceJson) && candidate.experienceJson.length > 0) {
-    return candidate.experienceJson.length * 1.5;
-  }
-  const text = `${candidate.headline ?? ""} ${candidate.summary ?? ""}`;
-  const match = text.match(/(\d+(?:\.\d+)?)\s*\+?\s*(?:years|yrs)\s+(?:of\s+)?experience/i);
-  if (match) return parseFloat(match[1]);
+  const fallbackText = `${candidate.headline ?? ""} ${candidate.summary ?? ""}`;
+  const computed = calculateTotalExperience(candidate.experienceJson, fallbackText);
+  if (computed.years > 0) return computed.years;
   return null;
 }
 
@@ -613,10 +622,21 @@ export function scoreCandidateForJob(
     typeof candidate.expectedCtcLakhs === "number" && candidate.expectedCtcLakhs > 0
       ? candidate.expectedCtcLakhs
       : normalizeCtcToLakhs(candidate.expectedCtc);
-  const jobMaxLakhs =
-    job.salaryMax && job.salaryMax > 0
-      ? normalizeCtcToLakhs(job.salaryMax)
-      : normalizeCtcToLakhs(job.salaryDisplay);
+  const extractJobUpperBoundLakhs = (display: string | null | undefined): number | null => {
+    const text = String(display || "").trim();
+    if (!text) return null;
+    const rangeParts = text.split(/\s*(?:-|–|—|\bto\b)\s*/i);
+    if (rangeParts.length >= 2) {
+      const upperRaw = rangeParts[rangeParts.length - 1].trim();
+      const upper = normalizeCtcToLakhs(upperRaw);
+      if (upper !== null) return upper;
+    }
+    return normalizeCtcToLakhs(text);
+  };
+  const annualMax = annualAmount(job.salaryMax, job);
+  const jobMaxLakhs = annualMax ? annualMax / 100000
+    : quotePeriod(job) === "annual" && !/[$€£]|\b(?:usd|eur|gbp)\b/i.test(job.salaryDisplay ?? "")
+      ? extractJobUpperBoundLakhs(job.salaryDisplay) : null;
 
   if (candLakhs !== null && jobMaxLakhs !== null && jobMaxLakhs > 0) {
     if (candLakhs <= jobMaxLakhs) {
@@ -881,7 +901,13 @@ export function detectFormCvDiscrepancies(
     typeof formExpRaw === "number"
       ? formExpRaw
       : typeof formExpRaw === "string"
-        ? parseFloat(formExpRaw)
+        ? (() => {
+            const cleaned = formExpRaw.trim().toLowerCase();
+            if (/fresher|entry|0\s*(?:yr|year)/.test(cleaned)) return 0;
+            const range = cleaned.match(/(\d+(?:\.\d+)?)\s*(?:-|to|–)\s*(\d+(?:\.\d+)?)/);
+            if (range) return (parseFloat(range[1]) + parseFloat(range[2])) / 2;
+            return parseFloat(cleaned);
+          })()
         : NaN;
   const profExp = typeof profExpRaw === "number" ? profExpRaw : NaN;
   if (Number.isFinite(formExp) && Number.isFinite(profExp) && Math.abs(formExp - profExp) > 1.5) {

@@ -4,6 +4,7 @@ import { isPermittedTerminalTransition } from "./stages";
 export const HIRED_STAGES: ReadonlySet<string> = new Set(["Hired", "Joined"]);
 
 export class NoOpeningsError extends Error {
+  readonly statusCode = 409;
   constructor() {
     super("This job has no remaining openings. Increase openings before hiring another candidate.");
     this.name = "NoOpeningsError";
@@ -91,14 +92,69 @@ export async function applyApplicationStageTransition(
   });
 
   const referralStatus = ({
-    Interview: "INTERVIEWING", Hired: "HIRED", Joined: "HIRED",
-    Rejected: "REJECTED", Withdrawn: "REJECTED",
+    "Under review": "INTERVIEWING",
+    "Under Review": "INTERVIEWING",
+    Shortlisted: "INTERVIEWING",
+    Assessment: "INTERVIEWING",
+    Interview: "INTERVIEWING",
+    "Interview Round 1": "INTERVIEWING",
+    "Interview Round 2": "INTERVIEWING",
+    "Technical Round": "INTERVIEWING",
+    "Managerial Round": "INTERVIEWING",
+    "HR Round": "INTERVIEWING",
+    "Final Round": "INTERVIEWING",
+    "Offer Extended": "INTERVIEWING",
+    "Offer Released": "INTERVIEWING",
+    Offer: "INTERVIEWING",
+    Hired: "HIRED",
+    Joined: "HIRED",
+    Rejected: "REJECTED",
+    Withdrawn: "REJECTED",
   } as Record<string, string>)[input.toStage];
   if (referralStatus) {
     await tx.referral.updateMany({
       where: { applicationId: input.applicationId, status: { not: "PAID" } },
       data: { status: referralStatus },
     });
+  }
+
+  // #61: Revoke active offers and cancel active interviews when moving to Withdrawn/Rejected
+  if (input.toStage === "Withdrawn" || input.toStage === "Rejected") {
+    await tx.offer.updateMany({
+      where: {
+        applicationId: input.applicationId,
+        status: { in: ["Pending Approval", "Offer Released"] },
+      },
+      data: { status: "Revoked" },
+    });
+    const activeInterviews = await tx.interview.findMany({
+      where: {
+        applicationId: input.applicationId,
+        status: { in: ["SCHEDULED", "PENDING_RESCHEDULE"] },
+      },
+      select: { id: true, slotId: true, scheduledAt: true },
+      take: 200,
+    });
+    if (activeInterviews.length > 0) {
+      await tx.interview.updateMany({
+        where: { id: { in: activeInterviews.map((i) => i.id) } },
+        data: { status: "CANCELLED", slotId: null },
+      });
+      const nowMs = Date.now();
+      const futureSlotIds = activeInterviews
+        .filter((i) => i.slotId && i.scheduledAt.getTime() > nowMs)
+        .map((i) => i.slotId as string);
+      if (futureSlotIds.length > 0) {
+        await tx.timeSlot.updateMany({
+          where: { id: { in: futureSlotIds } },
+          data: {
+            status: "AVAILABLE",
+            bookedByCandidateId: null,
+            bookedByCandidateName: null,
+          },
+        });
+      }
+    }
   }
 
   const openingDelta =
@@ -108,20 +164,22 @@ export async function applyApplicationStageTransition(
     await tx.$queryRaw`SELECT id FROM "Job" WHERE id = ${lockedApp.jobId} FOR UPDATE`;
     const job = await tx.job.findUnique({
       where: { id: lockedApp.jobId },
-      select: { openings: true, title: true, autoClosed: true },
+      select: { openings: true, title: true, autoClosed: true, applicationDeadline: true },
     });
     if (job) {
       if (openingDelta === -1 && job.openings <= 0) {
         throw new NoOpeningsError();
       }
       const openings = job.openings + openingDelta;
+      const deadlineStillValid =
+        !job.applicationDeadline || job.applicationDeadline.getTime() > Date.now();
       await tx.job.update({
         where: { id: lockedApp.jobId },
         data: {
           openings,
           ...(openingDelta === -1 && openings === 0
             ? { status: "CLOSED", autoClosed: true }
-            : openingDelta === 1 && job.openings === 0 && job.autoClosed
+            : openingDelta === 1 && job.openings === 0 && job.autoClosed && deadlineStillValid
               ? { status: "ACTIVE", autoClosed: false }
               : {}),
         },

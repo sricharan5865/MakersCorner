@@ -1,4 +1,6 @@
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 
 /**
@@ -150,8 +152,18 @@ function isIpv6Private(host: string): boolean {
   // :: and ::1
   if (groups.slice(0, 7).every((g) => g === 0) && groups[7] <= 1) return true;
 
-  // IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) addresses.
-  if (groups.slice(0, 5).every((g) => g === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
+  // IPv4-mapped (::ffff:0:0/96) — reject unconditionally to prevent mapped-address bypasses.
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return true;
+  }
+
+  // IPv4-translated (::ffff:0:0:0/96, RFC 2765) — reject unconditionally as well.
+  if (groups.slice(0, 4).every((g) => g === 0) && groups[4] === 0xffff && groups[5] === 0) {
+    return true;
+  }
+
+  // IPv4-compatible (::a.b.c.d) addresses.
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0) {
     const v4 = [
       groups[6] >> 8,
       groups[6] & 0xff,
@@ -160,6 +172,12 @@ function isIpv6Private(host: string): boolean {
     ].join(".");
     if (isIpv4Private(v4)) return true;
   }
+
+  // Discard-only prefix 100::/64 (RFC 6666).
+  if (groups[0] === 0x0100 && groups.slice(1, 4).every((g) => g === 0)) return true;
+
+  // Multicast ff00::/8.
+  if ((groups[0] & 0xff00) === 0xff00) return true;
 
   // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address.
   if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
@@ -171,6 +189,9 @@ function isIpv6Private(host: string): boolean {
     ].join(".");
     if (isIpv4Private(v4)) return true;
   }
+
+  // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48.
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 1) return true;
 
   // 6to4 (2002::/16) embeds an IPv4 address in groups[1..2].
   if (groups[0] === 0x2002) {
@@ -205,6 +226,8 @@ export class UnsafeUrlError extends Error {
 export interface ParsedServiceUrl {
   url: string;
   allowPrivate: boolean;
+  resolvedAddress?: string;
+  resolvedFamily?: number;
 }
 
 export function isPrivateHostname(host: string): boolean {
@@ -227,8 +250,8 @@ export function isPrivateHostname(host: string): boolean {
 export function assertSafeHostname(raw: string, label: string): string {
   const value = raw.trim();
   if (!value) return "";
-  if (/[\s/\\?#@]/.test(value)) {
-    throw new UnsafeUrlError(`${label} must be a plain hostname without a path or credentials`);
+  if (/[\s/\\?#@%]/.test(value)) {
+    throw new UnsafeUrlError(`${label} must be a plain hostname without a path, zone ID, or credentials`);
   }
 
   const allowPrivate = process.env.IMAP_ALLOW_PRIVATE === "1";
@@ -256,7 +279,8 @@ export function assertSafeHostname(raw: string, label: string): string {
 
   // Reject anything that is not a syntactically valid DNS name.
   const labels = host.split(".");
-  const looksLikeIp = /^\d+$/.test(labels[0] ?? "");
+  const looksLikeIp =
+    labels.length > 0 && labels.every((lbl) => /^(?:\d+|0x[0-9a-f]+)$/i.test(lbl));
   if (looksLikeIp) {
     if (!normalizeLooseIpv4(host)) {
       throw new UnsafeUrlError(`${label} must be a valid hostname or IP address`);
@@ -277,9 +301,18 @@ export function assertSafeHostname(raw: string, label: string): string {
   return host.toLowerCase();
 }
 
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+export function isLoopbackHostname(raw: string): boolean {
+  const host = raw.trim().toLowerCase().replace(/\.$/, "");
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (LOOPBACK_HOSTNAMES.has(host) || LOOPBACK_HOSTNAMES.has(bare)) return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare);
+}
+
 export function assertSafeServiceUrl(
   raw: string,
-  options: { label: string; env?: string },
+  options: { label: string; env?: string; allowLoopbackInDev?: boolean },
 ): ParsedServiceUrl {
   const label = options.label;
   const value = raw.trim();
@@ -299,6 +332,15 @@ export function assertSafeServiceUrl(
     throw new UnsafeUrlError(`${label} must not embed credentials`);
   }
 
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const isDev = process.env.NODE_ENV === "development";
+
+  // Strict loopback-only allowance in dev (permits 127.0.0.1 / localhost / ::1
+  // without enabling global private-IP / metadata SSRF bypass).
+  if (options.allowLoopbackInDev && isDev && isLoopbackHostname(host)) {
+    return { url: parsed.toString().replace(/\/+$/, ""), allowPrivate: true };
+  }
+
   const allowPrivate =
     (options.env ? process.env[options.env] : process.env.OLLAMA_ALLOW_PRIVATE) === "1";
 
@@ -306,9 +348,14 @@ export function assertSafeServiceUrl(
     return { url: parsed.toString().replace(/\/+$/, ""), allowPrivate };
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  const isSingleLabelInternal =
+    net.isIP(host.replace(/^\[|\]$/g, "")) === 0 &&
+    !host.includes(".") &&
+    host !== "localhost";
+
   const isPrivate =
     PRIVATE_HOSTNAMES.has(host) ||
+    isSingleLabelInternal ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
     host.endsWith(".localhost") ||
@@ -364,7 +411,7 @@ export async function assertSafeHostnameResolved(raw: string, label: string): Pr
  */
 export async function assertSafeServiceUrlResolved(
   raw: string,
-  options: { label: string; env?: string },
+  options: { label: string; env?: string; allowLoopbackInDev?: boolean },
 ): Promise<ParsedServiceUrl> {
   const parsedResult = assertSafeServiceUrl(raw, options);
   if (!parsedResult.url || parsedResult.allowPrivate) return parsedResult;
@@ -383,6 +430,100 @@ export async function assertSafeServiceUrlResolved(
         );
       }
     }
+    return {
+      ...parsedResult,
+      resolvedAddress: results[0].address,
+      resolvedFamily: results[0].family,
+    };
   }
   return parsedResult;
+}
+
+export interface PinnedRequestOptions {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer;
+  timeoutMs?: number;
+  resolvedAddress?: string;
+  resolvedFamily?: number;
+}
+
+export interface PinnedRequestResponse {
+  status: number;
+  ok: boolean;
+  headers: http.IncomingHttpHeaders;
+  text: () => Promise<string>;
+  json: <T = unknown>() => Promise<T>;
+}
+
+/**
+ * Performs an HTTP/HTTPS request using Node built-ins with DNS pinned to the
+ * pre-validated IP address returned by `assertSafeServiceUrlResolved` to close
+ * DNS rebinding (TOCTOU) gaps. Never follows redirects.
+ */
+export function pinnedRequest(
+  target: string | ParsedServiceUrl,
+  options: PinnedRequestOptions = {},
+): Promise<PinnedRequestResponse> {
+  const urlString = typeof target === "string" ? target : target.url;
+  const parsed = new URL(urlString);
+  const pinnedAddress =
+    options.resolvedAddress ?? (typeof target === "string" ? undefined : target.resolvedAddress);
+  const pinnedFamily =
+    options.resolvedFamily ?? (typeof target === "string" ? undefined : target.resolvedFamily);
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const method = (options.method ?? "GET").toUpperCase();
+  const isHttps = parsed.protocol === "https:";
+  const transport = isHttps ? https : http;
+
+  const lookup: http.RequestOptions["lookup"] = pinnedAddress
+    ? (_hostname, lookupOptions, callback) => {
+        const family = pinnedFamily ?? (net.isIP(pinnedAddress) || 4);
+        if (lookupOptions && typeof lookupOptions === "object" && lookupOptions.all) {
+          callback(null, [{ address: pinnedAddress, family }]);
+          return;
+        }
+        callback(null, pinnedAddress, family);
+      }
+    : undefined;
+
+  return new Promise<PinnedRequestResponse>((resolve, reject) => {
+    const req = transport.request(
+      parsed,
+      {
+        method,
+        headers: options.headers,
+        lookup,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          const bodyText = Buffer.concat(chunks).toString("utf8");
+          resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            headers: res.headers,
+            text: async () => bodyText,
+            json: async <T = unknown>() => JSON.parse(bodyText) as T,
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
 }

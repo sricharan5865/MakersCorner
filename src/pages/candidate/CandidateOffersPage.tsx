@@ -11,6 +11,9 @@ interface CandidateOfferRecord {
   joiningDate: string
   status: string
   organization?: { name: string } | null
+  currentRevision?: number | null
+  revision?: number | null
+  lastOpenedRevision?: number | null
 }
 
 export function CandidateOffersPage() {
@@ -22,6 +25,19 @@ export function CandidateOffersPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [toast, setToast] = useState("")
+  const [reviewedRevs, setReviewedRevs] = useState<Record<string, boolean>>({})
+
+  const linkRevisionParam = (() => {
+    try {
+      const params = new URLSearchParams(window.location.search)
+      const raw = params.get("offerRevision") ?? params.get("rev")
+      if (!raw) return null
+      const parsed = Number(raw)
+      return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+    } catch {
+      return null
+    }
+  })()
 
   useEffect(() => {
     if (!user) {
@@ -57,25 +73,36 @@ export function CandidateOffersPage() {
     }
   }, [user, token, page])
 
+  const [busyOfferId, setBusyOfferId] = useState<string | null>(null)
+
   const respondToOffer = async (id: string, status: "Accepted" | "Declined") => {
-    if (!user) return
+    if (!user || busyOfferId) return
     const prevItem = offers.find((o) => o.id === id)
     if (!prevItem) return
     const prevStatus = prevItem.status
+    setBusyOfferId(id)
     setOffers((list) => list.map((o) => (o.id === id ? { ...o, status } : o)))
-    const res = await apiClient(`/api/offers/${encodeURIComponent(id)}/status`, {
-      method: "PATCH",
-      body: { status },
-    })
-    if (!res.ok) {
-      // Roll back only the affected offer so concurrent edits to other offers stay intact (F22).
-      setOffers((list) =>
-        list.map((o) => (o.id === id ? { ...o, status: prevStatus } : o)),
+    try {
+      const res = await apiClient(`/api/offers/${encodeURIComponent(id)}/status`, {
+        method: "PATCH",
+        body: { status },
+      })
+      if (!res.ok) {
+        // Roll back only the affected offer so concurrent edits to other offers stay intact (F22).
+        setOffers((list) =>
+          list.map((o) => (o.id === id ? { ...o, status: prevStatus } : o)),
+        )
+        setError(res.error || "Unable to update offer status")
+        return
+      }
+      setToast(
+        prevItem.currentRevision != null || prevItem.revision != null
+          ? `Offer Rev ${prevItem.currentRevision ?? prevItem.revision} marked as ${status}.`
+          : `Offer marked as ${status}.`,
       )
-      setError(res.error || "Unable to update offer status")
-      return
+    } finally {
+      setBusyOfferId(null)
     }
-    setToast(`Offer marked as ${status}.`)
   }
 
   return (
@@ -102,49 +129,96 @@ export function CandidateOffersPage() {
         </Card>
       ) : (
         <div className="space-y-3">
-          {offers.map((offer) => (
-            <Card
-              key={offer.id}
-              className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-            >
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-base font-bold text-gray-900">{offer.roleTitle}</h3>
-                  <Badge
-                    tone={
-                      offer.status === "Accepted"
-                        ? "green"
-                        : offer.status === "Declined" || offer.status === "Revoked"
-                          ? "red"
-                          : offer.status === "Offer Released"
-                            ? "blue"
-                            : "amber"
-                    }
-                  >
-                    {offer.status}
-                  </Badge>
+          {offers.map((offer) => {
+            const currentRev =
+              typeof offer.currentRevision === "number"
+                ? offer.currentRevision
+                : typeof offer.revision === "number"
+                  ? offer.revision
+                  : null
+            const viewedRev =
+              linkRevisionParam ??
+              (typeof offer.lastOpenedRevision === "number" ? offer.lastOpenedRevision : null)
+            const isStale = currentRev !== null && viewedRev !== null && viewedRev < currentRev
+            const confirmedLatest = Boolean(reviewedRevs[offer.id])
+            return (
+              <Card key={offer.id} className="p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-base font-bold text-gray-900">{offer.roleTitle}</h3>
+                      {currentRev !== null && (
+                        <Badge tone="neutral">Rev {currentRev}</Badge>
+                      )}
+                      <Badge
+                        tone={
+                          offer.status === "Accepted"
+                            ? "green"
+                            : offer.status === "Declined" || offer.status === "Revoked"
+                              ? "red"
+                              : offer.status === "Offer Released"
+                                ? "blue"
+                                : "amber"
+                        }
+                      >
+                        {offer.status}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-gray-600 mt-1">
+                      {offer.organization?.name || "Organization"} · Compensation:{" "}
+                      <strong>{offer.compensation}</strong> · Joining:{" "}
+                      <strong>{offer.joiningDate}</strong>
+                      {offer.status === "Accepted" && currentRev !== null
+                        ? ` · Accepted on Rev ${currentRev}`
+                        : ""}
+                    </p>
+                  </div>
+                  {offer.status === "Offer Released" && (
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        disabled={busyOfferId === offer.id}
+                        onClick={() => void respondToOffer(offer.id, "Declined")}
+                      >
+                        Decline
+                      </Button>
+                      <Button
+                        disabled={busyOfferId === offer.id || (isStale && !confirmedLatest)}
+                        onClick={() => void respondToOffer(offer.id, "Accepted")}
+                      >
+                        {currentRev !== null ? `Accept Rev ${currentRev}` : "Accept Offer"}
+                      </Button>
+                    </div>
+                  )}
                 </div>
-                <p className="text-xs text-gray-600 mt-1">
-                  {offer.organization?.name || "Organization"} · Compensation:{" "}
-                  <strong>{offer.compensation}</strong> · Joining:{" "}
-                  <strong>{offer.joiningDate}</strong>
-                </p>
-              </div>
-              {offer.status === "Offer Released" && (
-                <div className="flex items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    onClick={() => void respondToOffer(offer.id, "Declined")}
+                {isStale && (
+                  <div
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-2"
+                    role="alert"
                   >
-                    Decline
-                  </Button>
-                  <Button onClick={() => void respondToOffer(offer.id, "Accepted")}>
-                    Accept Offer
-                  </Button>
-                </div>
-              )}
-            </Card>
-          ))}
+                    <p>
+                      <strong>Stale offer link:</strong> you opened{" "}
+                      <strong>Rev {viewedRev}</strong>, but the latest terms are{" "}
+                      <strong>Rev {currentRev}</strong>. Please review the updated compensation and
+                      joining date above before accepting.
+                    </p>
+                    {offer.status === "Offer Released" && (
+                      <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmedLatest}
+                          onChange={(e) =>
+                            setReviewedRevs((prev) => ({ ...prev, [offer.id]: e.target.checked }))
+                          }
+                        />
+                        <span>I have reviewed the latest Rev {currentRev} terms</span>
+                      </label>
+                    )}
+                  </div>
+                )}
+              </Card>
+            )
+          })}
         </div>
       )}
 

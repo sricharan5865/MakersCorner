@@ -9,21 +9,29 @@ type Referral = {
 }
 
 export function CandidateReferrals() {
-  const { jobsList } = useAppState()
+  const { jobsList } = useAppState("jobs")
   const [referrals, setReferrals] = useState<Referral[]>([])
   const [jobId, setJobId] = useState("")
   const [name, setName] = useState("")
   const [email, setEmail] = useState("")
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
+  const [loadError, setLoadError] = useState("")
   const [loaded, setLoaded] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
   useEffect(() => {
     let active = true
+    setLoadError("")
     void candidateWorkspaceRequest<{ referrals: Referral[] }>("referrals")
       .then((data) => { if (active) { setReferrals(data.referrals); setLoaded(true) } })
-      .catch((err: unknown) => { if (active) setMessage(err instanceof Error ? err.message : "Unable to load referrals.") })
+      .catch((err: unknown) => {
+        if (active) {
+          setLoadError(err instanceof Error ? err.message : "Unable to load referrals.")
+          setMessage(err instanceof Error ? err.message : "Unable to load referrals.")
+        }
+      })
     return () => { active = false }
-  }, [])
+  }, [reloadTick])
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -58,6 +66,11 @@ export function CandidateReferrals() {
       <Button type="submit" disabled={busy || !loaded}>Record referral</Button>
     </form>
     {message && <p role="status" className="text-sm">{message}</p>}
+    {loadError && !loaded && (
+      <Button type="button" variant="secondary" onClick={() => setReloadTick((t) => t + 1)}>
+        Retry loading referrals
+      </Button>
+    )}
     {referrals.map((referral) => <div key={referral.id} className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-3">
       <div><strong>{referral.job?.title || "Referral"}</strong>
         <p className="text-sm">{referral.candidateName} · {referral.status} · ₹{referral.bonusAmount.toLocaleString("en-IN")} recorded</p></div>

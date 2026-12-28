@@ -120,6 +120,8 @@ export function AdminOrganizationsPage() {
   const [newAdminEmail, setNewAdminEmail] = useState("")
   const [newAdminPassword, setNewAdminPassword] = useState("")
   const [actionError, setActionError] = useState("")
+  const [creatingTenant, setCreatingTenant] = useState(false)
+  const [decidingOrgId, setDecidingOrgId] = useState<string | null>(null)
 
   useEffect(() => {
     if ((token && token.startsWith("demo-local-")) || user?.role !== "SUPER_ADMIN") return
@@ -129,13 +131,15 @@ export function AdminOrganizationsPage() {
         const res = await fetch("/api/admin/organizations", {
           credentials: "include",
           headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: AbortSignal.timeout(20000),
         })
         if (!res.ok) return
         const data = (await res.json()) as { organizations?: ApiOrganization[] }
         if (!active || !Array.isArray(data.organizations)) return
         setTenants(data.organizations.map(mapApiOrganization))
-      } catch {
-        // ignore network errors
+      } catch (err) {
+        console.warn("Failed to load admin organizations:", err)
+        if (active) setActionError("Unable to load organizations.")
       }
     })()
     return () => {
@@ -144,12 +148,15 @@ export function AdminOrganizationsPage() {
   }, [token, user?.role])
 
   const handleDecision = async (orgId: string, decision: "approve" | "reject") => {
+    if (decidingOrgId) return
+    setDecidingOrgId(orgId)
     setActionError("")
     try {
       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(orgId)}/${decision}`, {
         method: "PATCH",
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(20000),
       })
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
@@ -165,10 +172,13 @@ export function AdminOrganizationsPage() {
       )
     } catch {
       setActionError(`Network error while attempting to ${decision} organization.`)
+    } finally {
+      setDecidingOrgId(null)
     }
   }
 
   const [deletingOrgId, setDeletingOrgId] = useState<string | null>(null)
+  const [suspendTarget, setSuspendTarget] = useState<{ id: string; name: string } | null>(null)
   const [editingOrg, setEditingOrg] = useState<TenantOrg | null>(null)
   const [editName, setEditName] = useState("")
   const [editIndustry, setEditIndustry] = useState("")
@@ -203,6 +213,7 @@ export function AdminOrganizationsPage() {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
+        signal: AbortSignal.timeout(20000),
         body: JSON.stringify({
           name: editName.trim(),
           industry: editIndustry.trim() || "Technology",
@@ -231,10 +242,14 @@ export function AdminOrganizationsPage() {
     }
   }
 
-  const handleDeleteOrganization = async (orgId: string, orgName: string) => {
-    if (!window.confirm(`Delete organization "${orgName}"? This will permanently remove the tenant and its workspace data.`)) {
-      return
-    }
+  const handleDeleteOrganization = (orgId: string, orgName: string) => {
+    setSuspendTarget({ id: orgId, name: orgName })
+  }
+
+  const confirmSuspendOrganization = async () => {
+    if (!suspendTarget) return
+    const { id: orgId } = suspendTarget
+    setSuspendTarget(null)
     setActionError("")
     setDeletingOrgId(orgId)
     try {
@@ -242,22 +257,25 @@ export function AdminOrganizationsPage() {
         method: "DELETE",
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(20000),
       })
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { error?: string }
-        setActionError(body.error || `Failed to delete organization (HTTP ${res.status})`)
+        setActionError(body.error || `Failed to suspend organization (HTTP ${res.status})`)
         return
       }
-      setTenants((prev) => prev.filter((t) => t.id !== orgId))
+      setTenants((prev) =>
+        prev.map((t) => (t.id === orgId ? { ...t, status: "Suspended" } : t)),
+      )
     } catch {
-      setActionError("Network error while attempting to delete organization.")
+      setActionError("Network error while attempting to suspend organization.")
     } finally {
       setDeletingOrgId(null)
     }
   }
 
   const enterpriseTenants = tenants.filter(
-    (t) => t.plan === "Enterprise" && t.name.trim().toUpperCase() !== "IST",
+    (t) => t.name.trim().toUpperCase() !== "IST",
   )
 
   const pendingRequests = enterpriseTenants.filter((t) => t.status === "Pending Approval")
@@ -272,8 +290,8 @@ export function AdminOrganizationsPage() {
       <div className="page-header">
         <div>
           <span className="eyebrow">Platform Core · Multi-Tenant Directory</span>
-          <h1>Enterprise Organizations ({enterpriseTenants.length} {enterpriseTenants.length === 1 ? "Tenant" : "Tenants"})</h1>
-          <p>Provision enterprise tenants, approve employer signup requests, and manage workspace status.</p>
+          <h1>Organizations ({enterpriseTenants.length} {enterpriseTenants.length === 1 ? "Tenant" : "Tenants"})</h1>
+          <p>Provision tenants, approve employer signup requests, and manage workspace status across all plans.</p>
         </div>
         <Button onClick={() => setProvisionOpen(true)}>
           <Plus size={16} /> Provision Organization
@@ -314,12 +332,16 @@ export function AdminOrganizationsPage() {
                 <div className="flex items-center gap-2">
                   <Button
                     variant="secondary"
+                    disabled={decidingOrgId === reqOrg.id}
                     onClick={() => void handleDecision(reqOrg.id, "reject")}
                   >
-                    Reject
+                    {decidingOrgId === reqOrg.id ? "Working…" : "Reject"}
                   </Button>
-                  <Button onClick={() => void handleDecision(reqOrg.id, "approve")}>
-                    Approve Employer
+                  <Button
+                    disabled={decidingOrgId === reqOrg.id}
+                    onClick={() => void handleDecision(reqOrg.id, "approve")}
+                  >
+                    {decidingOrgId === reqOrg.id ? "Working…" : "Approve Employer"}
                   </Button>
                 </div>
               </div>
@@ -337,13 +359,13 @@ export function AdminOrganizationsPage() {
           />
         </div>
         <div className="flex gap-2">
-          <Badge tone="purple">Enterprise Only</Badge>
+          <Badge tone="purple">All Plans</Badge>
         </div>
       </Card>
 
       <div className="grid gap-3">
         {filtered.map((org) => {
-          const pct = Math.round((org.seatsUsed / org.seatsTotal) * 100)
+          const pct = org.seatsTotal > 0 ? Math.min(100, Math.round((org.seatsUsed / org.seatsTotal) * 100)) : 0
           return (
             <Card key={org.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-3 min-w-[240px]">
@@ -392,7 +414,7 @@ export function AdminOrganizationsPage() {
                   disabled={deletingOrgId === org.id}
                   onClick={() => handleDeleteOrganization(org.id, org.name)}
                 >
-                  <Trash2 size={14} /> {deletingOrgId === org.id ? "Deleting…" : "Delete"}
+                  <Trash2 size={14} /> {deletingOrgId === org.id ? "Suspending…" : "Suspend"}
                 </Button>
               </div>
             </Card>
@@ -408,8 +430,10 @@ export function AdminOrganizationsPage() {
           <>
             <Button variant="secondary" onClick={() => setProvisionOpen(false)}>Cancel</Button>
             <Button
+              disabled={creatingTenant || !newName.trim()}
               onClick={async () => {
-                if (!newName.trim()) return
+                if (creatingTenant || !newName.trim()) return
+                setCreatingTenant(true)
                 setActionError("")
                 try {
                   const res = await fetch("/api/admin/organizations", {
@@ -419,6 +443,7 @@ export function AdminOrganizationsPage() {
                       "Content-Type": "application/json",
                       ...(token ? { Authorization: `Bearer ${token}` } : {}),
                     },
+                    signal: AbortSignal.timeout(20000),
                     body: JSON.stringify({
                       name: newName.trim(),
                       industry: newIndustry.trim() || "Technology",
@@ -450,10 +475,12 @@ export function AdminOrganizationsPage() {
                   setProvisionOpen(false)
                 } catch {
                   setActionError("Network error while provisioning organization.")
+                } finally {
+                  setCreatingTenant(false)
                 }
               }}
             >
-              Create Tenant
+              {creatingTenant ? "Creating…" : "Create Tenant"}
             </Button>
           </>
         }
@@ -489,7 +516,7 @@ export function AdminOrganizationsPage() {
           </label>
           <label className="span-2">
             Enterprise Admin Password
-            <Input type="password" value={newAdminPassword} onChange={(e) => setNewAdminPassword(e.target.value)} placeholder="Minimum 6 characters" />
+            <Input type="password" value={newAdminPassword} onChange={(e) => setNewAdminPassword(e.target.value)} placeholder="Minimum 8 characters" />
           </label>
         </div>
       </Modal>
@@ -572,6 +599,24 @@ export function AdminOrganizationsPage() {
           </div>
         )}
       </Modal>
+
+      <Modal
+        open={Boolean(suspendTarget)}
+        onClose={() => setSuspendTarget(null)}
+        title="Suspend Organization"
+        footer={
+          <>
+            <Button variant="secondary" onClick={() => setSuspendTarget(null)}>Cancel</Button>
+            <Button variant="danger" onClick={() => void confirmSuspendOrganization()}>
+              Suspend Organization
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-gray-700">
+          Suspend organization <strong>{suspendTarget?.name}</strong>? This deactivates tenant access and pauses its active jobs while preserving hiring history.
+        </p>
+      </Modal>
     </div>
   )
 }
@@ -591,6 +636,9 @@ export function AdminSubscriptionsPage() {
   const { user, token } = useAuth()
   const [quotas, setQuotas] = useState<TenantQuotaItem[]>([])
   const [boostId, setBoostId] = useState<string | null>(null)
+  const [boostingOrgId, setBoostingOrgId] = useState<string | null>(null)
+  const [quotaError, setQuotaError] = useState("")
+  const [activeOrgCount, setActiveOrgCount] = useState(0)
 
   useEffect(() => {
     if ((token && token.startsWith("demo-local-")) || user?.role !== "SUPER_ADMIN") return
@@ -600,30 +648,40 @@ export function AdminSubscriptionsPage() {
         const res = await fetch("/api/admin/organizations", {
           credentials: "include",
           headers: token ? { Authorization: `Bearer ${token}` } : {},
+          signal: AbortSignal.timeout(20000),
         })
-        if (!res.ok) return
+        if (!res.ok) {
+          if (active) setQuotaError(`Unable to load tenant quotas (HTTP ${res.status}).`)
+          return
+        }
         const data = (await res.json()) as { organizations?: ApiOrganization[] }
         if (!active || !Array.isArray(data.organizations)) return
+        setActiveOrgCount(
+          data.organizations.filter((o) => ["ACTIVE", "TRIAL"].includes((o.status || "").toUpperCase())).length,
+        )
         setQuotas(
           data.organizations.map((org) => {
             const plan = mapOrgPlan(org.plan)
             const creditsUsed = org.creditsUsed ?? 0
             const creditsCap = org.creditsCap ?? 10000
             const pct = creditsCap > 0 ? creditsUsed / creditsCap : 0
+            const statusText = mapOrgStatus(org.status)
             return {
               id: org.id,
               org: org.name,
               plan,
-              arr: "—",
+              arr: statusText,
               creditsUsed,
               creditsCap,
               renewal: "Active Cycle",
-              status: pct >= 0.85 ? "Near Cap" : "Healthy",
+              status: statusText === "Active" || statusText === "Trial"
+                ? (pct >= 0.85 ? "Near Cap" : "Healthy")
+                : statusText,
             }
           }),
         )
       } catch {
-        // ignore network errors
+        if (active) setQuotaError("Network error while loading tenant quotas.")
       }
     })()
     return () => {
@@ -631,33 +689,35 @@ export function AdminSubscriptionsPage() {
     }
   }, [token, user?.role])
 
-  const totalArrLakhs = quotas.reduce((sum, q) => {
-    const val = q.plan === "Enterprise" ? 36 : q.plan === "Scale" ? 14.4 : 5.4
-    return sum + val
-  }, 0)
+  const totalCreditsUsed = quotas.reduce((sum, q) => sum + q.creditsUsed, 0)
+  const totalCreditsCap = quotas.reduce((sum, q) => sum + q.creditsCap, 0)
   const nearCapCount = quotas.filter((q) => q.status === "Near Cap").length
 
   return (
     <div className="space-y-6">
       <div className="page-header">
         <div>
-          <span className="eyebrow">Platform Revenue &amp; Quotas</span>
-          <h1>Subscriptions &amp; ARR</h1>
-          <p>Monitor recurring revenue, tenant renewals, and AI credit allocations across all organizations.</p>
+          <span className="eyebrow">Platform Plans &amp; Quotas</span>
+          <h1>Subscriptions &amp; AI Credit Quotas</h1>
+          <p>Monitor live tenant status, seat allocations, and AI credit consumption across all organizations.</p>
         </div>
-        <Badge tone="green"><WalletCards size={14} /> ₹{totalArrLakhs.toFixed(1)}L Estimated ARR</Badge>
+        <Badge tone="blue"><WalletCards size={14} /> Billing gateway not connected</Badge>
       </div>
+
+      {quotaError && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs">{quotaError}</div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card className="p-4">
-          <small className="text-xs text-gray-500">Estimated Monthly Recurring</small>
-          <strong className="block text-2xl font-bold mt-1">₹{(totalArrLakhs / 12).toFixed(1)}L</strong>
-          <Badge tone="green">Live Tenant Rollup</Badge>
+          <small className="text-xs text-gray-500">Total AI Credits Consumed</small>
+          <strong className="block text-2xl font-bold mt-1">{totalCreditsUsed.toLocaleString()}</strong>
+          <Badge tone="blue">of {totalCreditsCap.toLocaleString()} allocated</Badge>
         </Card>
         <Card className="p-4">
-          <small className="text-xs text-gray-500">Active Tenant Organizations</small>
-          <strong className="block text-2xl font-bold mt-1">{quotas.length}</strong>
-          <Badge tone="blue">100% Synced</Badge>
+          <small className="text-xs text-gray-500">Active / Trial Tenants</small>
+          <strong className="block text-2xl font-bold mt-1">{activeOrgCount}</strong>
+          <Badge tone="green">{quotas.length} total organizations</Badge>
         </Card>
         <Card className="p-4">
           <small className="text-xs text-gray-500">Tenants Near Credit Cap</small>
@@ -684,10 +744,14 @@ export function AdminSubscriptionsPage() {
                 <Progress value={pct} tone={pct > 90 ? "purple" : "green"} />
               </div>
               <div className="flex items-center gap-2">
-                <Badge tone={q.status === "Near Cap" ? "amber" : "green"}>{q.status}</Badge>
+                <Badge tone={q.status === "Near Cap" ? "amber" : q.status === "Healthy" ? "green" : "neutral"}>{q.status}</Badge>
                 <Button
                   variant="secondary"
+                  disabled={boostingOrgId === q.id}
                   onClick={async () => {
+                    if (boostingOrgId) return
+                    setQuotaError("")
+                    setBoostingOrgId(q.id)
                     try {
                       const res = await fetch(`/api/admin/organizations/${encodeURIComponent(q.id)}/credits`, {
                         method: "POST",
@@ -697,24 +761,34 @@ export function AdminSubscriptionsPage() {
                           ...(token ? { Authorization: `Bearer ${token}` } : {}),
                         },
                         body: JSON.stringify({ addCredits: 5000 }),
+                        signal: AbortSignal.timeout(20000),
                       })
-                      if (!res.ok) return
-                      const data = (await res.json()) as { organization?: { creditsCap?: number } }
+                      const data = (await res.json().catch(() => ({}))) as { organization?: { creditsCap?: number }; error?: string }
+                      if (!res.ok) {
+                        setQuotaError(data.error || `Failed to grant credits (HTTP ${res.status}).`)
+                        return
+                      }
                       const nextCap = data.organization?.creditsCap ?? q.creditsCap + 5000
                       setQuotas((prev) =>
                         prev.map((item) =>
                           item.id === q.id
-                            ? { ...item, creditsCap: nextCap, status: "Healthy" }
+                            ? {
+                                ...item,
+                                creditsCap: nextCap,
+                                status: nextCap > 0 && item.creditsUsed / nextCap >= 0.85 ? "Near Cap" : "Healthy",
+                              }
                             : item,
                         ),
                       )
                       setBoostId(q.org)
                     } catch {
-                      // ignore error
+                      setQuotaError("Network error while adding AI credits.")
+                    } finally {
+                      setBoostingOrgId(null)
                     }
                   }}
                 >
-                  +5k Credits
+                  {boostingOrgId === q.id ? "Adding…" : "+5k Credits"}
                 </Button>
               </div>
             </div>
@@ -792,6 +866,7 @@ export function AdminGlobalSettingsPage() {
     fetch("/api/settings/ai", {
       credentials: "include",
       headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(20000),
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -809,7 +884,9 @@ export function AdminGlobalSettingsPage() {
         setHasSmtpPass(Boolean(s.hasSmtpPass))
         setSmtpConnected(Boolean(s.smtpConnected))
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        console.warn("[AdminPlatformConsoles] load SMTP settings failed", err)
+      })
   }, [])
 
   const applyMailPreset = (preset: "google" | "outlook") => {
@@ -839,6 +916,7 @@ export function AdminGlobalSettingsPage() {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
+        signal: AbortSignal.timeout(20000),
         body: JSON.stringify({
           smtpHost: smtpHost.trim(),
           smtpPort: Number(smtpPort) || 587,
@@ -877,6 +955,7 @@ export function AdminGlobalSettingsPage() {
           "Content-Type": "application/json",
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
+        signal: AbortSignal.timeout(20000),
         body: JSON.stringify({
           ...(testRecipient.trim() ? { toEmail: testRecipient.trim() } : {}),
         }),
@@ -897,11 +976,83 @@ export function AdminGlobalSettingsPage() {
     }
   }
 
-  const handleSavePolicy = () => {
+  const [policySaving, setPolicySaving] = useState(false)
+  const [policyError, setPolicyError] = useState("")
+  const [policyLoadError, setPolicyLoadError] = useState("")
+  const [policyStale, setPolicyStale] = useState(false)
+
+  useEffect(() => {
+    const token = getToken()
+    fetch("/api/admin/policy", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(20000),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`)
+        }
+        return res.json()
+      })
+      .then((data) => {
+        const p = data?.policy
+        if (!p) {
+          throw new Error("Missing policy payload")
+        }
+        if (p.flags) {
+          setFlags({
+            autonomousMatching: Boolean(p.flags.autonomousMatching),
+            whatsappOutreach: Boolean(p.flags.whatsappOutreach),
+            enforceSsoEnterprise: Boolean(p.flags.enforceSsoEnterprise),
+            aiBiasGuardrails: Boolean(p.flags.aiBiasGuardrails),
+          })
+        }
+        if (p.retentionDays) setRetentionDays(String(p.retentionDays))
+        if (p.defaultRegion) setDefaultRegion(String(p.defaultRegion))
+        setPolicyStale(false)
+        setPolicyLoadError("")
+      })
+      .catch((err) => {
+        console.warn("[AdminPlatformConsoles] load platform policy failed", err)
+        setPolicyStale(true)
+        setPolicyLoadError(
+          "Unable to load live policy from the server. Cached policy values shown below may be stale.",
+        )
+      })
+  }, [])
+
+  const handleSavePolicy = async () => {
+    if (policySaving) return
+    setPolicySaving(true)
+    setPolicyError("")
     try {
-      localStorage.setItem(POLICY_KEY, JSON.stringify({ flags, retentionDays, defaultRegion }))
-    } catch { /* ignore */ }
-    setSaved(true)
+      const token = getToken()
+      const res = await fetch("/api/admin/policy", {
+        method: "PUT",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({ flags, retentionDays, defaultRegion }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setPolicyError(data.error || `Failed to save policy (HTTP ${res.status}).`)
+        return
+      }
+      try {
+        localStorage.setItem(POLICY_KEY, JSON.stringify({ flags, retentionDays, defaultRegion }))
+      } catch { /* ignore storage errors */ }
+      setPolicyStale(false)
+      setPolicyLoadError("")
+      setSaved(true)
+    } catch {
+      setPolicyError("Network error while saving platform policy.")
+    } finally {
+      setPolicySaving(false)
+    }
   }
 
   return (
@@ -910,10 +1061,23 @@ export function AdminGlobalSettingsPage() {
         <div>
           <span className="eyebrow">Governance &amp; Trust</span>
           <h1>Global Platform Settings</h1>
-          <p>Configure platform-wide feature flags, data retention policies, and regional defaults.</p>
+          <p>Configure platform-wide feature flags, data retention policies, and regional defaults (persisted to PostgreSQL).</p>
         </div>
-        <Button onClick={handleSavePolicy}>Save Policy Draft (Local)</Button>
+        <Button disabled={policySaving} onClick={() => void handleSavePolicy()}>
+          {policySaving ? "Saving…" : "Save Global Policy"}
+        </Button>
       </div>
+      {policyStale && policyLoadError && (
+        <div
+          role="alert"
+          className="p-3 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs font-medium"
+        >
+          {policyLoadError}
+        </div>
+      )}
+      {policyError && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 text-xs">{policyError}</div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-5 space-y-4">
@@ -1066,6 +1230,14 @@ export function AdminGlobalSettingsPage() {
           <label className="block font-semibold">
             Port
             <Input value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} className="mt-1" />
+          </label>
+          <label className="flex items-center gap-2 font-semibold pt-5 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={smtpSecure}
+              onChange={(e) => setSmtpSecure(e.target.checked)}
+            />
+            Use implicit TLS/SSL (port 465)
           </label>
           <label className="block font-semibold">
             Test Recipient Email

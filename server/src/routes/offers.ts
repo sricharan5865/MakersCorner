@@ -37,15 +37,15 @@ const ALLOWED_OFFER_TRANSITIONS: Record<string, Set<string>> = {
 };
 
 const createOfferSchema = z.object({
-  applicationId: z.string().min(1, "Application is required"),
+  applicationId: z.string().min(1, "Application is required").max(200),
   candidateName: z.string().min(1).max(120).optional(),
-  candidateId: z.string().optional(),
+  candidateId: z.string().max(100).optional(),
   roleTitle: z.string().min(1).max(160).optional(),
   compensation: z.string().min(1, "Compensation is required").max(120),
   joiningDate: z.string().min(1, "Joining date is required").max(60),
-  jobId: z.string().optional(),
+  jobId: z.string().max(100).optional(),
   status: z.enum(OFFER_STATUSES).optional(),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
 });
 
 const updateOfferStatusSchema = z.object({
@@ -74,6 +74,10 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         status: { in: ["Offer Released", "Accepted", "Declined", "Revoked"] },
       };
     } else if (EMPLOYER_ROLES.has(user.role)) {
+      if (user.role === "INTERVIEWER") {
+        res.status(403).json({ error: "Insufficient permissions to view compensation offers" });
+        return;
+      }
       if (!user.organizationId || user.organizationId.startsWith("demo-")) {
         res.status(403).json({ error: "Organization membership is required" });
         return;
@@ -127,10 +131,15 @@ router.post(
     }
 
     try {
+      const targetApp = await prisma.application.findUnique({
+        where: { id: data.applicationId },
+        select: { job: { select: { organizationId: true } } },
+      });
       const organizationId = isSuperAdmin
-        ? await resolveOrganizationId(
+        ? targetApp?.job.organizationId ??
+          (await resolveOrganizationId(
             data.organizationId || req.user?.organizationId,
-          )
+          ))
         : req.user!.organizationId!;
       const actorId = await resolveActorId(req.user);
 
@@ -138,53 +147,79 @@ router.post(
       let validCandidateId: string | null = null;
       let validApplicationId: string | null = null;
 
-      // A joining date must be a real, future date: it used to be free text.
-      const joining = new Date(data.joiningDate.trim());
+      // A joining date must be a real, future YYYY-MM-DD date.
+      const trimmedJoining = data.joiningDate.trim();
+      const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmedJoining);
+      const joining = ymdMatch
+        ? new Date(`${ymdMatch[1]}-${ymdMatch[2]}-${ymdMatch[3]}T00:00:00.000Z`)
+        : new Date(trimmedJoining);
       if (Number.isNaN(joining.getTime())) {
         res.status(400).json({ error: "joiningDate must be a valid date (YYYY-MM-DD)" });
         return;
       }
-      if (joining.getTime() < Date.now() - 24 * 60 * 60 * 1000) {
+      const todayUtcMidnight = new Date();
+      todayUtcMidnight.setUTCHours(0, 0, 0, 0);
+      if (joining.getTime() < todayUtcMidnight.getTime()) {
         res.status(400).json({ error: "joiningDate cannot be in the past" });
         return;
       }
 
-      const app = await prisma.application.findUnique({
-        where: { id: data.applicationId },
-        select: {
-          id: true,
-          jobId: true,
-          candidateId: true,
-          candidate: {
-            select: {
-              id: true,
-              user: { select: { fullName: true } },
-            },
-          },
-          job: {
-            select: {
-              id: true,
-              title: true,
-              organizationId: true,
-            },
-          },
-        },
-      });
-      if (!app || (!isSuperAdmin && app.job.organizationId !== organizationId)) {
-        res.status(404).json({ error: "Application not found" });
-        return;
-      }
-      validApplicationId = app.id;
-      validJobId = app.jobId;
-      validCandidateId = app.candidateId;
-      const resolvedCandidateName =
-        app.candidate?.user?.fullName?.trim() ||
-        data.candidateName?.trim() ||
-        "Candidate";
-      const resolvedRoleTitle =
-        app.job.title?.trim() || data.roleTitle?.trim() || "Role";
-
       const offer = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Application" WHERE id = ${data.applicationId} FOR UPDATE`;
+        const app = await tx.application.findUnique({
+          where: { id: data.applicationId },
+          select: {
+            id: true,
+            stage: true,
+            jobId: true,
+            candidateId: true,
+            candidate: {
+              select: {
+                id: true,
+                user: { select: { fullName: true } },
+              },
+            },
+            job: {
+              select: {
+                id: true,
+                title: true,
+                organizationId: true,
+              },
+            },
+          },
+        });
+        if (!app || app.job.organizationId !== organizationId) {
+          throw Object.assign(new Error("Application not found"), { statusCode: 404 });
+        }
+        if (["Rejected", "Withdrawn", "Hired", "Joined"].includes(app.stage)) {
+          throw Object.assign(
+            new Error(`Cannot create an offer for an application in "${app.stage}" stage`),
+            { statusCode: 409 },
+          );
+        }
+        const existingActiveOffer = await tx.offer.findFirst({
+          where: {
+            applicationId: app.id,
+            status: { in: ["Pending Approval", "Offer Released", "Accepted"] },
+          },
+          select: { id: true, status: true },
+        });
+        if (existingActiveOffer) {
+          throw Object.assign(
+            new Error(`An active offer (${existingActiveOffer.status}) already exists for this application`),
+            { statusCode: 409 },
+          );
+        }
+        validApplicationId = app.id;
+        validJobId = app.jobId;
+        validCandidateId = app.candidateId;
+        const resolvedCandidateName =
+          app.candidate?.user?.fullName?.trim() ||
+          data.candidateName?.trim() ||
+          "Candidate";
+        const resolvedRoleTitle =
+          app.job.title?.trim() || data.roleTitle?.trim() || "Role";
+
         const created = await tx.offer.create({
           data: {
             organizationId,
@@ -305,7 +340,7 @@ router.patch(
         await tx.$queryRaw`SELECT id FROM "Offer" WHERE id = ${offerId} FOR UPDATE`;
         const locked = await tx.offer.findUnique({
           where: { id: offerId },
-          select: { status: true },
+          select: { status: true, expiresAt: true },
         });
         if (!locked) {
           throw Object.assign(new Error("Offer not found"), { statusCode: 404 });
@@ -327,11 +362,24 @@ router.patch(
             { statusCode: 400 },
           );
         }
+        if (
+          nextStatus === "Accepted" &&
+          locked.expiresAt &&
+          locked.expiresAt.getTime() < Date.now()
+        ) {
+          throw Object.assign(
+            new Error("This offer has expired and can no longer be accepted"),
+            { statusCode: 410 },
+          );
+        }
         existing.status = locked.status;
 
         const updated = await tx.offer.update({
           where: { id: offerId },
-          data: { status: nextStatus },
+          data: {
+            status: nextStatus,
+            ...(nextStatus === "Accepted" ? { acceptedAt: new Date() } : {}),
+          },
           include: {
             job: { select: { id: true, title: true } },
             organization: { select: { id: true, name: true } },
@@ -348,7 +396,7 @@ router.patch(
               : updated.status === "Accepted"
                 ? "Hired"
                 : updated.status === "Declined"
-                  ? "Rejected"
+                  ? "Withdrawn"
                   : updated.status === "Revoked"
                     ? "Shortlisted"
                     : null;
@@ -396,6 +444,23 @@ router.patch(
           });
         }
 
+        if (updated.status === "Accepted" || updated.status === "Declined") {
+          const maxVer = await tx.offerVersion.aggregate({
+            where: { offerId: updated.id },
+            _max: { version: true },
+          });
+          await tx.offerVersion.create({
+            data: {
+              offerId: updated.id,
+              version: (maxVer._max.version ?? 0) + 1,
+              compensation: updated.compensation,
+              joiningDate: updated.joiningDate,
+              status: updated.status,
+              createdById: req.user?.id ?? null,
+            },
+          });
+        }
+
         await tx.auditLog.create({
           data: {
             actorId,
@@ -433,7 +498,9 @@ router.patch(
             subject: `Offer letter: ${offer.roleTitle} at ${offer.organization?.name || "MakersCorner"}`,
             body: `Hi ${candProfile.user.fullName || offer.candidateName},\n\nCongratulations! ${offer.organization?.name || "An employer"} has released an offer for ${offer.roleTitle} (${offer.compensation}).\n\nPlease log in to MakersCorner to review, download, and respond to your offer.`,
             templateKey: "offer_released",
-          }).catch(() => undefined);
+          }).catch((err) => {
+            console.warn("[offers] Failed to send offer released email:", err);
+          });
         }
       } else if (statusChanged && offer.status === "Revoked" && offer.candidateId) {
         const candProfile = await prisma.candidateProfile.findUnique({
@@ -456,29 +523,17 @@ router.patch(
             subject: `Offer update: ${offer.roleTitle}`,
             body: `Hi ${candProfile.user.fullName || offer.candidateName},\n\nYour offer for ${offer.roleTitle} at ${offer.organization?.name || "the employer"} has been withdrawn. Please log in to MakersCorner for details.`,
             templateKey: "offer_revoked",
-          }).catch(() => undefined);
+          }).catch((err) => {
+            console.warn("[offers] Failed to send offer revoked email:", err);
+          });
         }
       } else if (statusChanged && (offer.status === "Accepted" || offer.status === "Declined")) {
         if (offer.status === "Accepted" && offer.applicationId && offer.candidateId) {
           // Kick the durable outbox worker promptly after commit; failures are retried automatically.
-          void processPendingOutboxBatch(10).catch(() => undefined);
+          void processPendingOutboxBatch(10).catch((err) => {
+            console.warn("[offers] Failed to kick outbox worker:", err);
+          });
         }
-        // Snapshot offer version on final candidate decision
-        void prisma.offerVersion
-          .count({ where: { offerId: offer.id } })
-          .then((cnt) =>
-            prisma.offerVersion.create({
-              data: {
-                offerId: offer.id,
-                version: cnt + 1,
-                compensation: offer.compensation,
-                joiningDate: offer.joiningDate,
-                status: offer.status,
-                createdById: req.user?.id ?? null,
-              },
-            }),
-          )
-          .catch(() => undefined);
         void notifyOrgRoles(offer.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
           category: "OFFER",
           title: `Offer ${offer.status.toLowerCase()}: ${offer.roleTitle}`,
@@ -523,9 +578,9 @@ router.get("/:id/document", requireAuth, async (req: Request, res: Response) => 
         res.status(403).json({ error: "You do not have permission to download this offer letter" });
         return;
       }
-      // A pending, internally-reviewed letter is not a released offer.
-      if (offer.status === "Pending Approval") {
-        res.status(404).json({ error: "Offer letter is not available yet" });
+      // A pending or revoked letter is not an active offer for the candidate.
+      if (offer.status === "Pending Approval" || offer.status === "Revoked") {
+        res.status(404).json({ error: "Offer letter not found" });
         return;
       }
     } else if (

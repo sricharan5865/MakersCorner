@@ -8,6 +8,7 @@ import {
   useRouteError,
 } from "react-router"
 import AppShell from "./shells"
+import { PageSkeleton } from "../components/MotionPrimitives"
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext"
 import { RegisterPage, SimpleAuthPage } from "../pages/AuthPages"
 import { PublicHomePage } from "../pages/PublicHomePage"
@@ -18,6 +19,9 @@ const PublicProfilePage = lazy(() => import("../pages/PublicProfilePage").then((
 const PublicApplyPage = lazy(() => import("../pages/PublicApplyPage").then((m) => ({ default: m.PublicApplyPage })))
 const PublicStatusPage = lazy(() => import("../pages/PublicStatusPage").then((m) => ({ default: m.PublicStatusPage })))
 const PublicReferPage = lazy(() => import("../pages/EmployerReferralsPage").then((m) => ({ default: m.PublicReferPage })))
+const BrandDemoPage = import.meta.env.DEV && lazy(() => import("../pages/BrandDemoPage").then((m) => ({ default: m.BrandDemoPage })))
+const EditorialDemo = import.meta.env.DEV && lazy(() => import("../pages/demo/EditorialDemo"))
+const DeskDemo = import.meta.env.DEV && lazy(() => import("../pages/demo/DeskDemo"))
 const EmployerReferralsPage = lazy(() => import("../pages/EmployerReferralsPage").then((m) => ({ default: m.EmployerReferralsPage })))
 const EmployerIngestionPage = lazy(() => import("../pages/EmployerIngestionPage").then((m) => ({ default: m.EmployerIngestionPage })))
 const EmployerDashboard = lazy(() => import("../pages/EmployerPages").then((m) => ({ default: m.EmployerDashboard })))
@@ -42,7 +46,6 @@ const OpportunityRadarPage = lazy(() => import("../pages/CandidateFeaturePages")
 const CompanyIntelligencePage = lazy(() => import("../pages/CandidateFeaturePages").then((m) => ({ default: m.CompanyIntelligencePage })))
 const ApplicationStudioPage = lazy(() => import("../pages/CandidateFeaturePages").then((m) => ({ default: m.ApplicationStudioPage })))
 const UxAnalysisPage = lazy(() => import("../pages/UxAnalysisPage").then((m) => ({ default: m.UxAnalysisPage })))
-const AdvancedSearchPage = lazy(() => import("../pages/AdvancedSearchPage").then((m) => ({ default: m.AdvancedSearchPage })))
 const AgentControlCenterPage = lazy(() => import("../pages/AgentControlCenterPage").then((m) => ({ default: m.AgentControlCenterPage })))
 const BillingPage = lazy(() => import("../pages/BillingPage").then((m) => ({ default: m.BillingPage })))
 const EnterprisePage = lazy(() => import("../pages/EnterprisePage").then((m) => ({ default: m.EnterprisePage })))
@@ -74,18 +77,14 @@ const AdminOrganizationsPage = lazy(() => import("../pages/AdminPlatformConsoles
 const AdminSubscriptionsPage = lazy(() => import("../pages/AdminPlatformConsoles").then((m) => ({ default: m.AdminSubscriptionsPage })))
 const AdminInterviewsPage = lazy(() => import("../pages/AdminInterviewsPage").then((m) => ({ default: m.AdminInterviewsPage })))
 
+const NetworkPage = lazy(() => import("../pages/NetworkPage"))
+const AgencyPortalPage = lazy(() => import("../pages/AgencyPortalPage").then((m) => ({ default: m.AgencyPortalPage })))
+const CollegePortalPage = lazy(() => import("../pages/CollegePortalPage").then((m) => ({ default: m.CollegePortalPage })))
+const PartnerPortalPage = lazy(() => import("../pages/PartnerPortalPage").then((m) => ({ default: m.PartnerPortalPage })))
+const PlatformOpsConsolePage = lazy(() => import("../pages/PlatformOpsConsolePage").then((m) => ({ default: m.PlatformOpsConsolePage })))
+
 function LazyRoute({ children }: { children: ReactNode }) {
-  return (
-    <Suspense
-      fallback={
-        <div className="min-h-[40vh] flex items-center justify-center text-slate-500 text-sm">
-          Loading view...
-        </div>
-      }
-    >
-      {children}
-    </Suspense>
-  )
+  return <Suspense fallback={<PageSkeleton />}>{children}</Suspense>
 }
 
 function NotFoundPage() {
@@ -122,6 +121,15 @@ const EMPLOYER_ADMIN_ROLES = ["COMPANY_ADMIN", "SUPER_ADMIN"]
 const CANDIDATE_ROLES = ["CANDIDATE", "SUPER_ADMIN"]
 
 const ADMIN_ROLES = ["SUPER_ADMIN"]
+
+const ECOSYSTEM_ROLES = [
+  "CANDIDATE",
+  "RECRUITER",
+  "HIRING_MANAGER",
+  "INTERVIEWER",
+  "COMPANY_ADMIN",
+  "SUPER_ADMIN",
+]
 
 function ProtectedRoute({
   allowedRoles,
@@ -194,34 +202,79 @@ function RouteErrorPage() {
 
 export const router = createBrowserRouter([
   { path: "/", element: <PublicHomePage />, errorElement: <RouteErrorPage /> },
-  { path: "/jobs/:id", element: <LazyRoute><PublicJobPage /></LazyRoute> },
-  { path: "/c/:slug", element: <LazyRoute><PublicCareerPage /></LazyRoute> },
-  { path: "/c/profile/:candidateId", element: <LazyRoute><PublicProfilePage /></LazyRoute> },
-  { path: "/apply/:jobId", element: <LazyRoute><PublicApplyPage /></LazyRoute> },
-  { path: "/status", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
-  { path: "/status/:trackingId", element: <LazyRoute><PublicStatusPage /></LazyRoute> },
-  { path: "/refer", element: <LazyRoute><PublicReferPage /></LazyRoute> },
+  ...(BrandDemoPage && EditorialDemo && DeskDemo
+    ? [
+        { path: "/demo", errorElement: <RouteErrorPage />, element: <LazyRoute><BrandDemoPage /></LazyRoute> },
+        { path: "/demo2", errorElement: <RouteErrorPage />, element: <LazyRoute><EditorialDemo /></LazyRoute> },
+        { path: "/demo3", errorElement: <RouteErrorPage />, element: <LazyRoute><DeskDemo /></LazyRoute> },
+      ]
+    : []),
+  { path: "/jobs/:id", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicJobPage /></LazyRoute> },
+  { path: "/c/:slug", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicCareerPage /></LazyRoute> },
+  { path: "/c/profile/:candidateId", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicProfilePage /></LazyRoute> },
+  { path: "/apply/:jobId", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicApplyPage /></LazyRoute> },
+  { path: "/status", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicStatusPage /></LazyRoute> },
+  { path: "/status/:trackingId", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicStatusPage /></LazyRoute> },
+  { path: "/refer", errorElement: <RouteErrorPage />, element: <LazyRoute><PublicReferPage /></LazyRoute> },
   { path: "/login", element: <Navigate to="/?login=1" replace /> },
   { path: "/employer/login", element: <Navigate to="/?login=1" replace /> },
   { path: "/candidate/login", element: <Navigate to="/?login=1" replace /> },
   {
     path: "/employer/register",
+    errorElement: <RouteErrorPage />,
     element: <RegisterPage defaultPortal="employer" />,
   },
   {
     path: "/candidate/register",
+    errorElement: <RouteErrorPage />,
     element: <RegisterPage defaultPortal="candidate" />,
   },
   {
     path: "/employer/forgot",
+    errorElement: <RouteErrorPage />,
     element: <SimpleAuthPage kind="forgot" portal="employer" />,
   },
   {
     path: "/candidate/forgot",
+    errorElement: <RouteErrorPage />,
     element: <SimpleAuthPage kind="forgot" portal="candidate" />,
   },
   {
+    path: "/agency",
+    errorElement: <RouteErrorPage />,
+    element: (
+      <ProtectedRoute allowedRoles={ECOSYSTEM_ROLES} redirectTo="/?login=1">
+        <AppShell portal="employer">
+          <LazyRoute><AgencyPortalPage /></LazyRoute>
+        </AppShell>
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: "/college",
+    errorElement: <RouteErrorPage />,
+    element: (
+      <ProtectedRoute allowedRoles={ECOSYSTEM_ROLES} redirectTo="/?login=1">
+        <AppShell portal="employer">
+          <LazyRoute><CollegePortalPage /></LazyRoute>
+        </AppShell>
+      </ProtectedRoute>
+    ),
+  },
+  {
+    path: "/partner",
+    errorElement: <RouteErrorPage />,
+    element: (
+      <ProtectedRoute allowedRoles={ECOSYSTEM_ROLES} redirectTo="/?login=1">
+        <AppShell portal="employer">
+          <LazyRoute><PartnerPortalPage /></LazyRoute>
+        </AppShell>
+      </ProtectedRoute>
+    ),
+  },
+  {
     path: "/enterprise",
+    errorElement: <RouteErrorPage />,
     element: (
       <ProtectedRoute allowedRoles={EMPLOYER_ROLES} redirectTo="/?login=1">
         <AppShell portal="employer">
@@ -232,6 +285,7 @@ export const router = createBrowserRouter([
   },
   {
     path: "/employer",
+    hydrateFallbackElement: <p role="status" className="p-4">Loading workspace...</p>,
     errorElement: <RouteErrorPage />,
     element: (
       <ProtectedRoute allowedRoles={EMPLOYER_ROLES} redirectTo="/?login=1">
@@ -242,11 +296,16 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <LazyRoute><EmployerDashboard /></LazyRoute> },
+      { path: "network", element: <LazyRoute><NetworkPage /></LazyRoute> },
       { path: "jobs", element: <LazyRoute><JobsPage /></LazyRoute> },
       { path: "jobs/new", element: <LazyRoute><CreateJobPage /></LazyRoute> },
       { path: "candidates", element: <LazyRoute><CandidatesPage /></LazyRoute> },
       { path: "candidates/:id", element: <LazyRoute><CandidateProfilePage /></LazyRoute> },
-      { path: "search", element: <LazyRoute><AdvancedSearchPage /></LazyRoute> },
+      {
+        path: "search",
+        // Resolve the search screen while the parent verifies the session.
+        lazy: async () => ({ Component: (await import("../pages/AdvancedSearchPage")).AdvancedSearchPage }),
+      },
       { path: "matching", element: <LazyRoute><MatchingPage /></LazyRoute> },
       { path: "pipeline", element: <LazyRoute><PipelinePage /></LazyRoute> },
       { path: "outreach", element: <LazyRoute><OutreachCampaignPage /></LazyRoute> },
@@ -301,6 +360,7 @@ export const router = createBrowserRouter([
   },
   {
     path: "/candidate",
+    errorElement: <RouteErrorPage />,
     element: (
       <ProtectedRoute allowedRoles={CANDIDATE_ROLES} redirectTo="/?login=1">
         <AppShell portal="candidate">
@@ -310,6 +370,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <LazyRoute><CandidateDashboard /></LazyRoute> },
+      { path: "network", element: <LazyRoute><NetworkPage /></LazyRoute> },
       { path: "jobs", element: <LazyRoute><MarketplacePage /></LazyRoute> },
       { path: "radar", element: <LazyRoute><OpportunityRadarPage /></LazyRoute> },
       { path: "companies", element: <LazyRoute><CompanyIntelligencePage /></LazyRoute> },
@@ -333,6 +394,7 @@ export const router = createBrowserRouter([
   },
   {
     path: "/admin",
+    errorElement: <RouteErrorPage />,
     element: (
       <ProtectedRoute allowedRoles={ADMIN_ROLES} redirectTo="/?login=1">
         <AppShell portal="admin">
@@ -342,6 +404,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { index: true, element: <LazyRoute><AdminDashboard /></LazyRoute> },
+      { path: "network", element: <LazyRoute><NetworkPage /></LazyRoute> },
       { path: "agents", element: <LazyRoute><AgentControlCenterPage /></LazyRoute> },
       { path: "organizations", element: <LazyRoute><AdminOrganizationsPage /></LazyRoute> },
       { path: "users", element: <LazyRoute><AdminUsersPage /></LazyRoute> },
@@ -353,7 +416,8 @@ export const router = createBrowserRouter([
       { path: "analytics", element: <LazyRoute><AnalyticsPage portal="admin" /></LazyRoute> },
       { path: "security", element: <LazyRoute><AdminSecurityPage /></LazyRoute> },
       { path: "audit", element: <LazyRoute><AdminAuditLogsPage /></LazyRoute> },
-      ...(import.meta.env.DEV ? [{ path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> }] : []),
+      { path: "ux-analysis", element: <LazyRoute><UxAnalysisPage /></LazyRoute> },
+      { path: "platform-ops", element: <LazyRoute><PlatformOpsConsolePage /></LazyRoute> },
       { path: "settings", element: <LazyRoute><AdminGlobalSettingsPage /></LazyRoute> },
     ],
   },

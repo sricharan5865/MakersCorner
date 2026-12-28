@@ -8,7 +8,7 @@ export function matchesSearchLocation(query: string, city: string, mode: string)
     "delhi ncr": ["delhi", "noida", "gurugram", "ghaziabad", "faridabad"],
     "mumbai metro": ["mumbai", "thane", "navi mumbai"],
   }
-  const area = areas[normalize(query.trim())]
+  const area = areas[normalize(query.trim()).replace(/[\s,]+/g, " ")]
   if (area) return area.some(name => normalize(city).includes(name))
   const text = normalize(city + " " + mode)
   return normalize(query).split(/[\s,]+/).filter(Boolean).every(term => text.includes(term))

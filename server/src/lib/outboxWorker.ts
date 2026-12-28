@@ -17,9 +17,17 @@ let draining = false;
 
 type OutboxClient = Pick<Prisma.TransactionClient, "domainEventOutbox">;
 
+const REPEATABLE_OUTBOX_EVENTS = new Set<DomainEventName>([
+  "candidate.indexed",
+  "candidate.deleted",
+  "application.status_changed",
+]);
+
 /**
  * Enqueue a domain event inside the caller's database transaction (or via prisma).
- * Unique idempotencyKey guarantees duplicate enqueues are safely ignored.
+ * Unique idempotencyKey guarantees duplicate enqueues are safely ignored, while
+ * repeatable events (re-index, delete, status transitions) are reset to PENDING
+ * once a previous delivery has finished so updates are never permanently dropped.
  */
 export async function enqueueOutboxEvent<K extends DomainEventName>(
   client: OutboxClient,
@@ -46,6 +54,31 @@ export async function enqueueOutboxEvent<K extends DomainEventName>(
       "code" in err &&
       (err as { code?: string }).code === "P2002"
     ) {
+      if (REPEATABLE_OUTBOX_EVENTS.has(event)) {
+        const reset = await client.domainEventOutbox.updateMany({
+          where: { idempotencyKey, status: { in: ["SENT", "FAILED"] } },
+          data: {
+            payload: payload as unknown as Prisma.InputJsonValue,
+            status: "PENDING",
+            attempts: 0,
+            nextAttemptAt: new Date(),
+            lastError: null,
+            processedAt: null,
+          },
+        });
+        if (reset.count > 0) {
+          return { enqueued: true, idempotencyKey };
+        }
+        // S-025: When a row is already PENDING or PROCESSING, update its payload
+        // so newer data is not silently dropped.
+        const refreshed = await client.domainEventOutbox.updateMany({
+          where: { idempotencyKey, status: { in: ["PENDING", "PROCESSING"] } },
+          data: {
+            payload: payload as unknown as Prisma.InputJsonValue,
+          },
+        });
+        return { enqueued: refreshed.count > 0, idempotencyKey };
+      }
       return { enqueued: false, idempotencyKey };
     }
     throw err;
@@ -66,11 +99,24 @@ export async function processPendingOutboxBatch(limit = 20): Promise<{
   try {
     const now = new Date();
     const staleLeaseCutoff = new Date(now.getTime() - PROCESSING_LEASE_MS);
-    // Reclaim abandoned PROCESSING leases left behind by crashed workers (F08).
+    // Reclaim abandoned PROCESSING leases left behind by crashed workers (F08),
+    // but mark rows that have already hit MAX_OUTBOX_ATTEMPTS as FAILED to stop poison loops.
     await prisma.domainEventOutbox.updateMany({
       where: {
         status: "PROCESSING",
         updatedAt: { lte: staleLeaseCutoff },
+        attempts: { gte: MAX_OUTBOX_ATTEMPTS },
+      },
+      data: {
+        status: "FAILED",
+        lastError: "Exceeded max attempts while processing lease expired",
+      },
+    });
+    await prisma.domainEventOutbox.updateMany({
+      where: {
+        status: "PROCESSING",
+        updatedAt: { lte: staleLeaseCutoff },
+        attempts: { lt: MAX_OUTBOX_ATTEMPTS },
       },
       data: { status: "PENDING" },
     });
@@ -95,7 +141,12 @@ export async function processPendingOutboxBatch(limit = 20): Promise<{
       const result = await dispatchDomainEvent(
         row.event as DomainEventName,
         row.payload as DomainEventMap[DomainEventName],
-        { maxAttempts: 1, baseDelayMs: 0, dedupeWindowMs: 0 },
+        {
+          maxAttempts: 1,
+          baseDelayMs: 0,
+          dedupeWindowMs: 0,
+          recordDeadLetter: row.attempts + 1 >= MAX_OUTBOX_ATTEMPTS,
+        },
       );
 
       if (result.ok) {

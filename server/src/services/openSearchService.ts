@@ -52,6 +52,7 @@ export interface OpenSearchCandidateDoc {
   blockedCompanies: string[];
   allowRecruiterDirectView: boolean;
   allowAiMatching: boolean;
+  linkedOrgIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -80,6 +81,7 @@ export interface OpenSearchQueryParams {
   excludeCompanyTerms?: string[];
   designation?: string;
   education?: string;
+  callerOrgId?: string | null;
   callerOrgName?: string | null;
   isSuperAdmin?: boolean;
   requireAiMatching?: boolean;
@@ -134,7 +136,7 @@ export function getOpenSearchConfig(): OpenSearchConfig | null {
     username: process.env.OPENSEARCH_USERNAME?.trim() || undefined,
     password: process.env.OPENSEARCH_PASSWORD?.trim() || undefined,
     apiKey: process.env.OPENSEARCH_API_KEY?.trim() || undefined,
-    timeoutMs: Number.parseInt(process.env.OPENSEARCH_TIMEOUT_MS ?? "3000", 10) || 3000,
+    timeoutMs: Math.max(500, Number.parseInt(process.env.OPENSEARCH_TIMEOUT_MS ?? "3000", 10) || 3000),
   };
 }
 
@@ -144,19 +146,70 @@ export function getOpenSearchConfig(): OpenSearchConfig | null {
  * (AND, OR, NOT), balanced parentheses, and double-quoted phrases.
  */
 export function sanitizeLuceneQuery(raw: string): string {
-  const tokens = raw.match(/"[^"]*"|\(|\)|[^\s()]+/g) ?? [];
-  return tokens
-    .map((tok) => {
-      const upper = tok.toUpperCase();
-      if (tok === "(" || tok === ")" || upper === "AND" || upper === "OR" || upper === "NOT") {
-        return tok === "(" || tok === ")" ? tok : upper;
+  const rawTokens = raw.match(/"[^"]*"|\(|\)|[^\s()]+/g) ?? [];
+  const cleaned: string[] = [];
+  let parenDepth = 0;
+  const isOp = (t: string) => t === "AND" || t === "OR" || t === "NOT";
+
+  for (const tok of rawTokens) {
+    const upper = tok.toUpperCase();
+    if (tok === "(") {
+      parenDepth += 1;
+      cleaned.push("(");
+      continue;
+    }
+    if (tok === ")") {
+      if (parenDepth === 0) continue;
+      // Drop dangling operator before closing paren.
+      while (cleaned.length > 0 && isOp(cleaned[cleaned.length - 1])) {
+        cleaned.pop();
       }
-      if (tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2) {
-        return tok;
+      if (cleaned.length > 0 && cleaned[cleaned.length - 1] === "(") {
+        cleaned.pop();
+        parenDepth -= 1;
+        continue;
       }
-      return tok.replace(/([+\-=&|!(){}[\]^"~*?:\\/])/g, "\\$1");
-    })
-    .join(" ");
+      parenDepth -= 1;
+      cleaned.push(")");
+      continue;
+    }
+    if (upper === "AND" || upper === "OR" || upper === "NOT") {
+      // Avoid leading binary operators or duplicate consecutive operators.
+      const prev = cleaned[cleaned.length - 1];
+      if ((upper === "AND" || upper === "OR") && (!prev || prev === "(" || isOp(prev))) {
+        continue;
+      }
+      if (upper === "NOT" && prev === "NOT") {
+        continue;
+      }
+      cleaned.push(upper);
+      continue;
+    }
+    if (tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2) {
+      const inner = tok.slice(1, -1).replace(/([\\"])/g, "\\$1");
+      if (inner.trim().length > 0) cleaned.push(`"${inner}"`);
+      continue;
+    }
+    cleaned.push(tok.replace(/([+\-=&|!(){}[\]^"~*?:\\/])/g, "\\$1"));
+  }
+
+  // Drop trailing dangling operators and close any unmatched open parens.
+  while (cleaned.length > 0 && isOp(cleaned[cleaned.length - 1])) {
+    cleaned.pop();
+  }
+  while (parenDepth > 0) {
+    while (cleaned.length > 0 && isOp(cleaned[cleaned.length - 1])) {
+      cleaned.pop();
+    }
+    if (cleaned.length > 0 && cleaned[cleaned.length - 1] === "(") {
+      cleaned.pop();
+    } else {
+      cleaned.push(")");
+    }
+    parenDepth -= 1;
+  }
+
+  return cleaned.join(" ");
 }
 
 export function isOpenSearchConfigured(): boolean {
@@ -208,8 +261,12 @@ async function osRequest<T>(
       }
     }
     if (!res.ok) {
-      if (res.status >= 500 && !opts.skipBreaker) {
-        openSearchBreaker.recordFailure(text || `HTTP ${res.status}`);
+      if (!opts.skipBreaker) {
+        if (res.status >= 500) {
+          openSearchBreaker.recordFailure(text || `HTTP ${res.status}`);
+        } else {
+          openSearchBreaker.releaseProbe();
+        }
       }
       return { ok: false, status: res.status, data, error: text.slice(0, 300) || `HTTP ${res.status}` };
     }
@@ -252,6 +309,11 @@ export async function ensureOpenSearchIndex(): Promise<{ ok: boolean; created?: 
           talent_text_analyzer: {
             type: "custom",
             tokenizer: "standard",
+            filter: ["lowercase", "asciifolding"],
+          },
+          talent_city_analyzer: {
+            type: "custom",
+            tokenizer: "standard",
             filter: ["lowercase", "asciifolding", "city_synonym_filter"],
           },
           talent_keyword_analyzer: {
@@ -269,7 +331,7 @@ export async function ensureOpenSearchIndex(): Promise<{ ok: boolean; created?: 
         email: { type: "keyword" },
         phone: { type: "keyword" },
         headline: { type: "text", analyzer: "talent_text_analyzer" },
-        city: { type: "text", analyzer: "talent_text_analyzer", fields: { raw: { type: "keyword" } } },
+        city: { type: "text", analyzer: "talent_city_analyzer", fields: { raw: { type: "keyword" } } },
         cityNormalized: { type: "keyword" },
         summary: { type: "text", analyzer: "talent_text_analyzer" },
         skills: { type: "text", analyzer: "talent_text_analyzer", fields: { raw: { type: "keyword", normalizer: "lowercase" } } },
@@ -288,6 +350,7 @@ export async function ensureOpenSearchIndex(): Promise<{ ok: boolean; created?: 
         blockedCompanies: { type: "keyword" },
         allowRecruiterDirectView: { type: "boolean" },
         allowAiMatching: { type: "boolean" },
+        linkedOrgIds: { type: "keyword" },
         createdAt: { type: "date" },
         updatedAt: { type: "date" },
       },
@@ -516,7 +579,7 @@ export function buildOpenSearchQueryBody(params: OpenSearchQueryParams): Record<
   for (const exComp of params.excludeCompanyTerms ?? []) {
     if (exComp.trim()) {
       mustNot.push({
-        multi_match: { query: exComp.trim(), fields: ["experienceText", "resumeText"] },
+        multi_match: { query: exComp.trim(), fields: ["experienceText"] },
       });
     }
   }
@@ -541,16 +604,18 @@ export function buildOpenSearchQueryBody(params: OpenSearchQueryParams): Record<
   }
 
   // Enforce DPDP visibility rules directly in OpenSearch filter context.
+  // For direct recruiter searches, candidates who already applied to the caller's
+  // org remain visible even if they later switched to stealth/private (matching PostgreSQL).
   if (!params.isSuperAdmin) {
-    mustNot.push({ terms: { visibilityMode: ["private", "hidden", "stealth"] } });
+    const dpdpMustNot: unknown[] = [
+      { terms: { visibilityMode: ["private", "hidden", "stealth"] } },
+    ];
     if (params.requireDirectView) {
-      mustNot.push({ term: { allowRecruiterDirectView: false } });
-    }
-    if (params.requireAiMatching) {
-      mustNot.push({ term: { allowAiMatching: false } });
+      dpdpMustNot.push({ term: { allowRecruiterDirectView: false } });
     }
     if (params.callerOrgName?.trim()) {
       const normalizedOrg = params.callerOrgName.trim().toLowerCase().replace(/[*?\\]/g, "\\$&");
+      // Always enforce blockedCompanies in top-level must_not so linkedOrgIds cannot bypass it.
       mustNot.push({
         wildcard: {
           blockedCompanies: {
@@ -559,6 +624,21 @@ export function buildOpenSearchQueryBody(params: OpenSearchQueryParams): Record<
           },
         },
       });
+    }
+    if (params.requireAiMatching) {
+      mustNot.push(...dpdpMustNot, { term: { allowAiMatching: false } });
+    } else if (params.callerOrgId?.trim()) {
+      filter.push({
+        bool: {
+          should: [
+            { term: { linkedOrgIds: params.callerOrgId.trim() } },
+            { bool: { must_not: dpdpMustNot } },
+          ],
+          minimum_should_match: 1,
+        },
+      });
+    } else {
+      mustNot.push(...dpdpMustNot);
     }
   }
 
@@ -633,7 +713,7 @@ export async function searchOpenSearch(params: OpenSearchQueryParams): Promise<O
       noticePeriods?: { buckets?: Array<{ key: string; doc_count: number }> };
       experienceBuckets?: { buckets?: Array<{ key: string; doc_count: number }> };
     };
-  }>(cfg, "POST", `/${encodeURIComponent(cfg.index)}/_search`, body);
+  }>(cfg, "POST", `/${encodeURIComponent(cfg.alias)}/_search`, body);
 
   if (!res.ok || !res.data?.hits) return null;
 
@@ -727,10 +807,11 @@ export async function checkOpenSearchHealth(): Promise<{
     undefined,
     { skipBreaker: true },
   );
+  const clusterStatus = health.data?.status ?? "unknown";
   return {
     configured: true,
-    healthy: true,
-    clusterStatus: health.data?.status ?? "unknown",
+    healthy: clusterStatus !== "red",
+    clusterStatus,
     indexExists: count.ok,
     docCount: count.ok ? (count.data?.count ?? 0) : null,
     latencyMs,

@@ -47,10 +47,11 @@ export function SharedCalendarView({
   onScheduleClick,
 }: SharedCalendarViewProps) {
   const { events, feedbacks } = useInterviewCalendar()
+  const today = useMemo(() => new Date(), [])
   const [viewMode, setViewMode] = useState<"month" | "week" | "day">("month")
-  const [currentYear, setCurrentYear] = useState(2026)
-  const [currentMonth, setCurrentMonth] = useState(10) // November 2026
-  const [selectedDay, setSelectedDay] = useState(9)
+  const [currentYear, setCurrentYear] = useState(() => today.getFullYear())
+  const [currentMonth, setCurrentMonth] = useState(() => today.getMonth())
+  const [selectedDay, setSelectedDay] = useState(() => today.getDate())
   const [filterType, setFilterType] = useState<string>("all")
 
   const filteredEvents = useMemo(() => {
@@ -81,16 +82,16 @@ export function SharedCalendarView({
     const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate()
     const daysInPrev = new Date(currentYear, currentMonth, 0).getDate()
 
-    const cells: { day: number; inMonth: boolean }[] = []
+    const cells: { day: number; inMonth: boolean; monthOffset: -1 | 0 | 1 }[] = []
     for (let i = leadingBlanks - 1; i >= 0; i--) {
-      cells.push({ day: daysInPrev - i, inMonth: false })
+      cells.push({ day: daysInPrev - i, inMonth: false, monthOffset: -1 })
     }
     for (let d = 1; d <= daysInMonth; d++) {
-      cells.push({ day: d, inMonth: true })
+      cells.push({ day: d, inMonth: true, monthOffset: 0 })
     }
     const total = cells.length <= 35 ? 35 : 42
     for (let d = 1; cells.length < total; d++) {
-      cells.push({ day: d, inMonth: false })
+      cells.push({ day: d, inMonth: false, monthOffset: 1 })
     }
     return cells
   }, [currentYear, currentMonth])
@@ -102,52 +103,68 @@ export function SharedCalendarView({
   }, [currentYear, currentMonth, selectedDay])
 
   const prevMonth = () => {
-    if (currentMonth === 0) {
-      setCurrentMonth(11)
-      setCurrentYear(currentYear - 1)
-    } else {
-      setCurrentMonth(currentMonth - 1)
-    }
+    const nextMonthIdx = currentMonth === 0 ? 11 : currentMonth - 1
+    const nextYear = currentMonth === 0 ? currentYear - 1 : currentYear
+    const maxDay = new Date(nextYear, nextMonthIdx + 1, 0).getDate()
+    setCurrentMonth(nextMonthIdx)
+    setCurrentYear(nextYear)
+    setSelectedDay((d) => Math.min(d, maxDay))
   }
 
   const nextMonth = () => {
-    if (currentMonth === 11) {
-      setCurrentMonth(0)
-      setCurrentYear(currentYear + 1)
-    } else {
-      setCurrentMonth(currentMonth + 1)
-    }
+    const nextMonthIdx = currentMonth === 11 ? 0 : currentMonth + 1
+    const nextYear = currentMonth === 11 ? currentYear + 1 : currentYear
+    const maxDay = new Date(nextYear, nextMonthIdx + 1, 0).getDate()
+    setCurrentMonth(nextMonthIdx)
+    setCurrentYear(nextYear)
+    setSelectedDay((d) => Math.min(d, maxDay))
+  }
+
+  const escIcs = (value: string) =>
+    value.replace(/\\/g, "\\\\").replace(/\r\n|\r|\n/g, "\\n").replace(/;/g, "\\;").replace(/,/g, "\\,")
+
+  const toIcsTime = (timeStr: string) => {
+    const [h = "00", m = "00"] = timeStr.split(":")
+    return `${h.padStart(2, "0")}${m.padStart(2, "0")}00`
   }
 
   const downloadIcs = (ev: InterviewEvent) => {
     const dStr = `${ev.year}${String(ev.month + 1).padStart(2, "0")}${String(ev.day).padStart(2, "0")}`
-    const startCompact = ev.startTime.replace(":", "") + "00"
-    const endCompact = ev.endTime.replace(":", "") + "00"
+    const startCompact = toIcsTime(ev.startTime)
+    const endCompact = toIcsTime(ev.endTime)
     const ics = [
       "BEGIN:VCALENDAR",
       "VERSION:2.0",
       "PRODID:-//MakersCorner//Calendar//EN",
       "BEGIN:VEVENT",
-      `SUMMARY:${ev.company}: ${ev.title} (${ev.candidateName})`,
-      `DESCRIPTION:Panel: ${ev.panelMembers.join(", ")} | Link: ${ev.meetingLink}`,
-      `LOCATION:${ev.meetingLink || ev.format}`,
+      `SUMMARY:${escIcs(`${ev.company}: ${ev.title} (${ev.candidateName})`)}`,
+      `DESCRIPTION:${escIcs(`Panel: ${ev.panelMembers.join(", ")} | Link: ${ev.meetingLink}`)}`,
+      `LOCATION:${escIcs(ev.meetingLink || ev.format)}`,
       `DTSTART:${dStr}T${startCompact}`,
       `DTEND:${dStr}T${endCompact}`,
       "END:VEVENT",
       "END:VCALENDAR",
     ].join("\r\n")
     const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
-    a.href = URL.createObjectURL(blob)
+    a.href = url
     a.download = `${ev.company.replace(/\s+/g, "_")}_${ev.roundType.replace(/\s+/g, "_")}.ics`
     a.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const googleCalUrl = (ev: InterviewEvent) => {
-    const dStr = `${ev.year}${String(ev.month + 1).padStart(2, "0")}${String(ev.day).padStart(2, "0")}`
+    const [sh, sm] = ev.startTime.split(":").map(Number)
+    const [eh, em] = ev.endTime.split(":").map(Number)
+    const toUtc = (h: number, m: number) =>
+      new Date(ev.year, ev.month, ev.day, Number.isFinite(h) ? h : 10, Number.isFinite(m) ? m : 0, 0)
+        .toISOString()
+        .replace(/[-:]/g, "")
+        .replace(/\.\d{3}Z$/, "Z")
     const text = encodeURIComponent(`${ev.company}: ${ev.title}`)
     const details = encodeURIComponent(`Candidate: ${ev.candidateName}\nPanel: ${ev.panelMembers.join(", ")}\nLink: ${ev.meetingLink}`)
-    return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${text}&dates=${dStr}T${ev.startTime.replace(":", "")}00/${dStr}T${ev.endTime.replace(":", "")}00&details=${details}`
+    return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${text}&dates=${toUtc(sh, sm)}/${toUtc(eh, em)}&details=${details}`
   }
 
   return (
@@ -166,12 +183,13 @@ export function SharedCalendarView({
           <Button
             variant="ghost"
             onClick={() => {
-              setCurrentYear(2026)
-              setCurrentMonth(10)
-              setSelectedDay(9)
+              const now = new Date()
+              setCurrentYear(now.getFullYear())
+              setCurrentMonth(now.getMonth())
+              setSelectedDay(now.getDate())
             }}
           >
-            Today (Nov 9)
+            Today
           </Button>
         </div>
 
@@ -215,14 +233,30 @@ export function SharedCalendarView({
                   {d}
                 </strong>
               ))}
-              {calendarCells.map((cell, idx) => {
+              {calendarCells.map((cell) => {
                 const dayEvs = cell.inMonth ? eventsByDay[cell.day] || [] : []
                 const isSelected = cell.inMonth && cell.day === selectedDay
-                const isToday = cell.inMonth && currentMonth === 10 && cell.day === 9
+                const today = new Date()
+                const isToday =
+                  cell.inMonth &&
+                  currentYear === today.getFullYear() &&
+                  currentMonth === today.getMonth() &&
+                  cell.day === today.getDate()
                 return (
                   <div
-                    key={idx}
+                    key={`${currentYear}-${currentMonth}-${cell.monthOffset}-${cell.day}`}
+                    role={cell.inMonth ? "button" : undefined}
+                    tabIndex={cell.inMonth ? 0 : undefined}
+                    aria-label={cell.inMonth ? `Select ${MONTH_NAMES[currentMonth]} ${cell.day}, ${currentYear}` : undefined}
+                    aria-pressed={cell.inMonth ? isSelected : undefined}
                     onClick={() => cell.inMonth && setSelectedDay(cell.day)}
+                    onKeyDown={(e) => {
+                      if (!cell.inMonth) return
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault()
+                        setSelectedDay(cell.day)
+                      }
+                    }}
                     className={`calendar-day cursor-pointer ${isToday ? "today" : ""} ${
                       isSelected ? "ring-2 ring-blue-500" : ""
                     } ${!cell.inMonth ? "opacity-40" : ""}`}
@@ -269,7 +303,17 @@ export function SharedCalendarView({
                   return (
                     <div
                       key={d}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Select ${MONTH_NAMES[currentMonth]} ${d}, ${currentYear}`}
+                      aria-pressed={selectedDay === d}
                       onClick={() => setSelectedDay(d)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault()
+                          setSelectedDay(d)
+                        }
+                      }}
                       className={`p-2.5 rounded-xl border min-h-[140px] cursor-pointer ${
                         selectedDay === d ? "border-blue-500 bg-blue-50/40" : "border-gray-200"
                       }`}
@@ -403,7 +447,7 @@ export function SharedCalendarView({
                       <a
                         href={googleCalUrl(ev)}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="btn btn-ghost text-xs"
                       >
                         <ExternalLink size={13} /> Google

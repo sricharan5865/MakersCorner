@@ -74,8 +74,10 @@ export function decryptSecret(stored: string | null | undefined): string {
       decipher.update(ciphertext),
       decipher.final(),
     ]).toString("utf8");
-  } catch {
-    // Wrong/rotated key: treat as unusable rather than crashing every request.
+  } catch (err) {
+    // Wrong/rotated key or tampered ciphertext: log error class only (never secret content).
+    const errName = err instanceof Error ? err.name : "UnknownError";
+    console.warn(`[secrets] Failed to decrypt stored credential (${errName})`);
     return "";
   }
 }

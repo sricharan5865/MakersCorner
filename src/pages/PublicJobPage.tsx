@@ -1,3 +1,5 @@
+import { applicantLabel } from "../lib/publicJobLabels"
+import { salaryLabel, type PayPeriod } from "../../server/src/lib/jobCompensation"
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import {
@@ -13,7 +15,10 @@ import {
   ShieldAlert,
 } from "lucide-react"
 import { Badge, Button, Card } from "../components/ui"
+import { DetailPageSkeleton } from "../components/MotionPrimitives"
 import { useAuth } from "../context/AuthContext"
+import { fetchWithTimeout } from "../lib/apiClient"
+import { useAppState } from "../context/AppStateContext"
 
 type PublicJob = {
   id: string
@@ -21,6 +26,8 @@ type PublicJob = {
   department: string
   location: string
   workMode: string
+  employmentType?: string
+  payPeriod?: PayPeriod | null
   salaryMin: number
   salaryMax: number
   salaryDisplay: string
@@ -30,21 +37,19 @@ type PublicJob = {
   description: string
   skills: string[]
   createdAt: string
-  organization: { id: string; name: string; industry: string }
+  organization: { id: string; name: string; slug?: string; industry: string; logoUrl?: string | null }
   _count?: { applications?: number }
 }
 
-function salaryLabel(job: PublicJob): string {
-  if (job.salaryDisplay) return job.salaryDisplay
-  if (job.salaryMin > 0 && job.salaryMax > 0) {
-    return `₹${job.salaryMin.toLocaleString("en-IN")} – ₹${job.salaryMax.toLocaleString("en-IN")}`
-  }
-  if (job.salaryMin > 0) return `From ₹${job.salaryMin.toLocaleString("en-IN")}`
-  return "Not disclosed"
+
+type RelatedJob = Pick<PublicJob, "id" | "title" | "location" | "createdAt"> & {
+  organization: { name: string }
 }
 
 function postedLabel(iso: string): string {
-  const days = Math.floor((Date.now() - new Date(iso).getTime()) / 86_400_000)
+  const ts = new Date(iso).getTime()
+  if (Number.isNaN(ts)) return "Recently"
+  const days = Math.floor((Date.now() - ts) / 86_400_000)
   if (days <= 0) return "Today"
   if (days === 1) return "Yesterday"
   if (days < 30) return `${days} days ago`
@@ -58,7 +63,8 @@ export function PublicJobPage() {
   const { user, isAuthenticated } = useAuth()
   const [job, setJob] = useState<PublicJob | null>(null)
   const [responseTimeBadge, setResponseTimeBadge] = useState<string | null>(null)
-  const [related, setRelated] = useState<PublicJob[]>([])
+  const { jobsList } = useAppState()
+  const [related, setRelated] = useState<RelatedJob[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
   const [copied, setCopied] = useState(false)
@@ -69,6 +75,7 @@ export function PublicJobPage() {
   const [reportDetails, setReportDetails] = useState("")
   const [reportStatus, setReportStatus] = useState("")
   const [reporting, setReporting] = useState(false)
+  const [logoFailed, setLogoFailed] = useState(false)
 
   const handleReportJob = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -76,7 +83,7 @@ export function PublicJobPage() {
     setReporting(true)
     setReportStatus("")
     try {
-      const res = await fetch(`/api/public/jobs/${encodeURIComponent(id)}/report`, {
+      const res = await fetchWithTimeout(`/api/public/jobs/${encodeURIComponent(id)}/report`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -100,61 +107,91 @@ export function PublicJobPage() {
   }
 
   useEffect(() => {
-    let active = true
     if (!id) {
       setError("Job not found.")
       setLoading(false)
       return
     }
     setLoading(true)
+    setJob(null)
+    setResponseTimeBadge(null)
     setError("")
-    Promise.all([
-      fetch(`/api/public/jobs/${encodeURIComponent(id)}`),
-      fetch("/api/public/jobs"),
-    ])
-      .then(async ([detailRes, listRes]) => {
-        if (!active) return
-        if (!detailRes.ok) {
-          setError("This job is closed or no longer available.")
+    setLogoFailed(false)
+    const controller = new AbortController()
+    const { signal } = controller
+    // Skip a mount that was immediately discarded, including Strict Mode's first pass.
+    queueMicrotask(async () => {
+      if (signal.aborted) return
+      try {
+        const response = await fetchWithTimeout(`/api/public/jobs/${encodeURIComponent(id)}`, { signal })
+        if (response.status === 404) {
+          if (!signal.aborted) setError("This job is closed or no longer available.")
           return
         }
-        const detailData = (await detailRes.json()) as { job?: PublicJob; responseTimeBadge?: string | null }
-        if (!detailData.job) {
-          setError("This job is closed or no longer available.")
-          return
-        }
-        setJob(detailData.job)
-        setResponseTimeBadge(detailData.responseTimeBadge ?? null)
-        if (listRes.ok) {
-          const listData = (await listRes.json()) as { jobs?: PublicJob[] }
-          const others = (listData.jobs ?? [])
-            .filter((item) => item.id !== detailData.job!.id)
-            .slice(0, 5)
-          setRelated(others)
-        }
-      })
-      .catch(() => {
-        if (active) setError("Could not load this job right now.")
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
-    }
+        if (!response.ok) throw new Error("Job request failed")
+        const detail = (await response.json()) as { job?: PublicJob; responseTimeBadge?: string | null }
+        if (signal.aborted) return
+        if (!detail.job) throw new Error("Missing job")
+        setJob(detail.job)
+        setResponseTimeBadge(detail.responseTimeBadge ?? null)
+      } catch {
+        if (!signal.aborted) setError("Could not load this job right now.")
+      } finally {
+        if (!signal.aborted) setLoading(false)
+      }
+    })
+    return () => controller.abort()
   }, [id])
 
   useEffect(() => {
+    setRelated([])
+    if (!id) return
+    // Reuse only the public list when navigating from the signed-out homepage.
+    // The selected job and its current count always come from the detail endpoint.
+    if (!isAuthenticated && jobsList.some(item => item.id === id)) {
+      setRelated(jobsList.filter(item => item.id !== id && item.status === "Active" &&
+        item.openings !== 0 && item.createdAt).slice(0, 5).map(item => ({
+          id: item.id, title: item.title, location: item.location, createdAt: item.createdAt!,
+          organization: { name: item.company },
+        })))
+      return
+    }
+    const controller = new AbortController()
+    const { signal } = controller
+    queueMicrotask(async () => {
+      if (signal.aborted) return
+      try {
+        const response = await fetchWithTimeout("/api/public/jobs?limit=6", { signal })
+        if (!response.ok) return
+        const list = (await response.json()) as { jobs?: RelatedJob[] }
+        if (!signal.aborted) setRelated((list.jobs ?? []).filter(item => item.id !== id).slice(0, 5))
+      } catch {
+        // Suggestions are optional. A failed list cannot hide the selected job.
+      }
+    })
+    return () => controller.abort()
+  }, [id, isAuthenticated, jobsList])
+
+  useEffect(() => {
     if (!isAuthenticated || user?.role !== "CANDIDATE" || !id) return
-    fetch("/api/candidates/me/saved-jobs", { credentials: "include" })
+    const controller = new AbortController()
+    fetch("/api/candidates/me/saved-jobs", {
+      credentials: "include",
+      signal: controller.signal,
+    })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { savedJobIds?: string[] }
-        if (Array.isArray(data.savedJobIds)) {
+        if (!controller.signal.aborted && Array.isArray(data.savedJobIds)) {
           setIsSaved(data.savedJobIds.includes(id))
         }
       })
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        if (!controller.signal.aborted) {
+          console.warn("[PublicJobPage] Failed to load saved jobs:", err)
+        }
+      })
+    return () => controller.abort()
   }, [isAuthenticated, user?.role, id])
 
   const handleToggleSave = async () => {
@@ -164,7 +201,7 @@ export function PublicJobPage() {
       return
     }
     try {
-      const res = await fetch("/api/candidates/me/saved-jobs", {
+      const res = await fetchWithTimeout("/api/candidates/me/saved-jobs", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -199,7 +236,10 @@ export function PublicJobPage() {
     : "/"
 
   const orgSlug = job
-    ? encodeURIComponent(job.organization.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""))
+    ? encodeURIComponent(
+        job.organization.slug?.trim() ||
+          job.organization.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""),
+      )
     : ""
 
   const highlights = job
@@ -234,9 +274,7 @@ export function PublicJobPage() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
-        {loading && (
-          <Card className="p-8 text-center text-sm text-gray-500">Loading role details...</Card>
-        )}
+        {loading && <DetailPageSkeleton twoColumn />}
 
         {!loading && error && (
           <Card className="p-8 text-center space-y-3">
@@ -269,9 +307,22 @@ export function PublicJobPage() {
                         {responseTimeBadge && <Badge tone="green">{responseTimeBadge}</Badge>}
                       </div>
                     </div>
-                    <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center text-[#0369A1] font-extrabold text-lg flex-shrink-0">
-                      {job.organization.name.slice(0, 1).toUpperCase()}
-                    </div>
+                    {job.organization.logoUrl && !logoFailed ? (
+                      <img
+                        src={job.organization.logoUrl}
+                        alt={`${job.organization.name} logo`}
+                        loading="lazy"
+                        decoding="async"
+                        width={48}
+                        height={48}
+                        onError={() => setLogoFailed(true)}
+                        className="w-12 h-12 rounded-xl object-cover bg-white border border-sky-200 flex-shrink-0"
+                      />
+                    ) : (
+                      <div className="w-12 h-12 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-center text-[#0369A1] font-extrabold text-lg flex-shrink-0">
+                        {job.organization.name.slice(0, 1).toUpperCase()}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs sm:text-sm text-gray-600">
@@ -294,11 +345,11 @@ export function PublicJobPage() {
                         Openings: <strong className="text-gray-800">{job.openings}</strong>
                       </span>
                       <span>
-                        Applicants: <strong className="text-gray-800">{job._count?.applications ?? 0}</strong>
+                        <strong className="text-gray-800">{applicantLabel(job._count?.applications)}</strong>
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
                       <Button variant="secondary" onClick={handleToggleSave}>
                         <Bookmark size={14} className={isSaved ? "fill-[#0369A1] text-[#0369A1]" : ""} />
                         {isSaved ? "Saved" : "Save"}
@@ -307,7 +358,7 @@ export function PublicJobPage() {
                         {copied ? <Check size={14} /> : <Share2 size={14} />}
                         {copied ? "Copied" : "Share"}
                       </Button>
-                      <Button onClick={() => navigate(applyTarget)}>
+                      <Button className="col-span-2" onClick={() => navigate(applyTarget)}>
                         {isAuthenticated ? "Apply now" : "Apply on MakersCorner"}
                       </Button>
                     </div>
@@ -329,7 +380,7 @@ export function PublicJobPage() {
                     <h3 className="text-sm font-bold text-gray-900">Job match score</h3>
                     <div className="flex flex-wrap gap-3 text-xs font-medium text-gray-700">
                       {[
-                        { label: "Early Applicant", ok: (job._count?.applications ?? 0) < 25 },
+                        { label: "Early Applicant", ok: job._count?.applications != null && job._count.applications < 25 },
                         { label: "Keyskills", ok: job.skills.length > 0 },
                         { label: "Location", ok: Boolean(job.location) },
                         { label: "Work Experience", ok: Boolean(job.experience) },
@@ -418,6 +469,7 @@ export function PublicJobPage() {
                       {reportOpen && (
                         <form onSubmit={handleReportJob} className="space-y-2 pt-2 border-t border-amber-200/80">
                           <select
+                            aria-label="Reason for reporting this job"
                             value={reportReason}
                             onChange={(e) => setReportReason(e.target.value)}
                             className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs text-gray-900"
@@ -430,6 +482,7 @@ export function PublicJobPage() {
                             <option value="OTHER">Other</option>
                           </select>
                           <textarea
+                            aria-label="Additional details for report"
                             rows={2}
                             value={reportDetails}
                             onChange={(e) => setReportDetails(e.target.value)}
@@ -489,7 +542,17 @@ export function PublicJobPage() {
                   description: job.description || job.title,
                   datePosted: job.createdAt,
                   validThrough: job.applicationDeadline || undefined,
-                  employmentType: job.workMode || "FULL_TIME",
+                  employmentType: (() => {
+                    const t = (job.employmentType || "").toLowerCase()
+                    if (t.includes("part")) return "PART_TIME"
+                    if (t.includes("contract")) return "CONTRACTOR"
+                    if (t.includes("intern")) return "INTERN"
+                    if (t.includes("temp")) return "TEMPORARY"
+                    return "FULL_TIME"
+                  })(),
+                  ...(job.workMode?.toLowerCase().includes("remote")
+                    ? { jobLocationType: "TELECOMMUTE" }
+                    : {}),
                   hiringOrganization: {
                     "@type": "Organization",
                     name: job.organization.name,
@@ -501,16 +564,12 @@ export function PublicJobPage() {
                       addressLocality: job.location || "India",
                     },
                   },
-                }).replace(/[<>&\u2028\u2029]/g, (c) => {
-                  switch (c) {
-                    case "<": return "\\u003c"
-                    case ">": return "\\u003e"
-                    case "&": return "\\u0026"
-                    case "\u2028": return "\\u2028"
-                    case "\u2029": return "\\u2029"
-                    default: return c
-                  }
-                }),
+                })
+                  .replace(/</g, "\\u003c")
+                  .replace(/>/g, "\\u003e")
+                  .replace(/&/g, "\\u0026")
+                  .replace(/\u2028/g, "\\u2028")
+                  .replace(/\u2029/g, "\\u2029"),
               }}
             />
 

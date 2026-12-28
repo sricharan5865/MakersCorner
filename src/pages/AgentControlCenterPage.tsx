@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useAuth } from "../context/AuthContext"
+import { fetchWithTimeout } from "../lib/apiClient"
 import {
   Bot,
   Calendar,
@@ -195,65 +196,333 @@ type AgentRunTelemetry = {
   }[]
 }
 
+type AiUsageSummary = {
+  monthKey: string
+  totalCostUsd: number
+  totalPromptTokens: number
+  totalCompletionTokens: number
+  calls: number
+  monthlySpendCapUsd: number | null
+  capPercent: number | null
+  byProvider: {
+    provider: string
+    calls: number
+    promptTokens: number
+    completionTokens: number
+    estimatedCostUsd: number
+  }[]
+}
+
+type ApprovalItem = {
+  id: string
+  organizationId: string
+  agentName: string
+  actionType: string
+  targetType: string
+  targetId: string
+  summary: string
+  status: string
+  reviewNote: string
+  createdAt: string
+}
+
+type PromptTemplateItem = {
+  id: string
+  agentName: string
+  version: number
+  systemPrompt: string
+  userTemplate: string
+  isActive: boolean
+  notes: string
+  createdAt: string
+}
+
+type GrowthLeadItem = {
+  leadId: string
+  agentType: "employer_discovery" | "employer_acquisition"
+  companyName: string
+  contactEmail: string
+  industry: string
+  source: string
+  notes: string
+  status: "DISCOVERED" | "CONTACTED" | "REGISTERED"
+  createdAt: string
+  updatedAt: string
+}
+
+type GrowthAgentsPayload = {
+  employer_discovery: {
+    totalLeads: number
+    discovered: number
+    leads: GrowthLeadItem[]
+  }
+  employer_acquisition: {
+    totalLeads: number
+    byStatus: { DISCOVERED: number; CONTACTED: number; REGISTERED: number }
+    conversionRatePercent: number
+    leads: GrowthLeadItem[]
+  }
+  candidate_acquisition: {
+    totalCandidateUsers: number
+    signupsLast30d: number
+    totalProfiles: number
+    activatedProfiles: number
+    activationRatePercent: number
+    recentSignups: {
+      id: string
+      fullName: string
+      email: string
+      createdAt: string
+      profileCompleteness: number
+      hasResume: boolean
+      headline: string
+    }[]
+  }
+}
+
+export const AUTONOMOUS_AGENT_COUNT = autonomousAgents.length
+
 export function AgentControlCenterPage() {
   const { user, token } = useAuth()
   const [agents, setAgents] = useState(autonomousAgents)
   const [telemetry, setTelemetry] = useState<AgentRunTelemetry | null>(null)
-  const [activeTab, setActiveTab] = useState<"registry" | "approvals" | "traces" | "guardrails" | "telemetry">("registry")
+  const [telemetryError, setTelemetryError] = useState<string | null>(null)
+  const [aiUsage, setAiUsage] = useState<AiUsageSummary | null>(null)
+  const [aiUsageError, setAiUsageError] = useState<string | null>(null)
+  const [approvals, setApprovals] = useState<ApprovalItem[]>([])
+  const [approvalsLoading, setApprovalsLoading] = useState(false)
+  const [approvalsError, setApprovalsError] = useState<string | null>(null)
+  const [busyApprovalId, setBusyApprovalId] = useState<string | null>(null)
+  const [prompts, setPrompts] = useState<PromptTemplateItem[]>([])
+  const [promptsLoading, setPromptsLoading] = useState(false)
+  const [promptsError, setPromptsError] = useState<string | null>(null)
+  const [growth, setGrowth] = useState<GrowthAgentsPayload | null>(null)
+  const [growthLoading, setGrowthLoading] = useState(false)
+  const [growthError, setGrowthError] = useState<string | null>(null)
+  const [newLeadCompany, setNewLeadCompany] = useState("")
+  const [newLeadEmail, setNewLeadEmail] = useState("")
+  const [newLeadIndustry, setNewLeadIndustry] = useState("")
+  const [growthBusy, setGrowthBusy] = useState(false)
+  const [activeTab, setActiveTab] = useState<"registry" | "growth" | "approvals" | "traces" | "guardrails" | "telemetry">("registry")
   const [selectedAgent, setSelectedAgent] = useState<AgentDefinition | null>(null)
   const [toast, setToast] = useState("")
+
+  const authHeaders = useCallback(
+    (): Record<string, string> => (token ? { Authorization: `Bearer ${token}` } : {}),
+    [token],
+  )
+
+  const loadApprovals = useCallback(async () => {
+    if (!user || (token && token.startsWith("demo-local-"))) return
+    setApprovalsLoading(true)
+    setApprovalsError(null)
+    try {
+      const res = await fetchWithTimeout("/api/admin/approvals", {
+        credentials: "include",
+        headers: authHeaders(),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setApprovalsError(body.error || `Failed to load approvals (HTTP ${res.status})`)
+        return
+      }
+      const data = (await res.json()) as { approvals?: ApprovalItem[] }
+      setApprovals(Array.isArray(data.approvals) ? data.approvals : [])
+    } catch (err) {
+      setApprovalsError(err instanceof Error ? err.message : "Failed to load approval queue")
+    } finally {
+      setApprovalsLoading(false)
+    }
+  }, [user, token, authHeaders])
+
+  const loadPrompts = useCallback(async () => {
+    if (!user || (token && token.startsWith("demo-local-"))) return
+    setPromptsLoading(true)
+    setPromptsError(null)
+    try {
+      const res = await fetchWithTimeout("/api/admin/prompts", {
+        credentials: "include",
+        headers: authHeaders(),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setPromptsError(body.error || `Failed to load prompt registry (HTTP ${res.status})`)
+        return
+      }
+      const data = (await res.json()) as { prompts?: PromptTemplateItem[] }
+      setPrompts(Array.isArray(data.prompts) ? data.prompts : [])
+    } catch (err) {
+      setPromptsError(err instanceof Error ? err.message : "Failed to load prompt registry")
+    } finally {
+      setPromptsLoading(false)
+    }
+  }, [user, token, authHeaders])
+
+  const loadGrowthAgents = useCallback(async () => {
+    if (!user || (token && token.startsWith("demo-local-"))) return
+    setGrowthLoading(true)
+    setGrowthError(null)
+    try {
+      const res = await fetchWithTimeout("/api/ops/agents/growth", {
+        credentials: "include",
+        headers: authHeaders(),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setGrowthError(body.error || `Failed to load growth agents (HTTP ${res.status})`)
+        return
+      }
+      setGrowth((await res.json()) as GrowthAgentsPayload)
+    } catch (err) {
+      setGrowthError(err instanceof Error ? err.message : "Failed to load growth agents")
+    } finally {
+      setGrowthLoading(false)
+    }
+  }, [user, token, authHeaders])
+
+  const submitGrowthLead = async () => {
+    if (!newLeadCompany.trim()) {
+      setToast("Enter a company name to log a discovered employer lead.")
+      return
+    }
+    setGrowthBusy(true)
+    try {
+      const res = await fetchWithTimeout("/api/ops/agents/growth", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          agentType: "employer_discovery",
+          companyName: newLeadCompany.trim(),
+          contactEmail: newLeadEmail.trim(),
+          industry: newLeadIndustry.trim(),
+          source: "control_center",
+          status: "DISCOVERED",
+        }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setGrowthError(body.error || "Failed to add employer lead")
+        return
+      }
+      setNewLeadCompany("")
+      setNewLeadEmail("")
+      setNewLeadIndustry("")
+      setToast("Employer lead recorded.")
+      await loadGrowthAgents()
+    } catch {
+      setGrowthError("Could not reach /api/ops/agents/growth")
+    } finally {
+      setGrowthBusy(false)
+    }
+  }
+
+  const advanceGrowthLead = async (leadId: string, status: "CONTACTED" | "REGISTERED") => {
+    setGrowthBusy(true)
+    try {
+      const res = await fetchWithTimeout("/api/ops/agents/growth", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          leadId,
+          agentType: "employer_acquisition",
+          status,
+        }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setGrowthError(body.error || "Failed to update lead status")
+        return
+      }
+      setToast(`Lead moved to ${status}.`)
+      await loadGrowthAgents()
+    } catch {
+      setGrowthError("Could not update employer lead")
+    } finally {
+      setGrowthBusy(false)
+    }
+  }
+
+  const loadAiUsage = useCallback(async () => {
+    if (!user || (token && token.startsWith("demo-local-"))) return
+    setAiUsageError(null)
+    try {
+      const res = await fetchWithTimeout("/api/admin/ai-usage", {
+        credentials: "include",
+        headers: authHeaders(),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setAiUsageError(body.error || `Failed to load AI usage (HTTP ${res.status})`)
+        return
+      }
+      const data = (await res.json()) as AiUsageSummary
+      setAiUsage(data)
+    } catch (err) {
+      setAiUsageError(err instanceof Error ? err.message : "Failed to load AI usage summary")
+    }
+  }, [user, token, authHeaders])
 
   useEffect(() => {
     if (!user || (token && token.startsWith("demo-local-"))) return
     let active = true
     void (async () => {
       try {
-        const res = await fetch("/api/admin/agent-runs?days=1", {
+        const res = await fetchWithTimeout("/api/admin/agent-runs?days=1", {
           credentials: "include",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          headers: authHeaders(),
         })
-        if (!res.ok) return
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string }
+          if (active) setTelemetryError(body.error || `Failed to load telemetry (HTTP ${res.status})`)
+          return
+        }
         const data = (await res.json()) as AgentRunTelemetry
-        if (active) setTelemetry(data)
-      } catch {
-        /* telemetry endpoint unavailable: keep placeholders */
+        if (active) {
+          setTelemetry(data)
+          setTelemetryError(null)
+        }
+      } catch (err) {
+        if (active) setTelemetryError(err instanceof Error ? err.message : "Failed to load telemetry")
       }
     })()
+    void loadAiUsage()
+    void loadApprovals()
+    void loadPrompts()
+    void loadGrowthAgents()
     return () => {
       active = false
     }
-  }, [user, token])
+  }, [user, token, authHeaders, loadAiUsage, loadApprovals, loadPrompts, loadGrowthAgents])
 
   const hasTelemetry = Boolean(telemetry && telemetry.summary.totalRuns > 0)
+  const pendingApprovals = approvals.filter((a) => a.status === "PENDING")
+  const totalMonthlyTokens = aiUsage ? aiUsage.totalPromptTokens + aiUsage.totalCompletionTokens : 0
   const statsFor = (agentName: string) => telemetry?.byAgent.find((entry) => entry.agent === agentName)
-
-  // Human approval queue items
-  const [approvals, setApprovals] = useState<
-    {
-      id: string
-      agentName: string
-      role: string
-      action: string
-      confidence: number
-      details: string
-      createdAt: string
-      status: string
-      impact: string
-    }[]
-  >([])
 
   const [killSwitch, setKillSwitch] = useState(false)
   const [spendCapUsd, setSpendCapUsd] = useState(500)
+  const [controlError, setControlError] = useState<string | null>(null)
 
   useEffect(() => {
+    if (!user || (token && token.startsWith("demo-local-"))) return
     let active = true
-    fetch("/api/admin/agents/control", { credentials: "include" })
+    fetchWithTimeout("/api/admin/agents/control", {
+      credentials: "include",
+      headers: authHeaders(),
+    })
       .then(async (res) => {
-        if (!res.ok) return
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { error?: string }
+          if (active) setControlError(body.error || `Failed to load agent controls (HTTP ${res.status})`)
+          return
+        }
         const data = (await res.json()) as {
           control?: { agentKillSwitch?: boolean; monthlySpendCapUsd?: number; pausedAgents?: string[] }
         }
         if (!active || !data.control) return
+        setControlError(null)
         setKillSwitch(Boolean(data.control.agentKillSwitch))
         if (typeof data.control.monthlySpendCapUsd === "number") {
           setSpendCapUsd(data.control.monthlySpendCapUsd)
@@ -263,11 +532,13 @@ export function AgentControlCenterPage() {
           prev.map((a) => ({ ...a, status: pausedSet.has(a.id) ? "Paused" : "Active" })),
         )
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (active) setControlError(err instanceof Error ? err.message : "Failed to load agent controls")
+      })
     return () => {
       active = false
     }
-  }, [])
+  }, [user, token, authHeaders])
 
   const persistControl = async (patch: {
     agentKillSwitch?: boolean
@@ -275,12 +546,12 @@ export function AgentControlCenterPage() {
     pausedAgents?: string[]
   }): Promise<boolean> => {
     try {
-      const res = await fetch("/api/admin/agents/control", {
+      const res = await fetchWithTimeout("/api/admin/agents/control", {
         method: "PUT",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...authHeaders(),
         },
         body: JSON.stringify(patch),
       })
@@ -316,14 +587,36 @@ export function AgentControlCenterPage() {
     })
   }
 
-  const approveItem = (id: string, actionDesc: string) => {
-    setApprovals(approvals.filter(a => a.id !== id))
-    setToast(`Approved action: ${actionDesc}`)
-  }
-
-  const rejectItem = (id: string) => {
-    setApprovals(approvals.filter(a => a.id !== id))
-    setToast("Rejected agent action. Fallback returned to recruiter queue.")
+  const reviewApproval = async (id: string, status: "APPROVED" | "REJECTED", summary: string) => {
+    setBusyApprovalId(id)
+    setApprovalsError(null)
+    try {
+      const res = await fetchWithTimeout(`/api/admin/approvals/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders(),
+        },
+        body: JSON.stringify({ status }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        const message = body.error || `Failed to update approval (HTTP ${res.status})`
+        setApprovalsError(message)
+        setToast(message)
+        return
+      }
+      const data = (await res.json()) as { approval: ApprovalItem }
+      setApprovals((prev) => prev.map((a) => (a.id === id ? data.approval : a)))
+      setToast(status === "APPROVED" ? `Approved action: ${summary}` : `Rejected action: ${summary}`)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to update approval"
+      setApprovalsError(message)
+      setToast(message)
+    } finally {
+      setBusyApprovalId(null)
+    }
   }
 
   return (
@@ -351,6 +644,11 @@ export function AgentControlCenterPage() {
       </div>
 
       {/* Global Kill Switch & Monthly AI Spend Cap */}
+      {controlError && (
+        <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs text-rose-700">
+          {controlError}
+        </div>
+      )}
       <Card className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${killSwitch ? "border-rose-300 bg-rose-50/40" : "border-gray-200"}`}>
         <div className="flex items-center gap-3 flex-wrap">
           <Badge tone={killSwitch ? "red" : "green"}>
@@ -364,22 +662,31 @@ export function AgentControlCenterPage() {
           <input
             type="number"
             min={0}
+            aria-label="Monthly AI spend cap in USD"
             value={spendCapUsd}
             onChange={(e) => setSpendCapUsd(Math.max(0, Number(e.target.value) || 0))}
             onBlur={() => {
-              void persistControl({ monthlySpendCapUsd: spendCapUsd })
-              setToast(`Saved monthly AI spend cap: $${spendCapUsd}`)
+              void persistControl({ monthlySpendCapUsd: spendCapUsd }).then((ok) => {
+                if (ok) {
+                  setToast(`Saved monthly AI spend cap: $${spendCapUsd}`)
+                }
+              })
             }}
             className="w-24 h-8 px-2 rounded-lg border border-gray-300 text-xs bg-white"
-            aria-label="Monthly AI spend cap USD"
           />
           <Button
             variant={killSwitch ? "primary" : "secondary"}
             onClick={() => {
+              const previous = killSwitch
               const next = !killSwitch
               setKillSwitch(next)
-              void persistControl({ agentKillSwitch: next })
-              setToast(next ? "Emergency Kill Switch activated." : "Agents re-enabled.")
+              void persistControl({ agentKillSwitch: next }).then((ok) => {
+                if (ok) {
+                  setToast(next ? "Emergency Kill Switch activated." : "Agents re-enabled.")
+                } else {
+                  setKillSwitch(previous)
+                }
+              })
             }}
           >
             {killSwitch ? "Resume All Agents" : "Emergency Kill Switch"}
@@ -422,24 +729,34 @@ export function AgentControlCenterPage() {
         <Card className="p-4 border-l-4 border-l-amber-500">
           <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Human Approvals Pending</span>
           <div className="flex items-baseline justify-between mt-1">
-            <strong className="text-2xl font-extrabold text-amber-700">{approvals.length}</strong>
-            <Badge tone="amber">Action Needed</Badge>
+            <strong className="text-2xl font-extrabold text-amber-700">{pendingApprovals.length}</strong>
+            <Badge tone={pendingApprovals.length > 0 ? "amber" : "green"}>
+              {pendingApprovals.length > 0 ? "Action Needed" : "Clear"}
+            </Badge>
           </div>
           <small className="text-xs text-gray-500 mt-1 block">High-consequence actions</small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
-          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Cost & Token Velocity</span>
+          <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Monthly AI Spend</span>
           <div className="flex items-baseline justify-between mt-1">
             <strong className="text-2xl font-extrabold text-gray-900">
-              {hasTelemetry ? telemetry!.summary.estimatedTokens.toLocaleString() : "—"}
+              {aiUsage ? `$${aiUsage.totalCostUsd.toFixed(2)}` : "—"}
             </strong>
             <span className="text-xs text-emerald-700 font-bold">
-              {hasTelemetry ? "tokens (est.)" : "No telemetry"}
+              {aiUsage?.capPercent !== null && aiUsage?.capPercent !== undefined
+                ? `${aiUsage.capPercent}% of cap`
+                : aiUsage
+                  ? `${totalMonthlyTokens.toLocaleString()} tok`
+                  : aiUsageError
+                    ? "Unavailable"
+                    : "No data"}
             </span>
           </div>
           <small className="text-xs text-gray-500 mt-1 block">
-            {hasTelemetry ? "Derived from prompt and response length" : "Token usage is not recorded"}
+            {aiUsage
+              ? `${aiUsage.monthKey} · ${aiUsage.calls} calls · ${totalMonthlyTokens.toLocaleString()} tokens`
+              : aiUsageError || "Loading persisted usage..."}
           </small>
         </Card>
       </div>
@@ -449,7 +766,8 @@ export function AgentControlCenterPage() {
         <nav className="flex gap-6 overflow-x-auto text-sm font-semibold">
           {[
             { id: "registry", label: `Agent Registry (${agents.length})`, icon: Cpu },
-            { id: "approvals", label: `Human Approval Queue (${approvals.length})`, icon: ShieldCheck },
+            { id: "growth", label: "Growth & Acquisition Agents", icon: Users },
+            { id: "approvals", label: `Human Approval Queue (${pendingApprovals.length})`, icon: ShieldCheck },
             { id: "traces", label: "Live Execution & Tool Traces", icon: Terminal },
             { id: "guardrails", label: "Safety & DPDP Guardrails", icon: Lock },
             { id: "telemetry", label: "Cost & Token Telemetry", icon: TrendingUp },
@@ -560,60 +878,308 @@ export function AgentControlCenterPage() {
               )
             })}
           </div>
+
+          {/* Compact Prompt Registry Panel (IMP-049) */}
+          <Card className="p-5 mt-4">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div>
+                <h3 className="text-sm font-bold text-gray-900">Prompt Registry</h3>
+                <p className="text-xs text-gray-500">Versioned system prompts managed via /api/admin/prompts.</p>
+              </div>
+              <Button variant="secondary" className="h-8 text-xs px-2.5" onClick={() => void loadPrompts()} disabled={promptsLoading}>
+                <RefreshCw size={12} className={promptsLoading ? "animate-spin" : ""} /> Refresh
+              </Button>
+            </div>
+            {promptsError && (
+              <div className="p-3 rounded-lg border border-rose-200 bg-rose-50 text-xs text-rose-700 mb-3">
+                {promptsError}
+              </div>
+            )}
+            {promptsLoading && prompts.length === 0 ? (
+              <p className="text-xs text-gray-500">Loading prompt templates…</p>
+            ) : prompts.length === 0 ? (
+              <p className="text-xs text-gray-500">No versioned prompt templates registered yet.</p>
+            ) : (
+              <div className="divide-y divide-gray-100">
+                {prompts.map((p) => (
+                  <div key={p.id} className="py-2.5 flex items-start justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <strong className="text-gray-900">{p.agentName}</strong>
+                        <span className="font-mono text-[11px] text-gray-500">v{p.version}</span>
+                        {p.isActive ? (
+                          <Badge tone="green">Active</Badge>
+                        ) : (
+                          <Badge tone="neutral">Archived</Badge>
+                        )}
+                      </div>
+                      {p.notes && <p className="text-gray-600 mt-0.5">{p.notes}</p>}
+                    </div>
+                    <span className="text-[11px] text-gray-400 flex-shrink-0">
+                      {new Date(p.createdAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* TAB 1B: GROWTH & ACQUISITION AGENTS (R4, R5, R7) */}
+      {activeTab === "growth" && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <h3 className="text-base font-bold text-gray-900">Growth &amp; Acquisition Agents</h3>
+              <p className="text-xs text-gray-500">
+                Employer discovery &amp; acquisition pipeline (AuditLog-backed) plus live candidate signup &amp; activation metrics.
+              </p>
+            </div>
+            <Button variant="secondary" className="h-8 text-xs px-2.5" onClick={() => void loadGrowthAgents()} disabled={growthLoading}>
+              <RefreshCw size={12} className={growthLoading ? "animate-spin" : ""} /> Refresh
+            </Button>
+          </div>
+
+          {growthError && (
+            <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs text-rose-700">
+              {growthError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <Card className="p-4 border-l-4 border-l-blue-600">
+              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Employer Discovery</span>
+              <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+                {growth ? growth.employer_discovery.discovered : "—"}
+              </strong>
+              <small className="text-xs text-gray-500">Prospective leads in DISCOVERED stage</small>
+            </Card>
+            <Card className="p-4 border-l-4 border-l-amber-500">
+              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Employer Acquisition</span>
+              <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+                {growth ? `${growth.employer_acquisition.conversionRatePercent}%` : "—"}
+              </strong>
+              <small className="text-xs text-gray-500">
+                {growth
+                  ? `${growth.employer_acquisition.byStatus.CONTACTED} contacted · ${growth.employer_acquisition.byStatus.REGISTERED} registered`
+                  : "Loading conversion pipeline…"}
+              </small>
+            </Card>
+            <Card className="p-4 border-l-4 border-l-emerald-600">
+              <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider block">Candidate Acquisition</span>
+              <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+                {growth ? `${growth.candidate_acquisition.activationRatePercent}%` : "—"}
+              </strong>
+              <small className="text-xs text-gray-500">
+                {growth
+                  ? `${growth.candidate_acquisition.signupsLast30d} signups (30d) · ${growth.candidate_acquisition.activatedProfiles} activated`
+                  : "Loading real candidate signups…"}
+              </small>
+            </Card>
+          </div>
+
+          <Card className="p-5 space-y-3">
+            <h4 className="text-sm font-bold text-gray-900">Run Employer Discovery Lead Capture</h4>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <input
+                type="text"
+                aria-label="Company name"
+                placeholder="Company name"
+                maxLength={200}
+                value={newLeadCompany}
+                onChange={(e) => setNewLeadCompany(e.target.value)}
+                className="h-9 px-3 rounded-lg border border-gray-300 text-xs bg-white"
+              />
+              <input
+                type="email"
+                aria-label="Contact email"
+                autoComplete="email"
+                placeholder="Contact email (optional)"
+                maxLength={200}
+                value={newLeadEmail}
+                onChange={(e) => setNewLeadEmail(e.target.value)}
+                className="h-9 px-3 rounded-lg border border-gray-300 text-xs bg-white"
+              />
+              <input
+                type="text"
+                aria-label="Industry"
+                placeholder="Industry (optional)"
+                maxLength={200}
+                value={newLeadIndustry}
+                onChange={(e) => setNewLeadIndustry(e.target.value)}
+                className="h-9 px-3 rounded-lg border border-gray-300 text-xs bg-white"
+              />
+              <Button className="h-9 text-xs" disabled={growthBusy} onClick={() => void submitGrowthLead()}>
+                Add discovered lead
+              </Button>
+            </div>
+
+            {growth && growth.employer_acquisition.leads.length > 0 ? (
+              <div className="divide-y divide-gray-100 border border-gray-200 rounded-xl overflow-hidden mt-3">
+                {growth.employer_acquisition.leads.map((lead) => (
+                  <div key={lead.leadId} className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-white">
+                    <div>
+                      <strong className="text-gray-900">{lead.companyName}</strong>
+                      <span className="text-gray-500 ml-2">
+                        {lead.industry || "General"}
+                        {lead.contactEmail ? ` · ${lead.contactEmail}` : ""}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge
+                        tone={
+                          lead.status === "REGISTERED"
+                            ? "green"
+                            : lead.status === "CONTACTED"
+                              ? "amber"
+                              : "blue"
+                        }
+                      >
+                        {lead.status}
+                      </Badge>
+                      {lead.status === "DISCOVERED" && (
+                        <Button
+                          variant="secondary"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={growthBusy}
+                          onClick={() => void advanceGrowthLead(lead.leadId, "CONTACTED")}
+                        >
+                          Mark contacted
+                        </Button>
+                      )}
+                      {lead.status !== "REGISTERED" && (
+                        <Button
+                          variant="secondary"
+                          className="h-7 px-2 text-[11px]"
+                          disabled={growthBusy}
+                          onClick={() => void advanceGrowthLead(lead.leadId, "REGISTERED")}
+                        >
+                          Mark registered
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-gray-500">No employer discovery leads recorded yet.</p>
+            )}
+          </Card>
+
+          <Card className="p-5 space-y-2">
+            <h4 className="text-sm font-bold text-gray-900">Recent Candidate Signups (Live DB)</h4>
+            {!growth || growth.candidate_acquisition.recentSignups.length === 0 ? (
+              <p className="text-xs text-gray-500">No recent candidate signups found.</p>
+            ) : (
+              <div className="divide-y divide-gray-100">
+                {growth.candidate_acquisition.recentSignups.map((cand) => (
+                  <div key={cand.id} className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <strong className="text-gray-900">{cand.fullName}</strong>
+                      <span className="text-gray-500 ml-2">{cand.email}</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge tone={cand.hasResume || cand.profileCompleteness >= 60 ? "green" : "neutral"}>
+                        {cand.hasResume ? "Resume uploaded" : `${cand.profileCompleteness}% complete`}
+                      </Badge>
+                      <span className="text-[11px] text-gray-400">
+                        {new Date(cand.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
         </div>
       )}
 
       {/* TAB 2: HUMAN APPROVAL QUEUE */}
       {activeTab === "approvals" && (
         <div className="space-y-4">
-          <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-xl flex items-start gap-3">
-            <ShieldAlert size={20} className="text-amber-700 flex-shrink-0 mt-0.5" />
-            <div>
-              <h4 className="text-sm font-bold text-amber-900">Safety Checkpoint: Human-in-the-Loop Enforced</h4>
-              <p className="text-xs text-amber-800 mt-0.5">
-                In compliance with responsible recruitment AI standards, autonomous agents cannot autonomously dispatch mass candidate outreach or reject candidates without recruiter confirmation.
-              </p>
+          <div className="p-4 bg-amber-50/70 border border-amber-200/80 rounded-xl flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ShieldAlert size={20} className="text-amber-700 flex-shrink-0 mt-0.5" />
+              <div>
+                <h4 className="text-sm font-bold text-amber-900">Safety Checkpoint: Human-in-the-Loop Enforced</h4>
+                <p className="text-xs text-amber-800 mt-0.5">
+                  In compliance with responsible recruitment AI standards, autonomous agents cannot autonomously dispatch mass candidate outreach or reject candidates without recruiter confirmation.
+                </p>
+              </div>
             </div>
+            <Button variant="secondary" className="h-8 text-xs px-2.5 flex-shrink-0" onClick={() => void loadApprovals()} disabled={approvalsLoading}>
+              <RefreshCw size={12} className={approvalsLoading ? "animate-spin" : ""} /> Refresh
+            </Button>
           </div>
 
-          {approvals.length === 0 ? (
+          {approvalsError && (
+            <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-xs text-rose-700">
+              {approvalsError}
+            </div>
+          )}
+
+          {approvalsLoading && approvals.length === 0 ? (
+            <Card className="p-8 text-center text-xs text-gray-500">Loading approval queue…</Card>
+          ) : approvals.length === 0 ? (
             <Card className="p-10 text-center">
               <ShieldCheck size={36} className="text-gray-400 mx-auto mb-2" />
-              <h3 className="text-base font-bold text-gray-900">Approval queue not connected</h3>
-              <p className="text-xs text-gray-500 mt-1">No backend workflow currently queues items here. Actions remain recruiter-initiated.</p>
+              <h3 className="text-base font-bold text-gray-900">No pending approvals</h3>
+              <p className="text-xs text-gray-500 mt-1">All agent actions are currently clear. New requests submitted to /api/admin/approvals will appear here.</p>
             </Card>
           ) : (
-            approvals.map((appr) => (
-              <Card key={appr.id} className="p-5 border-l-4 border-l-amber-500">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <Badge tone="purple">{appr.agentName}</Badge>
-                      <Badge tone="amber">Pending Approval</Badge>
-                      <span className="text-xs text-gray-500">{appr.createdAt}</span>
+            approvals.map((appr) => {
+              const isPending = appr.status === "PENDING"
+              const isBusy = busyApprovalId === appr.id
+              return (
+                <Card
+                  key={appr.id}
+                  className={`p-5 border-l-4 ${
+                    isPending ? "border-l-amber-500" : appr.status === "APPROVED" ? "border-l-emerald-500" : "border-l-rose-400"
+                  }`}
+                >
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge tone="purple">{appr.agentName}</Badge>
+                        <Badge tone={isPending ? "amber" : appr.status === "APPROVED" ? "green" : "red"}>
+                          {appr.status}
+                        </Badge>
+                        <span className="text-xs text-gray-500">
+                          {new Date(appr.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                      <h4 className="text-sm font-bold text-gray-900 mt-1.5">
+                        {appr.actionType} · <span className="font-mono text-xs text-gray-600">{appr.targetType}:{appr.targetId}</span>
+                      </h4>
+                      <p className="text-xs text-gray-700 mt-1 leading-relaxed max-w-3xl">{appr.summary}</p>
+                      {appr.reviewNote && (
+                        <p className="text-[11px] text-gray-500 mt-1">Review note: {appr.reviewNote}</p>
+                      )}
                     </div>
-                    <h4 className="text-base font-bold text-gray-900 mt-1.5">{appr.role}</h4>
-                    <p className="text-sm text-gray-800 font-semibold mt-0.5">{appr.action}</p>
-                    <p className="text-xs text-gray-600 mt-1 leading-relaxed max-w-3xl">{appr.details}</p>
+                    {isPending && (
+                      <div className="flex items-center gap-2.5 flex-shrink-0">
+                        <Button
+                          variant="secondary"
+                          className="text-xs h-9 px-3"
+                          disabled={isBusy}
+                          onClick={() => void reviewApproval(appr.id, "REJECTED", appr.summary)}
+                        >
+                          <X size={14} /> {isBusy ? "Saving…" : "Reject"}
+                        </Button>
+                        <Button
+                          className="text-xs h-9 px-4 bg-emerald-600 hover:bg-emerald-700 text-white"
+                          disabled={isBusy}
+                          onClick={() => void reviewApproval(appr.id, "APPROVED", appr.summary)}
+                        >
+                          <Check size={14} /> {isBusy ? "Saving…" : "Approve"}
+                        </Button>
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2.5 flex-shrink-0">
-                    <Button
-                      variant="secondary"
-                      className="text-xs h-9 px-3"
-                      onClick={() => rejectItem(appr.id)}
-                    >
-                      <X size={14} /> Reject
-                    </Button>
-                    <Button
-                      className="text-xs h-9 px-4 bg-emerald-600 hover:bg-emerald-700 text-white"
-                      onClick={() => approveItem(appr.id, appr.action)}
-                    >
-                      <Check size={14} /> Authorize Action
-                    </Button>
-                  </div>
-                </div>
-              </Card>
-            ))
+                </Card>
+              )
+            })
           )}
         </div>
       )}
@@ -644,7 +1210,12 @@ export function AgentControlCenterPage() {
             </div>
           </div>
           <div className="divide-y divide-gray-100 font-mono text-xs">
-            {!hasTelemetry && (
+            {telemetryError && (
+              <p className="p-4 text-center font-sans text-xs text-rose-700 bg-rose-50">
+                {telemetryError}
+              </p>
+            )}
+            {!hasTelemetry && !telemetryError && (
               <p className="p-6 text-center font-sans text-xs text-gray-500">
                 No agent executions have been recorded in the last 24 hours.
               </p>
@@ -708,8 +1279,8 @@ export function AgentControlCenterPage() {
                 desc: "Candidate phone numbers, personal email, and residential addresses are tokenized before sending prompts to external foundation models.",
                 active: true,
               },
-            ].map((rule, idx) => (
-              <Card key={idx} className="p-4 flex items-start justify-between gap-4">
+            ].map((rule) => (
+              <Card key={rule.title} className="p-4 flex items-start justify-between gap-4">
                 <div>
                   <div className="flex items-center gap-2">
                     <CheckCircle2 size={16} className="text-emerald-600 flex-shrink-0" />
@@ -728,27 +1299,75 @@ export function AgentControlCenterPage() {
       {activeTab === "telemetry" && (
         <div className="space-y-4">
           <Card className="p-5">
-            <h3 className="text-base font-bold text-gray-900 mb-2">Model Token Usage & Operational Cost</h3>
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-base font-bold text-gray-900">Model Token Usage & Operational Cost</h3>
+              <Button variant="secondary" className="h-8 text-xs px-2.5" onClick={() => void loadAiUsage()}>
+                <RefreshCw size={12} /> Refresh
+              </Button>
+            </div>
+            {aiUsageError && (
+              <div className="p-3 rounded-lg border border-rose-200 bg-rose-50 text-xs text-rose-700 mb-3">
+                {aiUsageError}
+              </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-3">
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-                <span className="text-xs text-gray-500 font-semibold block">Total Tokens Consumed (24h)</span>
+                <span className="text-xs text-gray-500 font-semibold block">Monthly Tokens Consumed</span>
                 <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
-                  {hasTelemetry ? telemetry!.summary.estimatedTokens.toLocaleString() : "—"}
+                  {aiUsage ? totalMonthlyTokens.toLocaleString() : "—"}
                 </strong>
                 <span className="text-xs text-gray-500 mt-1 block">
-                  {hasTelemetry ? `Across ${telemetry!.summary.totalRuns} runs` : "Token usage is not recorded"}
+                  {aiUsage
+                    ? `${aiUsage.totalPromptTokens.toLocaleString()} prompt · ${aiUsage.totalCompletionTokens.toLocaleString()} completion`
+                    : "No persisted usage loaded"}
                 </span>
               </div>
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-                <span className="text-xs text-gray-500 font-semibold block">Incurred Model Cost (INR)</span>
-                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">—</strong>
-                <span className="text-xs text-gray-500 mt-1 block">Cost telemetry is not recorded</span>
+                <span className="text-xs text-gray-500 font-semibold block">Monthly Model Cost (USD)</span>
+                <strong className="text-2xl font-extrabold text-gray-900 mt-1 block">
+                  {aiUsage ? `$${aiUsage.totalCostUsd.toFixed(4)}` : "—"}
+                </strong>
+                <span className="text-xs text-gray-500 mt-1 block">
+                  {aiUsage
+                    ? `${aiUsage.monthKey} · ${aiUsage.calls} API calls`
+                    : "No persisted cost data"}
+                </span>
               </div>
               <div className="p-4 bg-gray-50 rounded-xl border border-gray-200">
-                <span className="text-xs text-gray-500 font-semibold block">Recruiter Hours Saved</span>
-                <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">—</strong>
-                <span className="text-xs text-gray-500 mt-1 block">Not measured</span>
+                <span className="text-xs text-gray-500 font-semibold block">Spend Cap Utilization</span>
+                <strong className="text-2xl font-extrabold text-purple-700 mt-1 block">
+                  {aiUsage?.capPercent !== null && aiUsage?.capPercent !== undefined
+                    ? `${aiUsage.capPercent}%`
+                    : "—"}
+                </strong>
+                <span className="text-xs text-gray-500 mt-1 block">
+                  {aiUsage?.monthlySpendCapUsd !== null && aiUsage?.monthlySpendCapUsd !== undefined
+                    ? `Monthly cap: $${aiUsage.monthlySpendCapUsd.toFixed(2)}`
+                    : "No spend cap set"}
+                </span>
               </div>
+            </div>
+
+            <div className="mt-5">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">Provider Breakdown</h4>
+              {!aiUsage || aiUsage.byProvider.length === 0 ? (
+                <p className="text-xs text-gray-500">No provider usage recorded for the current month yet.</p>
+              ) : (
+                <div className="divide-y divide-gray-100 border border-gray-200 rounded-xl overflow-hidden">
+                  {aiUsage.byProvider.map((row) => (
+                    <div key={row.provider} className="p-3 flex items-center justify-between gap-4 text-xs bg-white">
+                      <div>
+                        <strong className="text-gray-900 capitalize">{row.provider}</strong>
+                        <span className="text-gray-500 ml-2">{row.calls} calls</span>
+                      </div>
+                      <div className="text-right font-mono text-gray-700">
+                        <span>{(row.promptTokens + row.completionTokens).toLocaleString()} tok</span>
+                        <span className="ml-3 font-semibold text-gray-900">${row.estimatedCostUsd.toFixed(4)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </Card>
         </div>

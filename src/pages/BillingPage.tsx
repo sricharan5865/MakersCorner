@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react"
 import { useAppState } from "../context/AppStateContext"
+import { getToken } from "../lib/authToken"
+import { fetchWithTimeout } from "../lib/apiClient"
 import {
   Check,
   CheckCircle2,
@@ -32,19 +34,20 @@ export interface BillingPlan {
 const subscriptionPlans: BillingPlan[] = [
   {
     id: "free",
-    name: "Free Trial",
+    name: "Free",
     monthlyPriceINR: 0,
     annualPriceINR: 0,
-    description: "Explore AI recruitment intelligence with sandbox data.",
-    jobLimit: "1 Active Requisition",
+    description: "Post free jobs and launch a branded career page at no cost.",
+    jobLimit: "2 Active Requisitions",
     resumeSearchCredits: "50 Candidate Views",
     agentAccess: "2 Core Agents (Job & Resume)",
     outreachChannels: "Email Only",
     features: [
-      "1 Active job post",
+      "2 Free active job posts",
+      "Free branded career page included",
+      "2 Team seats included",
       "50 Resume parse credits",
-      "Basic keyword search",
-      "Standard email support",
+      "Basic keyword search & email support",
     ],
   },
   {
@@ -113,7 +116,7 @@ const subscriptionPlans: BillingPlan[] = [
 ]
 
 export function BillingPage() {
-  const { jobsList } = useAppState()
+  const { jobsList } = useAppState("jobs")
   const [billingCycle, setBillingCycle] = useState<"monthly" | "annual">("annual")
   const [plans, setPlans] = useState(subscriptionPlans)
   const [bonusCredits, setBonusCredits] = useState(0)
@@ -128,50 +131,96 @@ export function BillingPage() {
   const [topUpModalOpen, setTopUpModalOpen] = useState(false)
   const [upgradePlanModal, setUpgradePlanModal] = useState<BillingPlan | null>(null)
   const [toast, setToast] = useState("")
+  const [billingError, setBillingError] = useState("")
 
   useEffect(() => {
     let active = true
-    fetch("/api/settings/billing", { credentials: "include" })
+    const token = getToken()
+    setBillingError("")
+    fetchWithTimeout("/api/settings/billing", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    })
       .then(async (res) => {
-        if (!res.ok) return
+        if (!res.ok) {
+          throw new Error(`Failed to load billing details (HTTP ${res.status}).`)
+        }
         const data = (await res.json()) as {
           billing?: {
             plan: string
+            status?: string
             seatsTotal: number
             seatsUsed: number
             creditsCap: number
             creditsUsed: number
+            brandedCareerPage?: boolean
+            activeJobsLimit?: number
+          }
+          planTiers?: {
+            FREE?: { seats: number; activeJobs: number; brandedCareerPage: boolean }
           }
         }
         if (active && data.billing) {
           setOrgBilling(data.billing)
           const p = data.billing.plan.toUpperCase()
-          const mappedId = p === "ENTERPRISE" ? "enterprise" : p === "SCALE" ? "professional" : "starter"
-          setPlans((prev) => prev.map((pl) => ({ ...pl, current: pl.id === mappedId })))
+          const isFreeTier = data.billing.status === "TRIAL" || p === "FREE"
+          const mappedId = isFreeTier
+            ? "free"
+            : p === "ENTERPRISE"
+              ? "enterprise"
+              : p === "SCALE"
+                ? "professional"
+                : "starter"
+          const freeTierMeta = data.planTiers?.FREE
+          setPlans((prev) =>
+            prev.map((pl) =>
+              pl.id === "free" && freeTierMeta
+                ? {
+                    ...pl,
+                    current: pl.id === mappedId,
+                    jobLimit: `${freeTierMeta.activeJobs} Active Requisitions`,
+                    features: [
+                      `${freeTierMeta.activeJobs} Free active job posts`,
+                      freeTierMeta.brandedCareerPage
+                        ? "Free branded career page included"
+                        : "Career page available on upgrade",
+                      `${freeTierMeta.seats} Team seats included`,
+                      "50 Resume parse credits",
+                      "Basic keyword search & email support",
+                    ],
+                  }
+                : { ...pl, current: pl.id === mappedId },
+            ),
+          )
         }
       })
-      .catch(() => undefined)
+      .catch((err: unknown) => {
+        if (!active) return
+        setBillingError(err instanceof Error ? err.message : "Failed to load billing details.")
+        setPlans((prev) => prev.map((pl) => ({ ...pl, current: false })))
+      })
     return () => {
       active = false
     }
   }, [])
 
-  const currentPlan = plans.find((p) => p.current) || plans[2]
+  const currentPlan = plans.find((p) => p.current) || null
+  const activePlanName = currentPlan ? currentPlan.name : billingError ? "Unavailable" : "Loading..."
 
   // Live usage telemetry
   const usage = {
     jobsUsed: jobsList.length,
-    jobsMax: currentPlan.id === "free" ? 1 : currentPlan.id === "starter" ? 5 : currentPlan.id === "professional" ? 20 : 100,
+    jobsMax: currentPlan?.id === "free" ? 2 : currentPlan?.id === "starter" ? 5 : currentPlan?.id === "professional" ? 20 : 100,
     resumesUnlocked: orgBilling?.creditsUsed ?? 0,
-    resumesMax: (orgBilling?.creditsCap ?? (currentPlan.id === "free" ? 50 : currentPlan.id === "starter" ? 500 : 2500)) + bonusCredits,
-    outreachSent: 0,
-    outreachMax: 500,
-    agentHours: 0,
-    agentMax: 100,
+    resumesMax: (orgBilling?.creditsCap ?? (currentPlan?.id === "free" ? 50 : currentPlan?.id === "starter" ? 500 : 2500)) + bonusCredits,
+    outreachSent: null as number | null,
+    outreachMax: null as number | null,
+    agentHours: null as number | null,
+    agentMax: null as number | null,
   }
 
   const downloadInvoiceFile = (invId: string, amount: string, period: string) => {
-    const text = `TAX INVOICE: ${invId}\nPlan: ${currentPlan.name}\nPeriod: ${period}\nTotal: ${amount}\n`
+    const text = `TAX INVOICE: ${invId}\nPlan: ${activePlanName}\nPeriod: ${period}\nTotal: ${amount}\n`
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" })
     const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
@@ -202,7 +251,9 @@ export function BillingPage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">SaaS Monetization & Licensing</span>
-            <Badge tone="green">Active: {currentPlan.name}</Badge>
+            <Badge tone={currentPlan ? "green" : billingError ? "red" : "neutral"}>
+              Active: {activePlanName}
+            </Badge>
             <Badge tone="blue">GST invoices on request</Badge>
           </div>
           <h1 className="text-2xl md:text-3xl font-extrabold text-gray-900 tracking-tight mt-1">
@@ -229,6 +280,12 @@ export function BillingPage() {
         </div>
       </div>
 
+      {billingError && (
+        <Card className="p-4 border border-rose-200 bg-rose-50 text-rose-800 text-xs font-medium">
+          {billingError} Showing unverified quota placeholders until billing sync succeeds.
+        </Card>
+      )}
+
       {/* Real-time Usage Telemetry Grid */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         <Card className="p-4 border-l-4 border-l-blue-600">
@@ -237,7 +294,7 @@ export function BillingPage() {
             <span className="text-blue-700 font-bold">{usage.jobsUsed}/{usage.jobsMax}</span>
           </div>
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
-            {usage.jobsMax - usage.jobsUsed} Available
+            {Math.max(0, usage.jobsMax - usage.jobsUsed)} Available
           </strong>
           <Progress value={usage.jobsMax > 0 ? Math.min(100, (usage.jobsUsed / usage.jobsMax) * 100) : 0} tone="blue" />
           <small className="text-xs text-gray-500 mt-1 block">
@@ -253,34 +310,60 @@ export function BillingPage() {
             <span className="text-purple-700 font-bold">{usage.resumesUnlocked}/{usage.resumesMax}</span>
           </div>
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
-            {usage.resumesMax - usage.resumesUnlocked} Remaining
+            {Math.max(0, usage.resumesMax - usage.resumesUnlocked)} Remaining
           </strong>
           <Progress value={usage.resumesMax > 0 ? Math.min(100, (usage.resumesUnlocked / usage.resumesMax) * 100) : 0} tone="purple" />
-          <small className="text-xs text-gray-500 mt-1 block">Refreshes in 18 days</small>
+          <small className="text-xs text-gray-500 mt-1 block">Cycle reset date not tracked</small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-emerald-600">
           <div className="flex justify-between items-center text-xs text-gray-500 font-semibold uppercase">
             <span>WhatsApp NVite Outreach</span>
-            <span className="text-emerald-700 font-bold">{usage.outreachSent}/{usage.outreachMax}</span>
+            <span className="text-emerald-700 font-bold">
+              {usage.outreachSent !== null && usage.outreachMax !== null
+                ? `${usage.outreachSent}/${usage.outreachMax}`
+                : "—"}
+            </span>
           </div>
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
-            {usage.outreachMax - usage.outreachSent} Credits
+            {usage.outreachSent !== null && usage.outreachMax !== null
+              ? `${usage.outreachMax - usage.outreachSent} Credits`
+              : "—"}
           </strong>
-          <Progress value={(usage.outreachSent / usage.outreachMax) * 100} tone="green" />
-          <small className="text-xs text-gray-500 mt-1 block">Outreach credits included in your plan</small>
+          <Progress
+            value={
+              usage.outreachSent !== null && usage.outreachMax
+                ? (usage.outreachSent / usage.outreachMax) * 100
+                : 0
+            }
+            tone="green"
+          />
+          <small className="text-xs text-gray-500 mt-1 block">Outreach usage metering not yet connected</small>
         </Card>
 
         <Card className="p-4 border-l-4 border-l-amber-500">
           <div className="flex justify-between items-center text-xs text-gray-500 font-semibold uppercase">
             <span>AI Autonomous Engine</span>
-            <span className="text-amber-700 font-bold">{usage.agentHours}h / 100h</span>
+            <span className="text-amber-700 font-bold">
+              {usage.agentHours !== null && usage.agentMax !== null
+                ? `${usage.agentHours}h / ${usage.agentMax}h`
+                : "—"}
+            </span>
           </div>
           <strong className="text-2xl font-extrabold text-gray-900 mt-1.5 block">
-            {Math.max(0, usage.agentMax - usage.agentHours)} hrs left
+            {usage.agentHours !== null && usage.agentMax !== null
+              ? `${Math.max(0, usage.agentMax - usage.agentHours)} hrs left`
+              : "—"}
           </strong>
-          <Progress value={(usage.agentHours / usage.agentMax) * 100} tone="blue" />
-          <small className="text-xs text-gray-500 mt-1 block">{currentPlan.agentAccess}</small>
+          <Progress
+            value={
+              usage.agentHours !== null && usage.agentMax
+                ? (usage.agentHours / usage.agentMax) * 100
+                : 0
+            }
+            tone="blue"
+          />
+          <small className="text-xs text-gray-500 mt-1 block">{currentPlan?.agentAccess ?? "Plan details unavailable"}</small>
         </Card>
       </div>
 
@@ -358,8 +441,8 @@ export function BillingPage() {
                     <span className="font-bold text-gray-800 text-[11px] uppercase tracking-wider block mb-1">
                       Included Capabilities:
                     </span>
-                    {p.features.map((f, idx) => (
-                      <div key={idx} className="flex items-start gap-1.5">
+                    {p.features.map((f) => (
+                      <div key={f} className="flex items-start gap-1.5">
                         <Check size={13} className="text-emerald-600 flex-shrink-0 mt-0.5" />
                         <span className="leading-snug">{f}</span>
                       </div>
@@ -463,44 +546,49 @@ export function BillingPage() {
           footer={
             <>
               <Button variant="secondary" onClick={() => setTopUpModalOpen(false)}>
-                Cancel
+                Close
               </Button>
               <Button
-                onClick={() => {
-                  const add = selectedTopUp === "5000" ? 2500 : 1000
-                  setBonusCredits((c) => c + add)
-                  setTopUpModalOpen(false)
-                  setToast(`Preview only: added ${add.toLocaleString()} credits locally (no UPI payment was processed).`)
-                }}
+                disabled
+                title="Billing gateway not connected"
               >
-                {selectedTopUp === "5000" ? "Pay ₹7,499 + GST via UPI" : "Pay ₹4,999 + GST via UPI"}
+                Billing gateway not connected
               </Button>
             </>
           }
         >
           <div className="space-y-4 text-xs text-gray-700">
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 font-medium">
+              Billing gateway not connected. Self-serve UPI credit top-ups are currently disabled; contact your platform administrator to adjust credits.
+            </div>
             <p>Select credit booster pack to immediately increase monthly search or autonomous messaging quotas:</p>
 
-            <div className="grid grid-cols-2 gap-3">
-              <div
+            <div className="grid grid-cols-2 gap-3" role="radiogroup" aria-label="Credit booster pack">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedTopUp === "1000"}
                 onClick={() => setSelectedTopUp("1000")}
-                className={`p-3 rounded-xl cursor-pointer ${selectedTopUp === "1000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200"}`}
+                className={`p-3 rounded-xl text-left cursor-pointer ${selectedTopUp === "1000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200"}`}
               >
                 <Badge tone="blue">Popular</Badge>
                 <strong className="block text-sm font-bold text-blue-900 mt-1">1,000 Resume Unlocks</strong>
                 <span className="text-xs text-blue-700 font-semibold block mt-0.5">₹4,999 (+18% GST)</span>
                 <small className="text-[10px] text-gray-500 mt-1 block">Valid for 90 days</small>
-              </div>
+              </button>
 
-              <div
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedTopUp === "5000"}
                 onClick={() => setSelectedTopUp("5000")}
-                className={`p-3 rounded-xl cursor-pointer ${selectedTopUp === "5000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200 hover:border-blue-400"}`}
+                className={`p-3 rounded-xl text-left cursor-pointer ${selectedTopUp === "5000" ? "bg-blue-50/70 border-2 border-blue-600" : "bg-white border border-gray-200 hover:border-blue-400"}`}
               >
                 <Badge tone="purple">WhatsApp Pack</Badge>
                 <strong className="block text-sm font-bold text-gray-900 mt-1">2,500 WhatsApp NVites</strong>
                 <span className="text-xs text-gray-700 font-semibold block mt-0.5">₹7,499 (+18% GST)</span>
                 <small className="text-[10px] text-gray-500 mt-1 block">Includes delivery receipts</small>
-              </div>
+              </button>
             </div>
 
             <div className="p-3 bg-gray-50 border border-gray-200 rounded-xl flex items-center justify-between">
@@ -524,24 +612,23 @@ export function BillingPage() {
           footer={
             <>
               <Button variant="secondary" onClick={() => setUpgradePlanModal(null)}>
-                Cancel
+                Close
               </Button>
               <Button
-                onClick={() => {
-                  const target = upgradePlanModal
-                  setPlans((prev) => prev.map((item) => ({ ...item, current: item.id === target.id })))
-                  setUpgradePlanModal(null)
-                  setToast(`Preview only: selected ${target.name} locally. Live plan changes require platform admin billing update.`)
-                }}
+                disabled
+                title="Billing gateway not connected"
               >
-                Confirm Plan Change
+                Billing gateway not connected
               </Button>
             </>
           }
         >
           <div className="space-y-3 text-xs text-gray-700">
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 font-medium">
+              Billing gateway not connected. Self-serve plan changes are currently disabled; live plan updates require a platform administrator.
+            </div>
             <p>
-              Upgrading from <strong>Professional Scale</strong> to <strong>{upgradePlanModal.name}</strong> will pro-rate the balance of your current billing period.
+              Upgrading from <strong>{activePlanName}</strong> to <strong>{upgradePlanModal.name}</strong> will pro-rate the balance of your current billing period.
             </p>
             <div className="p-3 bg-gray-50 rounded-xl border border-gray-200 space-y-1">
               <div className="flex justify-between">

@@ -1,11 +1,13 @@
 import {
   createContext,
   useContext,
+  useCallback,
   useEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react"
+import { notifyPortalChange, usePortalResource } from "./portalResources"
 import { useAuth } from "./AuthContext"
 
 export interface InterviewEvent {
@@ -74,7 +76,9 @@ export interface InterviewFeedback {
     communication: number
     cultureFit: number
   }
-  recommendation: "Strong Hire" | "Hire" | "Hold" | "No Hire" | "Pending"
+  recommendation: "Strong Hire" | "Hire" | "Hold" | "No Hire" | "Abstain" | "Pending"
+  abstainReason?: string
+  panelSeat?: string
   strengths: string
   concerns: string
   summary: string
@@ -84,6 +88,7 @@ export interface InterviewFeedback {
 
 const STORAGE_KEY = "tn-interview-calendar-v1"
 import { getToken as getAuthToken } from "../lib/authToken"
+import { fetchWithTimeout } from "../lib/apiClient"
 
 interface ApiResult<T> {
   data: T | null
@@ -96,7 +101,7 @@ async function apiRequest<T>(
 ): Promise<ApiResult<T>> {
   const token = getAuthToken()
   try {
-    const res = await fetch(path, {
+    const res = await fetchWithTimeout(path, {
       ...options,
       credentials: "include",
       headers: {
@@ -140,6 +145,7 @@ function mapApiRecommendation(rec?: string | null): InterviewFeedback["recommend
   if (r === "HIRE") return "Hire"
   if (r === "HOLD") return "Hold"
   if (r === "NO_HIRE") return "No Hire"
+  if (r === "ABSTAIN") return "Abstain"
   // A missing verdict used to be displayed as "Hire" (#95).
   return "Pending"
 }
@@ -262,7 +268,7 @@ function toInterviewEvent(item: ApiInterview): InterviewEvent {
 
 function toAvailability(item: ApiAvailability): InterviewerAvailability {
   const now = new Date()
-  const [y, m, d] = item.date.split("-").map(Number)
+  const [y, m, d] = item.date.slice(0, 10).split("-").map(Number)
   return {
     id: item.id,
     organizationId: item.organizationId,
@@ -335,8 +341,8 @@ export function minutesToTime(mins: number): string {
 export function format12h(hhmm: string): string {
   const [hRaw, mRaw] = hhmm.split(":").map(Number)
   // `?? 10` does not catch NaN from an empty string, which produced
-  // "NaN:NaN" (#94).
-  const h = Number.isFinite(hRaw) ? hRaw : 10
+  // "NaN:NaN" (#94). Wrap hours with % 24 so 24:30 renders as 12:30 AM.
+  const h = Number.isFinite(hRaw) ? ((hRaw % 24) + 24) % 24 : 10
   const m = Number.isFinite(mRaw) ? mRaw : 0
   const suffix = h >= 12 ? "PM" : "AM"
   const h12 = h % 12 === 0 ? 12 : h % 12
@@ -377,6 +383,7 @@ const initialAvailabilities: InterviewerAvailability[] = []
 const initialFeedbacks: InterviewFeedback[] = []
 
 interface InterviewCalendarContextValue {
+  subscribe: () => () => void
   events: InterviewEvent[]
   availabilities: InterviewerAvailability[]
   feedbacks: InterviewFeedback[]
@@ -408,115 +415,80 @@ interface InterviewCalendarContextValue {
 
 const InterviewCalendarContext = createContext<InterviewCalendarContextValue | null>(null)
 
-function readValidatedArray<T>(key: string): T[] {
+function clearLegacyCalendarCache() {
   try {
-    const raw = localStorage.getItem(key)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? (parsed as T[]) : []
+    for (const key of Object.keys(localStorage)) {
+      if (key === STORAGE_KEY || key.startsWith(`${STORAGE_KEY}-`)) {
+        localStorage.removeItem(key)
+      }
+    }
   } catch {
-    return []
+    // Ignore storage errors
   }
 }
 
 export function InterviewCalendarProvider({ children }: { children: ReactNode }) {
-  const { user, token } = useAuth()
-  const prevUserIdRef = useRef<string | null | undefined>(user?.id)
-  const [feedRevision, setFeedRevision] = useState(0)
-  useEffect(() => {
-    const refresh = () => setFeedRevision(value => value + 1)
-    window.addEventListener("portal-data-changed", refresh)
-    return () => window.removeEventListener("portal-data-changed", refresh)
+  const { user } = useAuth()
+  const [subscribers, setSubscribers] = useState(0)
+  const subscribe = useCallback(() => {
+    setSubscribers(n => n + 1)
+    return () => setSubscribers(n => n - 1)
   }, [])
-  const scopePrefix = user?.id ? `${STORAGE_KEY}-${user.id}` : null
-  // Guards the write effects below: on a user switch they run once with the
-  // new storage key and the previous user's arrays, which used to overwrite
-  // the new user's cache with someone else's interviews (#89).
-  const hydratedScopeRef = useRef<string | null>(scopePrefix)
+  const userId = user?.id ?? null
+  const prevUserIdRef = useRef<string | null>(userId)
 
-  const [events, setEvents] = useState<InterviewEvent[]>(() =>
-    scopePrefix ? readValidatedArray<InterviewEvent>(`${scopePrefix}-events`) : initialEvents,
-  )
+  const [events, setEvents] = useState<InterviewEvent[]>(initialEvents)
+  const eventsRef = useRef(events)
+  eventsRef.current = events
+  const statusSeqRef = useRef<Map<string, number>>(new Map())
+  const tempIdSeqRef = useRef(0)
+  const nextTempId = (prefix: string) => {
+    tempIdSeqRef.current += 1
+    return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? `${prefix}-${crypto.randomUUID()}`
+      : `${prefix}-${Date.now()}-${tempIdSeqRef.current}`
+  }
 
-  const [availabilities, setAvailabilities] = useState<InterviewerAvailability[]>(() =>
-    scopePrefix ? readValidatedArray<InterviewerAvailability>(`${scopePrefix}-avails`) : initialAvailabilities,
-  )
+  const [availabilities, setAvailabilities] = useState<InterviewerAvailability[]>(initialAvailabilities)
 
-  const [feedbacks, setFeedbacks] = useState<InterviewFeedback[]>(() =>
-    scopePrefix ? readValidatedArray<InterviewFeedback>(`${scopePrefix}-feedbacks`) : initialFeedbacks,
-  )
-
-  useEffect(() => {
-    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
-    try {
-      localStorage.setItem(`${scopePrefix}-events`, JSON.stringify(events))
-    } catch { /* ignore */ }
-  }, [events, scopePrefix])
+  const [feedbacks, setFeedbacks] = useState<InterviewFeedback[]>(initialFeedbacks)
 
   useEffect(() => {
-    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
-    try {
-      localStorage.setItem(`${scopePrefix}-avails`, JSON.stringify(availabilities))
-    } catch { /* ignore */ }
-  }, [availabilities, scopePrefix])
+    clearLegacyCalendarCache()
+  }, [])
 
   useEffect(() => {
-    if (!scopePrefix || hydratedScopeRef.current !== scopePrefix) return
-    try {
-      localStorage.setItem(`${scopePrefix}-feedbacks`, JSON.stringify(feedbacks))
-    } catch { /* ignore */ }
-  }, [feedbacks, scopePrefix])
-
-  useEffect(() => {
-    let active = true
-    const switchedUser = prevUserIdRef.current !== user?.id
-    prevUserIdRef.current = user?.id
-
-    if (switchedUser) {
-      hydratedScopeRef.current = scopePrefix
-      if (scopePrefix) {
-        setEvents(readValidatedArray<InterviewEvent>(`${scopePrefix}-events`))
-        setAvailabilities(readValidatedArray<InterviewerAvailability>(`${scopePrefix}-avails`))
-        setFeedbacks(readValidatedArray<InterviewFeedback>(`${scopePrefix}-feedbacks`))
-      } else {
-        setEvents(initialEvents)
-        setAvailabilities(initialAvailabilities)
-        setFeedbacks(initialFeedbacks)
-      }
+    if (prevUserIdRef.current !== userId) {
+      prevUserIdRef.current = userId
+      setEvents(initialEvents)
+      setAvailabilities(initialAvailabilities)
+      setFeedbacks(initialFeedbacks)
+      clearLegacyCalendarCache()
     }
+  }, [userId])
 
-    if (!user) {
-      return () => {
-        active = false
-      }
+  usePortalResource("calendar", !!user && subscribers > 0, async signal => {
+    const res = await apiRequest<{
+      interviews?: ApiInterview[]
+      availabilities?: ApiAvailability[]
+      feedbacks?: ApiFeedback[]
+    }>("/api/interviews", { signal })
+    if (signal.aborted || !res.data) return false
+    const data = res.data
+    if (Array.isArray(data.interviews)) {
+      setEvents(data.interviews.map(toInterviewEvent))
     }
-
-    void (async () => {
-      const res = await apiRequest<{
-        interviews?: ApiInterview[]
-        availabilities?: ApiAvailability[]
-        feedbacks?: ApiFeedback[]
-      }>("/api/interviews")
-      if (!active || !res.data) return
-      const data = res.data
-      if (Array.isArray(data.interviews)) {
-        setEvents(data.interviews.map(toInterviewEvent))
-      }
-      if (Array.isArray(data.availabilities)) {
-        setAvailabilities(data.availabilities.map(toAvailability))
-      }
-      if (Array.isArray(data.feedbacks)) {
-        setFeedbacks(data.feedbacks.map(toFeedback))
-      }
-    })()
-    return () => {
-      active = false
+    if (Array.isArray(data.availabilities)) {
+      setAvailabilities(data.availabilities.map(toAvailability))
     }
-    // scopePrefix was missing from the deps, leaving a stale storage scope (#90).
-  }, [user?.id, token, scopePrefix, feedRevision])
+    if (Array.isArray(data.feedbacks)) {
+      setFeedbacks(data.feedbacks.map(toFeedback))
+    }
+    return true
+  })
 
   const scheduleInterview: InterviewCalendarContextValue["scheduleInterview"] = (payload, onSettled) => {
-    const tempId = `int-${Date.now()}`
+    const tempId = nextTempId("int")
     const tz = getLocalTzShort()
     const created: InterviewEvent = {
       ...payload,
@@ -586,7 +558,9 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
     status,
     reschedulePatch,
   ) => {
-    const target = events.find((e) => e.id === id)
+    const target = eventsRef.current.find((e) => e.id === id)
+    const seq = (statusSeqRef.current.get(id) ?? 0) + 1
+    statusSeqRef.current.set(id, seq)
     // Optimistically free locally without racing a GET ahead of the PATCH below.
     if (status === "Cancelled" && target?.slotId) {
       releaseSlot(target.slotId, false)
@@ -622,8 +596,10 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
         ...(reschedulePatch?.notes !== undefined ? { notes: reschedulePatch.notes } : {}),
       }),
     }).then((res) => {
-      if (res.error && target) {
+      if (res.error && target && statusSeqRef.current.get(id) === seq) {
         setEvents((prev) => prev.map((e) => (e.id === id ? target : e)))
+      } else if (!res.error) {
+        notifyPortalChange("INTERVIEW")
       }
       if (status === "Cancelled" && target?.slotId) {
         void apiRequest<{ availabilities?: ApiAvailability[] }>("/api/interviews").then((sync) => {
@@ -636,7 +612,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
   }
 
   const publishAvailability: InterviewCalendarContextValue["publishAvailability"] = (payload, onSettled) => {
-    const tempId = `avail-${Date.now()}`
+    const tempId = nextTempId("avail")
     const slots = sliceTimeWindow(
       tempId,
       payload.windowStart,
@@ -710,7 +686,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
   }
 
   const submitFeedback: InterviewCalendarContextValue["submitFeedback"] = (payload, onSettled) => {
-    const tempId = `fb-${Date.now()}`
+    const tempId = nextTempId("fb")
     const created: InterviewFeedback = {
       ...payload,
       id: tempId,
@@ -743,6 +719,8 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
             payload.recommendation === "Pending"
               ? undefined
               : payload.recommendation,
+          ...(payload.abstainReason ? { abstainReason: payload.abstainReason } : {}),
+          ...(payload.panelSeat ? { panelSeat: payload.panelSeat } : {}),
           strengths: payload.strengths,
           concerns: payload.concerns,
           summary: payload.summary,
@@ -773,6 +751,7 @@ export function InterviewCalendarProvider({ children }: { children: ReactNode })
   return (
     <InterviewCalendarContext.Provider
       value={{
+        subscribe,
         events,
         availabilities,
         feedbacks,
@@ -794,5 +773,6 @@ export function useInterviewCalendar() {
   if (!ctx) {
     throw new Error("useInterviewCalendar must be used inside InterviewCalendarProvider")
   }
+  useEffect(() => ctx.subscribe(), [ctx.subscribe])
   return ctx
 }

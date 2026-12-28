@@ -12,10 +12,20 @@ export default defineConfig({
     trace: "on-first-retry",
     screenshot: "only-on-failure",
   },
+  webServer: process.env.MC_TEST_SCHEMA ? undefined : {
+    command: "pnpm run dev",
+    url: process.env.E2E_BASE_URL || "http://localhost:8443",
+    reuseExistingServer: !process.env.CI,
+    timeout: 120_000,
+  },
   projects: [
     {
       name: "chromium",
       use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "firefox",
+      use: { ...devices["Desktop Firefox"] },
     },
   ],
 })

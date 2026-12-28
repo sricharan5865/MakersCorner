@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react"
 import { Button, Input } from "./ui"
+import { fetchWithTimeout } from "../lib/apiClient"
 import { getToken } from "../lib/authToken"
 
 type Field = "interest" | "noticePeriodDays" | "expectedCtc"
@@ -23,6 +24,7 @@ export function ApplicationCheckIn({ applicationId, mode }: { applicationId: str
   const [loading, setLoading] = useState(true)
   const [loaded, setLoaded] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [submittingResponse, setSubmittingResponse] = useState(false)
   const [error, setError] = useState("")
   const [requested, setRequested] = useState<Field[]>(["interest"])
   const [message, setMessage] = useState("")
@@ -36,11 +38,11 @@ export function ApplicationCheckIn({ applicationId, mode }: { applicationId: str
     setLoading(true); setLoaded(false); setCheckIn(null); setError("")
     setRequested(["interest"]); setMessage(""); setInterest(""); setNotice(""); setSalary(""); setReviewNote("")
     const token = getToken()
-    void fetch(`/api/application-check-ins/${encodeURIComponent(applicationId)}`, {
+    void fetchWithTimeout(`/api/application-check-ins/${encodeURIComponent(applicationId)}`, {
       credentials: "include", signal: controller.signal,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     }).then(async (res) => {
-      const data = await res.json() as { checkIn?: CheckIn | null; error?: string }
+      const data = (await res.json().catch(() => ({}))) as { checkIn?: CheckIn | null; error?: string }
       if (!res.ok) throw new Error(data.error || "Unable to load check-in.")
       if (controller.signal.aborted) return
       setCheckIn(data.checkIn || null)
@@ -57,19 +59,23 @@ export function ApplicationCheckIn({ applicationId, mode }: { applicationId: str
 
   async function save(action: "request" | "response" | "review", body: object) {
     setBusy(true); setError("")
+    if (action === "response") setSubmittingResponse(true)
     try {
       const token = getToken()
-      const res = await fetch(`/api/application-check-ins/${encodeURIComponent(applicationId)}/${action}`, {
+      const res = await fetchWithTimeout(`/api/application-check-ins/${encodeURIComponent(applicationId)}/${action}`, {
         method: action === "request" ? "POST" : "PUT", credentials: "include",
         headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify(body),
       })
-      const data = await res.json() as { checkIn?: CheckIn; error?: string }
+      const data = (await res.json().catch(() => ({}))) as { checkIn?: CheckIn; error?: string }
       if (!res.ok || !data.checkIn) throw new Error(data.error || "Unable to save check-in.")
       setCheckIn(data.checkIn)
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to save check-in.")
-    } finally { setBusy(false) }
+    } finally {
+      setBusy(false)
+      if (action === "response") setSubmittingResponse(false)
+    }
   }
 
   function respond(event: FormEvent) {
@@ -113,12 +119,23 @@ export function ApplicationCheckIn({ applicationId, mode }: { applicationId: str
         {checkIn.requestedFields.includes("expectedCtc") && <label className="block text-sm">Expected compensation and currency
           <Input required maxLength={100} placeholder="e.g. INR 18 LPA" value={salary} onChange={(e) => setSalary(e.target.value)} />
         </label>}
-        <Button type="submit" disabled={busy}>{checkIn.respondedAt ? "Update response" : "Submit response"}</Button>
+        <Button type="submit" disabled={busy}>{submittingResponse ? "Sending…" : checkIn.respondedAt ? "Update response" : "Submit response"}</Button>
       </form>}
+      {submittingResponse && mode === "candidate" && (
+        <p role="status" className="text-xs text-[var(--muted)]">
+          Sent — waiting for server receipt confirmation…
+        </p>
+      )}
+      {!submittingResponse && checkIn.respondedAt && (
+        <p role="status" className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5">
+          Received by server · {new Date(checkIn.respondedAt).toLocaleString()}
+          {checkIn.reviewedAt ? ` · Reviewed by recruiter ${new Date(checkIn.reviewedAt).toLocaleString()}` : " · Pending recruiter review"}
+        </p>
+      )}
       {mode === "employer" && !checkIn.respondedAt && <p className="text-sm">Awaiting candidate response.</p>}
       {checkIn.respondedAt && (mode === "employer" || checkIn.reviewedAt) && <dl className="space-y-1 text-sm">
         {fields.filter((field) => checkIn.requestedFields.includes(field.id)).map(({ id, label }) =>
-          <div key={id}><dt className="inline font-medium">{label} · </dt><dd className="inline">{String(checkIn.responseJson[id] ?? "—")}</dd></div>)}
+          <div key={id}><dt className="inline font-medium">{label} · </dt><dd className="inline">{String(checkIn.responseJson?.[id] ?? "—")}</dd></div>)}
       </dl>}
       {mode === "employer" && checkIn.respondedAt && !checkIn.reviewedAt && <form className="space-y-2" onSubmit={(e) => {
         e.preventDefault(); void save("review", { reviewNote })

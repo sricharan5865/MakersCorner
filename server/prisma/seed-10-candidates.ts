@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import bcrypt from "bcryptjs";
 import { PrismaClient } from "@prisma/client";
+import { generateAtsCvDocxBuffer } from "../src/services/atsCvDocxGenerator";
 
 const prisma = new PrismaClient();
 const uploadsDir = path.resolve(process.cwd(), "uploads");
@@ -255,6 +256,14 @@ const candidates: SeedCandidate[] = [
 ];
 
 async function run() {
+  if (
+    process.env.NODE_ENV === "production" &&
+    process.env.ALLOW_PROD_SEED !== "true"
+  ) {
+    throw new Error(
+      "Refusing to run seed-10-candidates in production without ALLOW_PROD_SEED=true",
+    );
+  }
   const passwordHash = await bcrypt.hash("Candidate@2026!", 10);
   let createdCount = 0;
 
@@ -276,10 +285,24 @@ async function run() {
       c.certifications.length ? `CERTIFICATIONS\n${c.certifications.join(", ")}` : "",
     ].filter(Boolean).join("\n");
 
-    const fileName = `${c.fullName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-resume.txt`;
+    const fileName = `${c.fullName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-resume.docx`;
     const filePath = path.join(uploadsDir, fileName);
-    fs.writeFileSync(filePath, resumeText, "utf8");
-    const sizeKb = Math.max(1, Math.round(Buffer.byteLength(resumeText, "utf8") / 1024));
+    const docxBuffer = await generateAtsCvDocxBuffer({
+      fullName: c.fullName,
+      headline: c.headline,
+      email: c.email,
+      phone: c.phone,
+      city: c.city,
+      summary: c.summary,
+      skills: c.skills,
+      experience: c.experience,
+      certifications: c.certifications,
+      education: [],
+      projects: [],
+      targetRole: c.targetRole,
+    });
+    fs.writeFileSync(filePath, docxBuffer);
+    const sizeKb = Math.max(1, Math.round(docxBuffer.byteLength / 1024));
 
     const user = await prisma.user.upsert({
       where: { email: c.email },
@@ -311,7 +334,7 @@ async function run() {
         certifications: c.certifications,
         resumeText,
         privacyJson: {
-          visibilityMode: "PUBLIC",
+          visibilityMode: "active",
           allowRecruiterDirectView: true,
           allowAiMatching: true,
           allowTalentPoolRediscovery: true,
@@ -334,7 +357,7 @@ async function run() {
         certifications: c.certifications,
         resumeText,
         privacyJson: {
-          visibilityMode: "PUBLIC",
+          visibilityMode: "active",
           allowRecruiterDirectView: true,
           allowAiMatching: true,
           allowTalentPoolRediscovery: true,

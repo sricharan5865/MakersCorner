@@ -12,8 +12,11 @@ export function ApplicationAnswers({ applicationId }: { applicationId: string })
       credentials: "include", signal: controller.signal,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     }).then(async (res) => {
-      if (!res.ok) throw new Error("Unable to load application answers.")
-      const data = await res.json() as { applications?: Array<{ formAnswersJson?: Record<string, unknown> }> }
+      const data = (await res.json().catch(() => ({}))) as {
+        applications?: Array<{ formAnswersJson?: Record<string, unknown> }>
+        error?: string
+      }
+      if (!res.ok) throw new Error(data?.error || "Unable to load application answers.")
       if (!controller.signal.aborted) setAnswers(data.applications?.[0]?.formAnswersJson || {})
     }).catch((err: unknown) => {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Unable to load application answers.")
@@ -29,11 +32,11 @@ export function ApplicationAnswers({ applicationId }: { applicationId: string })
     <h3 className="font-semibold">Application answers</h3>
     {error ? <p role="alert">{error}</p> : !answers ? <p>Loading answers…</p> :
       !screening.length && !other.length ? <p className="text-sm text-[var(--muted)]">No additional answers recorded.</p> : <>
-        {screening.map((item, index) => <div key={index} className="text-sm">
+        {screening.map((item) => <div key={`${item.question}::${item.answer}`} className="text-sm">
           <strong>{item.question}</strong><p className="whitespace-pre-wrap">{item.answer}</p>
         </div>)}
         {other.map(([key, value]) => <div key={key} className="text-sm">
-          <strong>{key.replace(/_/g, " ")}</strong><p>{typeof value === "object" ? JSON.stringify(value) : String(value)}</p>
+          <strong>{key.replace(/_/g, " ")}</strong><p>{value == null ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value)}</p>
         </div>)}
       </>}
   </section>

@@ -7,13 +7,16 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# NOTE (I-007): Frontend uses pnpm (pnpm-lock.yaml) while server/ uses npm (server/package-lock.json).
+# Unifying the package manager/lockfiles is intentionally deferred to avoid breaking existing builds.
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  verify:
-    name: Typecheck & Build
+  frontend:
+    name: Frontend typecheck and build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,6 +36,9 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Security audit (frontend)
+        run: pnpm audit --audit-level=high
+
       - name: Frontend typecheck
         run: pnpm exec tsc --noEmit
 
@@ -41,25 +47,90 @@ jobs:
           VITE_BASE_PATH: /
         run: pnpm run build
 
-      - name: Install backend dependencies
+  backend:
+    name: Backend build and tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
         working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: Security audit (backend)
+        run: npm audit --audit-level=high
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Backend production build and typecheck
+        run: npm run build
+
+      - name: Backend tests
+        run: npm test
+
+  db-migrate-check:
+    name: Verify Prisma migrations and DB tests on fresh Postgres
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: makerscorner_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install backend dependencies
         run: npm ci
 
       - name: Generate Prisma Client
-        working-directory: server
         run: npx prisma generate
 
-      - name: Backend typecheck
-        working-directory: server
-        run: npm run typecheck
+      - name: Apply Prisma migrations to fresh database
+        env:
+          DATABASE_URL: postgresql://postgres:ci_test_password@localhost:5432/makerscorner_test?schema=public
+        run: npx prisma migrate deploy
 
-      - name: Backend production build
-        working-directory: server
-        run: npm run build
+      - name: Run DB-dependent server tests (workflow and search parity)
+        env:
+          DATABASE_URL: postgresql://postgres:ci_test_password@localhost:5432/makerscorner_test?schema=public
+          RUN_WORKFLOW_DB_TESTS: "1"
+        run: npx tsx --test src/__tests__/candidateWorkflowsDb.test.ts src/__tests__/searchParity.test.ts
+
+  # NOTE (I-006): Playwright E2E gate (`npx playwright test`) is documented here as a planned
+  # follow-up job once CI provisions seeded test data, backend env secrets, and browser caches
+  # (chromium + firefox per playwright.config.ts).
 
   deploy:
     name: Build Docker & Deploy to Azure
-    needs: verify
+    needs: [frontend, backend, db-migrate-check]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -112,4 +183,4 @@ jobs:
         with:
           containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME || 'makerscorner-app' }}
           resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-makerscorner-prod' }}
-          imageToDeploy: ghcr.io/sricharan5865/makerscorner:${{ github.sha }}
+          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}

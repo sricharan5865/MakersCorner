@@ -15,16 +15,43 @@ const PLACEMENT_ROLES = [
 function parseCtcToLakhs(raw?: string | null): number | null {
   if (!raw) return null;
   const cleaned = raw.replace(/,/g, "").trim();
-  const match = cleaned.match(/(\d+(?:\.\d+)?)\s*(lpa|lac|lakh|l|cr|crore|k)?/i);
-  if (!match) return null;
-  const value = Number.parseFloat(match[1]);
-  if (!Number.isFinite(value) || value <= 0) return null;
-  const unit = (match[2] || "").toLowerCase();
-  if (unit === "cr" || unit === "crore") return value * 100;
-  if (unit === "k") return value / 100;
-  if (unit.startsWith("l")) return value;
-  // Bare numbers >= 10000 are treated as annual INR rupees
-  return value >= 10000 ? value / 100000 : value;
+  // Do not treat non-INR salaries (USD/EUR/GBP) as Indian Lakhs.
+  if (/[$€£]|\b(?:usd|eur|gbp)\b/i.test(cleaned)) return null;
+  const matches = Array.from(
+    cleaned.matchAll(/(\d+(?:\.\d+)?)\s*(lpa|lac|lakh|lakhs|l|cr|crore|crores|k)?/gi),
+  ).filter((m) => Number.isFinite(Number.parseFloat(m[1])) && Number.parseFloat(m[1]) > 0);
+  if (matches.length === 0) return null;
+  const hasCr = matches.some((m) => /^cr/i.test(m[2] || ""));
+  const hasL = matches.some((m) => /^l/i.test(m[2] || ""));
+  const hasK = matches.some((m) => /^k/i.test(m[2] || ""));
+  const toLakhs = (valStr: string, unitRaw?: string): number | null => {
+    const value = Number.parseFloat(valStr);
+    const unit = (unitRaw || "").toLowerCase();
+    if (unit.startsWith("cr") || (!unit && hasCr)) return value * 100;
+    if (unit === "k" || (!unit && hasK)) return value / 100;
+    if (unit.startsWith("l") || (!unit && hasL)) return value;
+    if (value >= 100000) return value / 100000;
+    if (value < 500) return value;
+    return null;
+  };
+  const first = toLakhs(matches[0][1], matches[0][2]);
+  if (first === null) return null;
+  // If string looks like a breakdown ("24 LPA (20 fixed + 4 variable)"), take the leading total.
+  if (/\b(?:fixed|variable|bonus|esop|base|stock)\b/i.test(cleaned)) {
+    return first;
+  }
+  // Only average explicit ranges ("18-24 LPA", "18 to 24 LPA", "₹18L - ₹24L").
+  if (
+    matches.length >= 2 &&
+    /^\s*(?:-|–|—|to)\s*(?:₹|rs\.?|inr)?\s*/i.test(
+      cleaned.slice((matches[0].index ?? 0) + matches[0][0].length),
+    )
+  ) {
+    const second = toLakhs(matches[1][1], matches[1][2]);
+    if (second === null) return null;
+    return (first + second) / 2;
+  }
+  return first;
 }
 
 interface PlacementRecord {
@@ -52,6 +79,8 @@ async function buildPlacementData(req: Request) {
   const user = req.user!;
   const isSuperAdmin = user.role === "SUPER_ADMIN";
   const orgId = user.organizationId;
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+  const limit = Math.min(200, Math.max(1, Number.parseInt(String(req.query.limit ?? "100"), 10) || 100));
 
   const appWhere = isSuperAdmin
     ? { stage: { in: ["Hired", "Joined"] } }
@@ -78,18 +107,24 @@ async function buildPlacementData(req: Request) {
           select: {
             id: true,
             currentCtc: true,
-            expectedCtc: true,
             city: true,
             user: { select: { fullName: true, email: true } },
           },
         },
         offers: {
           where: { status: "Accepted" },
-          orderBy: { updatedAt: "desc" },
+          orderBy: [{ acceptedAt: "desc" }, { createdAt: "desc" }],
           take: 1,
+        },
+        statusHistory: {
+          where: { toStage: { in: ["Hired", "Joined"] } },
+          orderBy: { createdAt: "asc" },
+          take: 1,
+          select: { createdAt: true },
         },
       },
       orderBy: { updatedAt: "desc" },
+      take: 500,
     }),
     prisma.offer.findMany({
       where: offerWhere,
@@ -107,14 +142,14 @@ async function buildPlacementData(req: Request) {
           select: {
             id: true,
             currentCtc: true,
-            expectedCtc: true,
             city: true,
             user: { select: { fullName: true, email: true } },
           },
         },
         organization: { select: { id: true, name: true } },
       },
-      orderBy: { updatedAt: "desc" },
+      orderBy: [{ acceptedAt: "desc" }, { createdAt: "desc" }],
+      take: 500,
     }),
   ]);
 
@@ -128,18 +163,19 @@ async function buildPlacementData(req: Request) {
     if (offer) seenOfferIds.add(offer.id);
 
     const currentLakhs = parseCtcToLakhs(app.candidate.currentCtc);
-    const offeredRaw = offer?.compensation || app.candidate.expectedCtc || "";
+    const offeredRaw = offer?.compensation || "";
     const offeredLakhs = parseCtcToLakhs(offeredRaw);
     const ctcHikePct =
       currentLakhs && offeredLakhs && currentLakhs > 0
         ? Math.round(((offeredLakhs - currentLakhs) / currentLakhs) * 1000) / 10
         : null;
 
+    const placedDate = app.statusHistory[0]?.createdAt ?? app.updatedAt;
     const tthDays =
       Math.round(
         Math.max(
           0,
-          (app.updatedAt.getTime() - app.createdAt.getTime()) / 86_400_000,
+          (placedDate.getTime() - app.createdAt.getTime()) / 86_400_000,
         ) * 10,
       ) / 10;
 
@@ -161,7 +197,7 @@ async function buildPlacementData(req: Request) {
       ctcHikePct,
       joiningDate: offer?.joiningDate || "",
       timeToHireDays: tthDays,
-      placedAt: app.updatedAt.toISOString(),
+      placedAt: placedDate.toISOString(),
     });
   }
 
@@ -196,7 +232,7 @@ async function buildPlacementData(req: Request) {
       ctcHikePct,
       joiningDate: offer.joiningDate,
       timeToHireDays: null,
-      placedAt: offer.updatedAt.toISOString(),
+      placedAt: (offer.acceptedAt ?? offer.createdAt).toISOString(),
     });
   }
 
@@ -258,6 +294,7 @@ async function buildPlacementData(req: Request) {
     .slice(-12)
     .map(([month, count]) => ({ month, count }));
 
+  const start = (page - 1) * limit;
   return {
     totalPlacements: placements.length,
     monthlyPlacements,
@@ -265,7 +302,10 @@ async function buildPlacementData(req: Request) {
     avgTimeToHireDays,
     departmentBreakdown,
     monthlyTrend,
-    placements,
+    placements: placements.slice(start, start + limit),
+    page,
+    limit,
+    total: placements.length,
   };
 }
 

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router"
 import { useAuth } from "../context/AuthContext"
 import { useAppState } from "../context/AppStateContext"
+import { getToken } from "../lib/authToken"
+import { fetchWithTimeout } from "../lib/apiClient"
 import { CountUp } from "../components/MotionPrimitives"
 import { ScreeningQuestions, useScreeningAnswers } from "../components/ScreeningQuestions"
 import {
@@ -57,7 +59,7 @@ function Header({
 }
 
 export function OpportunityRadarPage() {
-  const { jobsList, candidateProfile } = useAppState()
+  const { jobsList, candidateProfile } = useAppState("jobs", "profile")
   const [role, setRole] = useState("All live roles")
   const [city, setCity] = useState("All locations")
   const [priority, setPriority] = useState("Balanced growth")
@@ -604,7 +606,7 @@ function companyTone(name: string): string {
 
 export function CompanyIntelligencePage() {
   const { user } = useAuth()
-  const { jobsList, candidateProfile, applicationsList } = useAppState()
+  const { jobsList, candidateProfile, applicationsList } = useAppState("jobs", "applications", "profile")
   const followStorageKey = `tn-followed-companies-${user?.id || "anon"}`
   const [selectedName, setSelectedName] = useState("")
   const [following, setFollowing] = useState<string[]>(() => {
@@ -631,17 +633,15 @@ export function CompanyIntelligencePage() {
   const [sortBy, setSortBy] = useState<"roles" | "match" | "name">("roles")
 
   const toggleFollow = (companyName: string) => {
-    setFollowing((prev) => {
-      const next = prev.includes(companyName)
-        ? prev.filter((x) => x !== companyName)
-        : [...prev, companyName]
-      try {
-        localStorage.setItem(followStorageKey, JSON.stringify(next))
-      } catch {
-        // ignore storage errors
-      }
-      return next
-    })
+    const next = following.includes(companyName)
+      ? following.filter((x) => x !== companyName)
+      : [...following, companyName]
+    setFollowing(next)
+    try {
+      localStorage.setItem(followStorageKey, JSON.stringify(next))
+    } catch {
+      // ignore storage errors
+    }
   }
 
   const profileSkillsLower = useMemo(
@@ -1254,7 +1254,7 @@ export function CompanyIntelligencePage() {
                           {role.matchPct}% skill fit
                         </span>
                       )}
-                      <Link to={`/candidate/jobs?q=${encodeURIComponent(role.title)}`}>
+                      <Link to={`/candidate/jobs?jobId=${encodeURIComponent(role.id)}`}>
                         <Button className="h-8 px-3 text-xs">
                           {role.appliedStage ? "View role" : "Apply now"}
                           <ArrowRight className="h-3.5 w-3.5" />
@@ -1292,7 +1292,15 @@ export function CompanyIntelligencePage() {
                     return (
                       <tr
                         key={c.name}
+                        role="button"
+                        tabIndex={0}
                         onClick={() => setSelectedName(c.name)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault()
+                            setSelectedName(c.name)
+                          }
+                        }}
                         className={`cursor-pointer border-b border-[var(--border)]/60 transition last:border-0 ${
                           active ? "bg-[var(--primary-soft)]/50" : "hover:bg-[var(--surface-2)]"
                         }`}
@@ -1321,7 +1329,7 @@ export function CompanyIntelligencePage() {
 
 export function ApplicationStudioPage() {
   const { user } = useAuth()
-  const { jobsList, resumeVersions, candidateProfile, submitApplication } = useAppState()
+  const { jobsList, resumeVersions, candidateProfile, submitApplication } = useAppState("jobs", "resumes", "profile")
   const applicantName = candidateProfile.fullName || user?.fullName || "Your name"
   const applicantHeadline = candidateProfile.headline || "Candidate"
   const applicantInitials =
@@ -1335,12 +1343,55 @@ export function ApplicationStudioPage() {
   const [step, setStep] = useState(1)
   const [selectedJobIdx, setSelectedJobIdx] = useState(0)
   const [selectedResumeId, setSelectedResumeId] = useState(resumeVersions[0]?.id || "")
+  useEffect(() => {
+    if (resumeVersions.length > 0 && !resumeVersions.some((r) => r.id === selectedResumeId)) {
+      setSelectedResumeId(resumeVersions[0].id)
+    }
+  }, [resumeVersions, selectedResumeId])
   const [coverNote, setCoverNote] = useState("")
   const [appliedSuggestions, setAppliedSuggestions] = useState<number[]>([])
   const [preview, setPreview] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState("")
+  const [selectedResumeText, setSelectedResumeText] = useState("")
+  const [resumeTextLoading, setResumeTextLoading] = useState(false)
+
+  useEffect(() => {
+    const cv = resumeVersions.find((r) => r.id === selectedResumeId) || resumeVersions[0]
+    if (!cv) {
+      setSelectedResumeText("")
+      return
+    }
+    const fallback = cv.summary?.trim() || candidateProfile.summary?.trim() || ""
+    if (cv.id.startsWith("cv-ver-")) {
+      setSelectedResumeText(fallback)
+      return
+    }
+    let active = true
+    setResumeTextLoading(true)
+    const token = getToken()
+    fetchWithTimeout(`/api/resumes/${encodeURIComponent(cv.id)}`, {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { resume?: { extractedText?: string; summary?: string } }
+        if (active) {
+          setSelectedResumeText(data.resume?.extractedText?.trim() || data.resume?.summary?.trim() || fallback)
+        }
+      })
+      .catch(() => {
+        if (active) setSelectedResumeText(fallback)
+      })
+      .finally(() => {
+        if (active) setResumeTextLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [selectedResumeId, resumeVersions, candidateProfile.summary])
 
   const profileSkillSet = new Set(
     (candidateProfile.skills || [])
@@ -1365,6 +1416,7 @@ export function ApplicationStudioPage() {
         location: j.location,
         salary: j.salary,
         skills,
+        description: j.description || "",
         screeningQuestions: j.screeningQuestions,
         match,
       }
@@ -1379,11 +1431,73 @@ export function ApplicationStudioPage() {
     )
   }
 
+  // Candidate R13: Full CV text vs full JD analysis (matched terms, missing keywords, section coverage).
+  const fullMatchAnalysis = useMemo(() => {
+    const cvRaw = selectedResumeText || activeResume?.summary || candidateProfile.summary || ""
+    const cvLower = cvRaw.toLowerCase()
+    const jdRaw = `${activeRole?.title || ""} ${(activeRole?.skills || []).join(" ")} ${activeRole?.description || ""}`
+    const stopWords = new Set([
+      "about", "above", "after", "again", "against", "across", "along", "also", "among", "another",
+      "around", "being", "below", "between", "both", "build", "building", "candidate", "company",
+      "could", "daily", "degree", "description", "driven", "during", "ensure", "equal", "experience",
+      "familiar", "focus", "from", "good", "great", "have", "help", "high", "including", "into",
+      "join", "knowledge", "lead", "level", "like", "looking", "make", "more", "most", "must",
+      "need", "opportunity", "other", "over", "preferred", "qualifications", "related", "required",
+      "requirements", "responsibilities", "role", "should", "skills", "strong", "such", "support",
+      "team", "teams", "that", "their", "them", "then", "there", "these", "they", "this", "through",
+      "using", "very", "what", "when", "where", "which", "while", "with", "within", "work", "working",
+      "world", "would", "year", "years", "your",
+    ])
+    const freq = new Map<string, { label: string; count: number }>()
+    for (const sk of activeRole?.skills || []) {
+      const clean = sk.trim()
+      if (!clean) continue
+      freq.set(clean.toLowerCase(), { label: clean, count: 5 })
+    }
+    const jdTokens = jdRaw.match(/[A-Za-z][A-Za-z0-9+#.-]{2,}/g) || []
+    for (const tok of jdTokens) {
+      const clean = tok.replace(/^\.+|\.+$/g, "")
+      const key = clean.toLowerCase()
+      if (key.length < 3 || stopWords.has(key)) continue
+      const existing = freq.get(key)
+      if (existing) existing.count += 1
+      else freq.set(key, { label: clean, count: 1 })
+    }
+    const topTerms = Array.from(freq.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 24)
+    const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const hasTerm = (term: string) => {
+      if (!cvLower) return false
+      const rx = new RegExp(`(^|[^a-z0-9+#])${escapeRegExp(term.toLowerCase())}([^a-z0-9+#]|$)`, "i")
+      return rx.test(cvLower)
+    }
+    const matchedTerms = topTerms.filter((t) => hasTerm(t.label)).map((t) => t.label)
+    const missingTerms = topTerms.filter((t) => !hasTerm(t.label)).map((t) => t.label)
+    const jdCoverage = topTerms.length > 0 ? Math.round((matchedTerms.length / topTerms.length) * 100) : 0
+    const sections = [
+      { label: "Summary / Objective", present: /\b(summary|objective|profile|about me)\b/i.test(cvRaw) },
+      { label: "Work Experience", present: /\b(experience|employment|career history|work history)\b/i.test(cvRaw) },
+      { label: "Skills & Tech Stack", present: /\b(skills|technologies|technical stack|competencies)\b/i.test(cvRaw) },
+      { label: "Education", present: /\b(education|university|college|b\.?tech|b\.?e\.?|m\.?tech|bachelor|master)\b/i.test(cvRaw) },
+      { label: "Projects / Achievements", present: /\b(projects|achievements|impact|highlights|awards)\b/i.test(cvRaw) },
+    ]
+    const sectionsCovered = sections.filter((s) => s.present).length
+    return {
+      hasFullText: Boolean(selectedResumeText.trim()),
+      matchedTerms,
+      missingTerms,
+      jdCoverage,
+      sections,
+      sectionsCovered,
+    }
+  }, [selectedResumeText, activeResume?.summary, candidateProfile.summary, activeRole])
+
   const roleSkills = activeRole?.skills ?? []
   const matchedRoleSkills = roleSkills.filter((skill) =>
     profileSkillSet.has(skill.trim().toLowerCase()),
   ).length
-  const relevanceScore = activeResume?.atsScore ?? 0
+  const relevanceScore = fullMatchAnalysis.hasFullText ? fullMatchAnalysis.jdCoverage : activeResume?.atsScore ?? 0
   const evidenceScore =
     roleSkills.length === 0 ? 0 : Math.round((matchedRoleSkills / roleSkills.length) * 100)
   const readinessScore = Math.round((appliedSuggestions.length / 3) * 100)
@@ -1461,7 +1575,7 @@ export function ApplicationStudioPage() {
               <div className="grid gap-2.5">
                 {targetRoles.map((r, idx) => (
                   <button
-                    key={`${r.company}-${r.title}`}
+                    key={r.id}
                     type="button"
                     onClick={() => setSelectedJobIdx(idx)}
                     className={`p-3 rounded-xl border text-left flex items-center justify-between transition ${
@@ -1493,9 +1607,9 @@ export function ApplicationStudioPage() {
               <div className="studio-score-grid">
                 {(
                   [
-                    ["Resume ATS score", relevanceScore, FileText],
+                    ["Full CV vs JD coverage", relevanceScore, FileText],
                     ["Role skills matched", evidenceScore, BadgeCheck],
-                    ["Suggestions applied", readinessScore, Target],
+                    ["CV sections detected", Math.round((fullMatchAnalysis.sectionsCovered / fullMatchAnalysis.sections.length) * 100), Target],
                   ] as [string, number, typeof FileText][]
                 ).map(([l, v, Icon]) => (
                   <div key={l}>
@@ -1506,10 +1620,76 @@ export function ApplicationStudioPage() {
                     </span>
                     <Progress
                       value={v}
-                      tone={v > 90 ? "green" : "purple"}
+                      tone={v > 75 ? "green" : "purple"}
                     />
                   </div>
                 ))}
+              </div>
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] p-4 space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <strong className="text-[var(--ink)]">
+                    Full Résumé vs Job Description Analysis
+                  </strong>
+                  <Badge tone={fullMatchAnalysis.hasFullText ? "green" : "amber"}>
+                    {resumeTextLoading
+                      ? "Reading CV text..."
+                      : fullMatchAnalysis.hasFullText
+                        ? `Analyzed ${activeResume?.title || "selected CV"}`
+                        : "Using summary fallback"}
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <div className="font-semibold text-emerald-700 mb-1.5">
+                      Matched JD terms ({fullMatchAnalysis.matchedTerms.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {fullMatchAnalysis.matchedTerms.length > 0 ? (
+                        fullMatchAnalysis.matchedTerms.map((term) => (
+                          <span
+                            key={term}
+                            className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800"
+                          >
+                            {term}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-[var(--muted)]">No exact JD keyword matches detected yet.</span>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-semibold text-amber-700 mb-1.5">
+                      Missing keywords ({fullMatchAnalysis.missingTerms.length})
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {fullMatchAnalysis.missingTerms.length > 0 ? (
+                        fullMatchAnalysis.missingTerms.slice(0, 14).map((term) => (
+                          <span
+                            key={term}
+                            className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800"
+                          >
+                            {term}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-emerald-700">Great coverage across key JD terms.</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <div className="font-semibold text-[var(--ink)] mb-1.5">
+                    CV section coverage ({fullMatchAnalysis.sectionsCovered}/{fullMatchAnalysis.sections.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {fullMatchAnalysis.sections.map((sec) => (
+                      <Badge key={sec.label} tone={sec.present ? "green" : "neutral"}>
+                        {sec.present ? "✓ " : "○ "}{sec.label}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
               </div>
               <div className="flex justify-between pt-2">
                 <Button variant="secondary" onClick={() => setStep(1)}>Back</Button>
@@ -1596,6 +1776,7 @@ export function ApplicationStudioPage() {
                 Optional Cover Note to Hiring Team
                 <textarea
                   className="textarea mt-1"
+                  aria-label="Optional cover note to hiring team"
                   value={coverNote}
                   onChange={(e) => setCoverNote(e.target.value)}
                 />

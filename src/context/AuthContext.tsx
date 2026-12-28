@@ -13,6 +13,7 @@ import {
   LEGACY_TOKEN_STORAGE_KEY,
   setToken as setMemoryToken,
 } from "../lib/authToken"
+import { fetchWithTimeout } from "../lib/apiClient"
 
 export interface AuthUser {
   id: string
@@ -29,6 +30,7 @@ export interface RegisterPayload {
   fullName: string
   portal: "candidate" | "employer"
   organizationName?: string
+  partnerCode?: string
   phone?: string
   workStatus?: "experienced" | "fresher"
   city?: string
@@ -43,6 +45,19 @@ export interface RegisterResult {
   message?: string
 }
 
+export interface LoginOptions {
+  mfaCode?: string
+  recoveryCode?: string
+}
+
+export interface LoginResult {
+  ok: boolean
+  user?: AuthUser
+  error?: string
+  mfaRequired?: boolean
+  mfaSetupRequired?: boolean
+}
+
 interface AuthContextValue {
   user: AuthUser | null
   token: string | null
@@ -50,9 +65,10 @@ interface AuthContextValue {
   isLoading: boolean
   authError: string | null
   clearAuthError: () => void
-  login: (email: string, password: string) => Promise<AuthUser>
+  login: (email: string, password: string, options?: LoginOptions) => Promise<LoginResult>
   requestLoginOtp: (email: string) => Promise<string>
   loginWithOtp: (email: string, code: string) => Promise<AuthUser>
+  loginWithGoogle: (idToken: string) => Promise<AuthUser>
   register: (payload: RegisterPayload) => Promise<RegisterResult>
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>
   logout: () => void
@@ -60,6 +76,13 @@ interface AuthContextValue {
 }
 
 const USER_STORAGE_KEY = "tn-auth-user"
+const AUTH_HINT_TTL_MS = 24 * 60 * 60 * 1000
+
+interface StoredAuthHint {
+  role: string
+  organizationId: string | null
+  expiresAt: number
+}
 
 export function getDashboardPathForRole(role?: string | null): string {
   if (role === "SUPER_ADMIN") return "/admin"
@@ -73,6 +96,10 @@ function clearUserScopedCache() {
       "tn-app-state-v1-",
       "tn-interview-calendar-v1-",
       "tn-profile-ext-",
+      "tn-career-journal-",
+      "tn-followed-companies-",
+      "tn-ext-apps-v1-",
+      "tn-pending-employer-email",
       "mc_apply_draft_",
       "mc_register_draft",
     ]
@@ -95,13 +122,41 @@ function clearAuthStorage() {
   }
 }
 
-function readStoredUser(): AuthUser | null {
+function writeAuthHint(user: AuthUser) {
+  try {
+    const hint: StoredAuthHint = {
+      role: user.role,
+      organizationId: user.organizationId ?? null,
+      expiresAt: Date.now() + AUTH_HINT_TTL_MS,
+    }
+    localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(hint))
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+function readAuthHint(): StoredAuthHint | null {
   try {
     const raw = localStorage.getItem(USER_STORAGE_KEY)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as AuthUser
-    if (!parsed?.id || parsed.id.startsWith("demo-")) return null
-    return parsed
+    const parsed = JSON.parse(raw) as Partial<StoredAuthHint> & Record<string, unknown>
+    // Scrub legacy full-PII payloads or malformed entries.
+    if (
+      "id" in parsed ||
+      "email" in parsed ||
+      "fullName" in parsed ||
+      typeof parsed?.role !== "string" ||
+      typeof parsed?.expiresAt !== "number" ||
+      parsed.expiresAt <= Date.now()
+    ) {
+      localStorage.removeItem(USER_STORAGE_KEY)
+      return null
+    }
+    return {
+      role: parsed.role,
+      organizationId: typeof parsed.organizationId === "string" ? parsed.organizationId : null,
+      expiresAt: parsed.expiresAt,
+    }
   } catch {
     return null
   }
@@ -111,14 +166,16 @@ const AuthContext = createContext<AuthContextValue | null>(null)
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [token, setToken] = useState<string | null>(() => getToken())
-  const [user, setUser] = useState<AuthUser | null>(() => readStoredUser())
+  const [user, setUser] = useState<AuthUser | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   const [authError, setAuthError] = useState<string | null>(null)
-  const currentUserIdRef = useRef<string | null>(user?.id ?? null)
+  const currentUserIdRef = useRef<string | null>(null)
   const userRef = useRef<AuthUser | null>(user)
   userRef.current = user
   const tokenRef = useRef<string | null>(token)
   tokenRef.current = token
+  const sessionSeqRef = useRef(0)
+  const refreshAbortRef = useRef<AbortController | null>(null)
 
   const clearAuthError = useCallback(() => setAuthError(null), [])
 
@@ -128,7 +185,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (localStorage.getItem(LEGACY_TOKEN_STORAGE_KEY)) {
         localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
       }
-      if (!readStoredUser()) {
+      if (!readAuthHint()) {
         localStorage.removeItem(USER_STORAGE_KEY)
       }
     } catch {
@@ -136,20 +193,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const persistSession = useCallback((nextToken: string, nextUser: AuthUser) => {
-    if (currentUserIdRef.current && currentUserIdRef.current !== nextUser.id) {
+  const persistSession = useCallback((nextToken: string, nextUser: AuthUser, opts?: { resetNudge?: boolean }) => {
+    const prevUserId = currentUserIdRef.current
+    const userChanged = prevUserId !== nextUser.id
+    if (prevUserId && userChanged) {
       clearUserScopedCache()
-    try {
-      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
-        const key = sessionStorage.key(i)
-        if (key?.startsWith("tn-profile-nudge-")) {
-          sessionStorage.removeItem(key)
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+          const key = sessionStorage.key(i)
+          if (key?.startsWith("tn-profile-nudge-")) {
+            sessionStorage.removeItem(key)
+          }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
-    }
+    sessionSeqRef.current += 1
     currentUserIdRef.current = nextUser.id
     setMemoryToken(nextToken)
     setToken(nextToken)
@@ -157,14 +217,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthError(null)
     try {
       localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
-      localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(nextUser))
-      sessionStorage.removeItem(`tn-profile-nudge-${nextUser.id}`)
+      writeAuthHint(nextUser)
+      if (opts?.resetNudge || userChanged) {
+        sessionStorage.removeItem(`tn-profile-nudge-${nextUser.id}`)
+      }
     } catch {
       // Ignore storage quota / private mode errors
     }
   }, [])
 
   const clearSessionState = useCallback((errorMessage: string | null = null) => {
+    sessionSeqRef.current += 1
+    refreshAbortRef.current?.abort()
+    refreshAbortRef.current = null
     currentUserIdRef.current = null
     setMemoryToken(null)
     setToken(null)
@@ -185,29 +250,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const logout = useCallback(async () => {
+    sessionSeqRef.current += 1
+    refreshAbortRef.current?.abort()
+    refreshAbortRef.current = null
     const activeToken = tokenRef.current ?? getToken()
     // Always hit the server so the httpOnly session cookie is cleared and the
     // token is revoked even when the in-memory token was empty.
     try {
-      await fetch("/api/auth/logout", {
+      await fetchWithTimeout("/api/auth/logout", {
         method: "POST",
         credentials: "include",
         headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
         keepalive: true,
       })
-    } catch {
+    } catch (err) {
       // Offline or server unreachable: still sign out locally.
+      console.warn("Logout request failed; clearing local session:", err)
     }
     clearSessionState(null)
   }, [clearSessionState])
 
   const refreshMe = useCallback(async (): Promise<AuthUser | null> => {
+    refreshAbortRef.current?.abort()
+    const controller = new AbortController()
+    refreshAbortRef.current = controller
+    const seq = ++sessionSeqRef.current
     const activeToken = tokenRef.current ?? getToken()
     try {
-      const res = await fetch("/api/auth/me", {
+      const res = await fetchWithTimeout("/api/auth/me", {
         credentials: "include",
         headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : undefined,
+        signal: controller.signal,
       })
+      if (seq !== sessionSeqRef.current) return null
       if (res.status === 401) {
         clearSessionState(null)
         return null
@@ -220,6 +295,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         } catch {
           // ignore
         }
+        if (seq !== sessionSeqRef.current) return null
         // A 403 (suspended org, transient policy denial) must not destroy the
         // local session and cached work on every refresh (#97).
         setAuthError(message)
@@ -234,6 +310,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return null
       }
       const data = (await res.json()) as { user?: AuthUser; token?: string }
+      if (seq !== sessionSeqRef.current) return null
       const resolvedToken = data.token ?? activeToken
       if (data.user && resolvedToken) {
         persistSession(resolvedToken, data.user)
@@ -246,33 +323,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         currentUserIdRef.current = data.user.id
         userRef.current = data.user
-        try {
-          window.localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(data.user))
-        } catch {
-          // ignore storage quota errors
-        }
+        writeAuthHint(data.user)
         setUser(data.user)
         return data.user
       }
       clearSessionState("Invalid session response from server.")
       return null
-    } catch {
+    } catch (err) {
+      if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
+        return null
+      }
+      if (seq !== sessionSeqRef.current) return null
       setAuthError("Unable to reach authentication server right now.")
       return userRef.current
     }
   }, [persistSession, clearSessionState])
 
   useEffect(() => {
+    let cancelled = false
     setIsLoading(true)
-    void refreshMe().finally(() => setIsLoading(false))
+    void refreshMe().finally(() => {
+      if (!cancelled) setIsLoading(false)
+    })
+    return () => {
+      cancelled = true
+      refreshAbortRef.current?.abort()
+    }
   }, [refreshMe])
 
-  // Cross-tab synchronization via non-sensitive user marker (#30)
+  // Cross-tab synchronization via non-sensitive expiring auth hint (#30, F-002)
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key === USER_STORAGE_KEY) {
-        const nextUser = readStoredUser()
-        if (!nextUser) {
+        const nextHint = readAuthHint()
+        if (!nextHint) {
           currentUserIdRef.current = null
           setMemoryToken(null)
           setToken(null)
@@ -287,40 +371,75 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [refreshMe])
 
   const login = useCallback(
-    async (email: string, password: string): Promise<AuthUser> => {
-      const res = await fetch("/api/auth/login", {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim(), password }),
-      })
-      const raw = await res.text()
-      let data: {
-        token?: string
-        user?: AuthUser
-        error?: string
-      } = {}
+    async (email: string, password: string, options?: LoginOptions): Promise<LoginResult> => {
+      const payload: Record<string, string> = {
+        email: email.trim(),
+        password,
+      }
+      if (options?.mfaCode?.trim()) {
+        payload.mfaCode = options.mfaCode.trim()
+      }
+      if (options?.recoveryCode?.trim()) {
+        payload.recoveryCode = options.recoveryCode.trim()
+      }
       try {
-        data = raw ? (JSON.parse(raw) as typeof data) : {}
-      } catch {
-        throw new Error(
-          res.status >= 500
-            ? "Authentication server is unavailable. Please make sure the backend API is running."
-            : "Unexpected server response while signing in.",
-        )
+        const res = await fetchWithTimeout("/api/auth/login", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+        const raw = await res.text()
+        let data: {
+          token?: string
+          user?: AuthUser
+          error?: string
+          mfaRequired?: boolean
+          mfaSetupRequired?: boolean
+        } = {}
+        try {
+          data = raw ? (JSON.parse(raw) as typeof data) : {}
+        } catch {
+          return {
+            ok: false,
+            error:
+              res.status >= 500
+                ? "Authentication server is unavailable. Please make sure the backend API is running."
+                : "Unexpected server response while signing in.",
+          }
+        }
+        if (data.mfaRequired && !res.ok) {
+          return {
+            ok: false,
+            mfaRequired: true,
+            error: data.error || "MFA verification required",
+          }
+        }
+        if (!res.ok || !data.token || !data.user) {
+          return {
+            ok: false,
+            error: data.error || "Unable to sign in",
+          }
+        }
+        persistSession(data.token, data.user, { resetNudge: true })
+        return {
+          ok: true,
+          user: data.user,
+          mfaSetupRequired: Boolean(data.mfaSetupRequired),
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Unable to reach authentication server.",
+        }
       }
-      if (!res.ok || !data.token || !data.user) {
-        throw new Error(data.error || "Unable to sign in")
-      }
-      persistSession(data.token, data.user)
-      return data.user
     },
     [persistSession],
   )
 
   const register = useCallback(
     async (payload: RegisterPayload): Promise<RegisterResult> => {
-      const res = await fetch("/api/auth/register", {
+      const res = await fetchWithTimeout("/api/auth/register", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -361,7 +480,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!data.token) {
         throw new Error("Missing authentication token")
       }
-      persistSession(data.token, data.user)
+      persistSession(data.token, data.user, { resetNudge: true })
       return { user: data.user }
     },
     [persistSession],
@@ -371,7 +490,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (currentPassword: string, newPassword: string): Promise<void> => {
       const activeToken = tokenRef.current ?? getToken()
       if (!activeToken && !userRef.current) throw new Error("Not authenticated")
-      const res = await fetch("/api/auth/change-password", {
+      const res = await fetchWithTimeout("/api/auth/change-password", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -394,11 +513,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         persistSession(data.token, nextUser)
       }
     },
-    [token, user, persistSession, refreshMe],
+    [persistSession, refreshMe],
   )
 
   const requestLoginOtp = useCallback(async (email: string): Promise<string> => {
-    const res = await fetch("/api/auth/otp/request", {
+    const res = await fetchWithTimeout("/api/auth/otp/request", {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -413,7 +532,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const loginWithOtp = useCallback(
     async (email: string, code: string): Promise<AuthUser> => {
-      const res = await fetch("/api/auth/otp/verify", {
+      const res = await fetchWithTimeout("/api/auth/otp/verify", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -427,7 +546,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!res.ok || !data.token || !data.user) {
         throw new Error(data.error || "Invalid or expired login code")
       }
-      persistSession(data.token, data.user)
+      persistSession(data.token, data.user, { resetNudge: true })
+      return data.user
+    },
+    [persistSession],
+  )
+
+  const loginWithGoogle = useCallback(
+    async (idToken: string): Promise<AuthUser> => {
+      const res = await fetchWithTimeout("/api/auth/google", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      })
+      const data = (await res.json().catch(() => ({}))) as {
+        token?: string
+        user?: AuthUser
+        error?: string
+      }
+      if (!res.ok || !data.token || !data.user) {
+        throw new Error(data.error || "Google Sign-In failed")
+      }
+      persistSession(data.token, data.user, { resetNudge: true })
       return data.user
     },
     [persistSession],
@@ -445,6 +586,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login,
         requestLoginOtp,
         loginWithOtp,
+        loginWithGoogle,
         register,
         changePassword,
         logout,

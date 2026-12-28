@@ -4,6 +4,7 @@ import { router } from "./routes"
 import { AuthProvider, useAuth } from "../context/AuthContext"
 import { AppStateProvider } from "../context/AppStateContext"
 import { InterviewCalendarProvider } from "../context/InterviewCalendarContext"
+import { CookieConsentBanner } from "../components/CookieConsentBanner"
 
 function PortalScopedProviders() {
   const { user } = useAuth()
@@ -25,6 +26,7 @@ export default function App() {
   return (
     <AuthProvider>
       <PortalScopedProviders />
+      <CookieConsentBanner />
     </AuthProvider>
   )
 }

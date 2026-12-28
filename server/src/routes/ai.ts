@@ -3,12 +3,14 @@ import { z } from "zod"
 import prisma from "../lib/prisma"
 import { requireAuth, requireRole } from "../middleware/auth"
 import { createRateLimiter, getClientIp } from "../middleware/rateLimit"
-import { getEffectiveAISettings } from "../services/aiProvider"
+import { callAIProvider, getEffectiveAISettings } from "../services/aiProvider"
+import { openReviewJob, resumeReviewInput, skillEvidence } from "../lib/resumeReview"
 import {
   AiUnavailableError,
   generateCareerCoachReply,
   generateJdSuggestions,
 } from "../services/aiService"
+import { analyzeJobDescription } from "../services/jdBiasCheck"
 
 const router = Router()
 
@@ -57,6 +59,11 @@ const aiRateLimiter = createRateLimiter({
 })
 
 function sendAiUnavailable(res: Response, err: unknown) {
+  if (err && typeof err === "object" && (err as { code?: string }).code === "AGENT_PAUSED") {
+    const message = err instanceof Error ? err.message : "Agent is currently paused."
+    res.status(503).json({ error: message, code: "AGENT_PAUSED" })
+    return
+  }
   if (err instanceof AiUnavailableError) {
     // Provider error bodies stay in the server log (#54).
     console.error("[ai] Provider unavailable:", err.detail)
@@ -67,21 +74,31 @@ function sendAiUnavailable(res: Response, err: unknown) {
     })
     return
   }
+  const msg = err instanceof Error ? err.message : ""
+  if (/kill switch|ai.*disabled|spend cap/i.test(msg)) {
+    res.status(503).json({ error: msg })
+    return
+  }
   res.status(500).json({ error: "AI request failed. Please try again." })
+}
+
+function normalizeAiOrgId(user: Express.Request["user"]): string | null {
+  if (!user || user.role === "SUPER_ADMIN") return null
+  const orgId = user.organizationId ?? null
+  if (!orgId || orgId.startsWith("demo-")) return null
+  return orgId
 }
 
 // Reports whether a provider is configured without leaking secrets or
 // spending tokens on a real completion.
 router.get("/status", requireAuth, async (req, res) => {
   try {
-    const settings = await getEffectiveAISettings(
-      req.user!.role === "SUPER_ADMIN" ? null : req.user!.organizationId ?? null,
-    )
+    const settings = await getEffectiveAISettings(normalizeAiOrgId(req.user))
     const hasKey =
-      (settings.activeProvider === "gemini" && Boolean(settings.geminiApiKey)) ||
-      (settings.activeProvider === "openai" && Boolean(settings.openaiApiKey)) ||
-      (settings.activeProvider === "claude" && Boolean(settings.claudeApiKey)) ||
-      (settings.activeProvider === "ollama" && Boolean(settings.ollamaUrl))
+      Boolean(settings.geminiApiKey) ||
+      Boolean(settings.openaiApiKey) ||
+      Boolean(settings.claudeApiKey) ||
+      Boolean(settings.ollamaConfigured);
     // Do not expose the internal Ollama endpoint to every authenticated user.
     res.json({
       configured: hasKey,
@@ -91,6 +108,21 @@ router.get("/status", requireAuth, async (req, res) => {
     res.status(500).json({ error: "Could not read AI settings." })
   }
 })
+
+router.post(
+  "/jd-quality",
+  requireAuth,
+  requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
+  async (req, res) => {
+    const parsed = z
+      .object({ text: z.string().min(1).max(20000) })
+      .safeParse(req.body)
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid request" })
+    }
+    res.json(analyzeJobDescription(parsed.data.text))
+  },
+)
 
 router.post(
   "/jd-suggest",
@@ -103,7 +135,7 @@ router.post(
       .safeParse(req.body)
     if (!parsed.success) return res.status(400).json({ error: "Invalid request" })
 
-    const organizationId = req.user!.organizationId ?? null
+    const organizationId = normalizeAiOrgId(req.user)
     const startedAt = Date.now()
     const inputChars = parsed.data.title.length + parsed.data.description.length
     try {
@@ -148,7 +180,7 @@ router.post(
     .safeParse(req.body)
   if (!parsed.success) return res.status(400).json({ error: "Invalid request" })
 
-  const organizationId = req.user!.organizationId ?? null
+  const organizationId = normalizeAiOrgId(req.user)
   const startedAt = Date.now()
   const inputChars = parsed.data.prompt.length + (parsed.data.role?.length ?? 0)
   try {
@@ -176,6 +208,42 @@ router.post(
       outputChars: 0,
     })
     sendAiUnavailable(res, err)
+  }
+})
+
+router.post("/resume-review", requireAuth, requireRole("CANDIDATE"), aiRateLimiter, async (req, res) => {
+  const parsed = z.object({
+    resumeId: z.string().min(1).max(100), jobId: z.string().min(1).max(100),
+    consentToAI: z.boolean().default(false),
+  }).safeParse(req.body)
+  if (!parsed.success) { res.status(400).json({ error: "Choose a saved CV and an open job." }); return }
+  const {resumeId,jobId,consentToAI} = parsed.data
+  const startedAt = Date.now()
+  const actorId = req.user!.id
+  const organizationId = normalizeAiOrgId(req.user)
+  res.set("Cache-Control","no-store")
+  try {
+    const [resume,job] = await Promise.all([
+      prisma.resumeVersion.findFirst({
+        where:{ id:resumeId, candidate:{userId:actorId} },select:{extractedText:true},
+      }),
+      prisma.job.findFirst({where:openReviewJob(jobId),
+        select:{title:true,skills:true,description:true,experience:true}}),
+    ])
+    if(!resume || !job){res.status(404).json({error:"The selected CV or job is unavailable."});return}
+    const text=resume.extractedText
+    if(!text.trim()){res.status(422).json({error:"No readable text in this CV. Upload a text-based PDF or DOCX."});return}
+    const skills=skillEvidence(text,job.skills)
+    if(!consentToAI){res.json({text,skills});return}
+    const {prompt,system}=resumeReviewInput(text,job)
+    const settings=await getEffectiveAISettings(organizationId)
+    const ai=await callAIProvider(prompt,system,settings,{organizationId,agentName:"Career Coach",numPredict:1300})
+    if(!ai.text?.trim()) throw new AiUnavailableError(ai.error ?? "Empty response",ai.attempted)
+    void recordAgentRun(actorId,{agent:"Career Coach",feature:"resume-review",status:"ok",startedAt,inputChars:prompt.length,outputChars:ai.text.length})
+    res.json({text,skills,analysis:ai.text,provider:ai.provider})
+  }catch(error){
+    if(consentToAI)void recordAgentRun(actorId,{agent:"Career Coach",feature:"resume-review",status:"error",startedAt,inputChars:0,outputChars:0})
+    sendAiUnavailable(res,error)
   }
 })
 

@@ -225,9 +225,11 @@ test("buildOpenSearchQueryBody handles maxExp without minExp, includeNoSalary, a
   assert.ok(mustNotJson.includes("*acme corp*"));
 });
 
-test("buildEventIdempotencyKey avoids collisions for rapid candidate.indexed events", async () => {
+test("buildEventIdempotencyKey is deterministic per candidate event identity", async () => {
   const { buildEventIdempotencyKey } = await import("../lib/events");
   const k1 = buildEventIdempotencyKey("candidate.indexed", { candidateId: "c1" });
   const k2 = buildEventIdempotencyKey("candidate.indexed", { candidateId: "c1" });
-  assert.notEqual(k1, k2);
+  assert.equal(k1, k2);
+  const k3 = buildEventIdempotencyKey("candidate.indexed", { candidateId: "c2" });
+  assert.notEqual(k1, k3);
 });

@@ -1,7 +1,10 @@
+import { salaryLabel, type PayPeriod } from "../../server/src/lib/jobCompensation"
 import { useEffect, useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import { ArrowLeft, Briefcase, Building2, MapPin, Sparkles } from "lucide-react"
 import { Badge, Button, Card } from "../components/ui"
+import { DetailPageSkeleton } from "../components/MotionPrimitives"
+import { fetchWithTimeout } from "../lib/apiClient"
 
 type CareerOrg = {
   id: string
@@ -10,6 +13,7 @@ type CareerOrg = {
   industry: string
   region: string
   careerTagline: string
+  logoUrl?: string | null
 }
 
 type CareerJob = {
@@ -19,6 +23,7 @@ type CareerJob = {
   location: string
   workMode: string
   salaryDisplay: string
+  payPeriod?: PayPeriod | null
   experience: string
   skills: string[]
   createdAt: string
@@ -32,6 +37,7 @@ export function PublicCareerPage() {
   const [jobs, setJobs] = useState<CareerJob[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState("")
+  const [logoFailed, setLogoFailed] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -44,7 +50,8 @@ export function PublicCareerPage() {
     setError("")
     setOrg(null)
     setJobs([])
-    fetch(`/api/public/careers/${encodeURIComponent(slug)}`)
+    setLogoFailed(false)
+    fetchWithTimeout(`/api/public/careers/${encodeURIComponent(slug)}`)
       .then(async (res) => {
         const data = (await res.json().catch(() => ({}))) as {
           organization?: CareerOrg
@@ -82,7 +89,7 @@ export function PublicCareerPage() {
       </header>
 
       <main className="max-w-5xl mx-auto px-6 py-8 space-y-6">
-        {loading && <Card className="p-8 text-center text-sm text-gray-500">Loading career portal...</Card>}
+        {loading && <DetailPageSkeleton twoColumn={false} />}
 
         {!loading && error && (
           <Card className="p-8 text-center space-y-3">
@@ -94,12 +101,32 @@ export function PublicCareerPage() {
         {!loading && org && (
           <>
             <Card className="p-7 bg-gradient-to-r from-[#0369A1] to-[#075985] text-white border-0 space-y-3">
-              <div className="flex items-center gap-2 text-sky-100 text-xs font-semibold uppercase tracking-wider">
-                <Building2 size={14} /> {org.industry} · {org.region}
+              <div className="flex items-start gap-4">
+                {org.logoUrl && !logoFailed ? (
+                  <img
+                    src={org.logoUrl}
+                    alt={`${org.name} logo`}
+                    loading="lazy"
+                    decoding="async"
+                    width={56}
+                    height={56}
+                    onError={() => setLogoFailed(true)}
+                    className="w-14 h-14 rounded-xl object-cover bg-white border border-white/25 shrink-0"
+                  />
+                ) : (
+                  <div className="w-14 h-14 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center text-white font-extrabold text-xl shrink-0">
+                    {org.name.slice(0, 1).toUpperCase()}
+                  </div>
+                )}
+                <div className="space-y-2 min-w-0">
+                  <div className="flex items-center gap-2 text-sky-100 text-xs font-semibold uppercase tracking-wider">
+                    <Building2 size={14} /> {org.industry} · {org.region}
+                  </div>
+                  <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">
+                    Careers at {org.name}
+                  </h1>
+                </div>
               </div>
-              <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">
-                Careers at {org.name}
-              </h1>
               <p className="text-sm text-sky-100 max-w-2xl">
                 {org.careerTagline || `Explore open opportunities at ${org.name} and apply in under a minute on MakersCorner.`}
               </p>
@@ -124,7 +151,7 @@ export function PublicCareerPage() {
                       <div className="flex items-center gap-3 text-xs text-gray-600 flex-wrap">
                         <span className="inline-flex items-center gap-1"><MapPin size={13} /> {job.location || "Remote"}{job.workMode ? ` · ${job.workMode}` : ""}</span>
                         <span className="inline-flex items-center gap-1"><Briefcase size={13} /> {job.experience || "Open"}</span>
-                        {job.salaryDisplay && <span>{job.salaryDisplay}</span>}
+                        {job.salaryDisplay && <span>{salaryLabel(job)}</span>}
                       </div>
                       {job.skills.length > 0 && (
                         <div className="flex flex-wrap gap-1 pt-1">

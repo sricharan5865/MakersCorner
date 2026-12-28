@@ -2,7 +2,9 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import { handleRouteError, resolveActorId } from "../lib/routeHelpers";
+import { isCandidateDiscoverableToOrg } from "../lib/privacy";
 import { requireAuth, requireRole } from "../middleware/auth";
+import { createRateLimiter } from "../middleware/rateLimit";
 import { sendDirectEmail } from "../services/emailAutomation";
 import { syncAndIngestEmails } from "../services/emailSourcing";
 import {
@@ -29,28 +31,36 @@ const TARGET_SEGMENTS = [
 type TargetSegment = (typeof TARGET_SEGMENTS)[number];
 
 const previewCandidatesSchema = z.object({
-  jobId: z.string().min(1).optional(),
+  jobId: z.string().min(1).max(100).optional(),
   targetSegment: z.enum(TARGET_SEGMENTS).default("ALL"),
-  skills: z.array(z.string()).optional(),
-  city: z.string().optional(),
+  skills: z.array(z.string().max(80)).max(50).optional(),
+  city: z.string().max(120).optional(),
   minScore: z.number().min(0).max(100).optional(),
 });
 
 const createCampaignSchema = z.object({
   name: z.string().min(1, "Campaign name is required").max(160),
-  jobId: z.string().min(1).optional(),
+  jobId: z.string().min(1).max(100).optional(),
   targetSegment: z.enum(TARGET_SEGMENTS).default("ALL"),
   filters: z
     .object({
-      skills: z.array(z.string()).optional(),
-      city: z.string().optional(),
+      skills: z.array(z.string().max(80)).max(50).optional(),
+      city: z.string().max(120).optional(),
       minScore: z.number().min(0).max(100).optional(),
     })
     .optional(),
   subject: z.string().min(1, "Email subject is required").max(300),
   body: z.string().min(1, "Email body is required").max(15000),
-  candidateIds: z.array(z.string().min(1)).optional(),
-  organizationId: z.string().min(1).optional(),
+  candidateIds: z.array(z.string().min(1).max(100)).max(500).optional(),
+  organizationId: z.string().min(1).max(100).optional(),
+});
+
+// S-010: Dedicated per-user/org rate limiter for campaign creation.
+const campaignRateLimiter = createRateLimiter({
+  windowMs: 60 * 60_000,
+  max: 20,
+  message: "Too many outreach campaigns created. Please wait before launching another.",
+  keyGenerator: (req) => `outreach:${req.user?.organizationId || "global"}:${req.user?.id || req.ip}`,
 });
 
 const recordReplySchema = z.object({
@@ -170,6 +180,18 @@ async function findMatchingCandidates(
   }
 
   const scope = tenantCandidateScope(params.organizationId, params.userRole);
+  const requestedCityFilter = params.city?.trim() || "";
+  const isDbFilteredSegment =
+    (!params.candidateIds || params.candidateIds.length === 0) &&
+    params.targetSegment === "SKILL_FILTER" &&
+    Boolean(requestedCityFilter);
+  const isImmediateSegment =
+    (!params.candidateIds || params.candidateIds.length === 0) &&
+    params.targetSegment === "IMMEDIATE_JOINERS";
+  const needsInMemoryFilter =
+    (!params.candidateIds || params.candidateIds.length === 0) &&
+    (params.targetSegment === "TOP_MATCH" || params.targetSegment === "SKILL_FILTER");
+
   const profiles = await prisma.candidateProfile.findMany({
     where: {
       AND: [
@@ -178,13 +200,27 @@ async function findMatchingCandidates(
         ...(params.candidateIds && params.candidateIds.length > 0
           ? [{ id: { in: params.candidateIds } }]
           : []),
+        ...(isDbFilteredSegment
+          ? [{ city: { contains: requestedCityFilter, mode: "insensitive" as const } }]
+          : []),
+        ...(isImmediateSegment
+          ? [
+              {
+                OR: [
+                  { noticePeriodDays: { lte: 15 } },
+                  { noticePeriod: { contains: "immediate", mode: "insensitive" as const } },
+                  { noticePeriod: { contains: "15", mode: "insensitive" as const } },
+                ],
+              },
+            ]
+          : []),
       ],
     },
     include: {
       user: { select: { fullName: true, email: true } },
     },
     orderBy: { createdAt: "desc" },
-    take: MAX_CAMPAIGN_RECIPIENTS,
+    take: needsInMemoryFilter ? MAX_CAMPAIGN_RECIPIENTS * 4 : MAX_CAMPAIGN_RECIPIENTS,
   });
 
   // Explicit ids are a preview/selection API: fail loudly instead of silently
@@ -283,7 +319,7 @@ async function findMatchingCandidates(
   }
 
   return {
-    candidates: filtered,
+    candidates: filtered.slice(0, MAX_CAMPAIGN_RECIPIENTS),
     jobTitle: job?.title,
     jobOrgId: job?.organizationId,
   };
@@ -305,60 +341,145 @@ async function deliverCampaign(params: {
   let sentCount = 0;
   let failedCount = 0;
 
-  for (const candidate of params.candidates) {
-    const personalizedSubject = params.subject
-      .trim()
-      .replace(/\{\{candidateName\}\}/g, candidate.fullName)
-      .replace(/\{\{jobTitle\}\}/g, params.jobTitle);
+  try {
+    for (const candidate of params.candidates) {
+      try {
+        // Idempotency: skip if a recipient row already exists for this campaign.
+        const alreadyProcessed = await prisma.outreachRecipient.findFirst({
+          where: {
+            campaignId: params.campaignId,
+            OR: [
+              { candidateId: candidate.id },
+              { candidateEmail: { equals: candidate.email, mode: "insensitive" } },
+            ],
+          },
+          select: { id: true, status: true },
+        });
+        if (alreadyProcessed) {
+          if (alreadyProcessed.status === "SENT" || alreadyProcessed.status === "REPLIED" || alreadyProcessed.status === "ACCEPTED" || alreadyProcessed.status === "DECLINED") {
+            sentCount += 1;
+          } else if (alreadyProcessed.status === "FAILED") {
+            failedCount += 1;
+          }
+          continue;
+        }
 
-    const personalizedBodyBase = params.body
-      .trim()
-      .replace(/\{\{candidateName\}\}/g, candidate.fullName)
-      .replace(/\{\{jobTitle\}\}/g, params.jobTitle);
+        const personalizedSubject = params.subject
+          .trim()
+          .replace(/\{\{candidateName\}\}/g, () => candidate.fullName)
+          .replace(/\{\{jobTitle\}\}/g, () => params.jobTitle);
 
-    const footerLines = [
-      "",
-      "---",
-      ...(applyLink ? [`Apply directly for this role: ${applyLink}`] : []),
-      'You are receiving this because your profile is in our talent network. Reply "unsubscribe" and we will not contact you again.',
-      `Campaign Ref: [MC-REF:${params.campaignId}]`,
-    ];
+        const personalizedBodyBase = params.body
+          .trim()
+          .replace(/\{\{candidateName\}\}/g, () => candidate.fullName)
+          .replace(/\{\{jobTitle\}\}/g, () => params.jobTitle);
 
-    // Consent: never mail a candidate who opted out of an earlier campaign.
-    const optedOut = await prisma.outreachRecipient.findFirst({
-      where: { candidateId: candidate.id, status: "UNSUBSCRIBED" },
-      select: { id: true },
-    });
-    if (optedOut) continue;
+        const footerLines = [
+          "",
+          "---",
+          ...(applyLink ? [`Apply directly for this role: ${applyLink}`] : []),
+          'You are receiving this because your profile is in our talent network. Reply "unsubscribe" and we will not contact you again.',
+          `Campaign Ref: [MC-REF:${params.campaignId}]`,
+        ];
 
-    const sendResult = await sendDirectEmail({
-      organizationId: params.orgId,
-      candidateId: candidate.id,
-      toEmail: candidate.email,
-      subject: personalizedSubject,
-      body: `${personalizedBodyBase}\n${footerLines.join("\n")}`,
-      templateKey: "outreach_campaign",
-    });
+        // Consent: never mail a candidate who opted out of an earlier campaign in this org (by ID or email).
+        const optedOut = await prisma.outreachRecipient.findFirst({
+          where: {
+            status: "UNSUBSCRIBED",
+            campaign: { organizationId: params.orgId },
+            OR: [
+              { candidateId: candidate.id },
+              { candidateEmail: { equals: candidate.email, mode: "insensitive" } },
+            ],
+          },
+          select: { id: true },
+        });
+        if (optedOut) continue;
 
-    if (sendResult.ok) sentCount += 1;
-    else failedCount += 1;
+        // S-009: Enforce discoverability, blocked companies, and allowEmailOutreach for every recipient.
+        const [profilePrivacy, orgRow] = await Promise.all([
+          prisma.candidateProfile.findUnique({
+            where: { id: candidate.id },
+            select: { privacyJson: true },
+          }),
+          prisma.organization.findUnique({
+            where: { id: params.orgId },
+            select: { name: true },
+          }),
+        ]);
+        if (
+          !isCandidateDiscoverableToOrg(profilePrivacy?.privacyJson, orgRow?.name, {
+            requireDirectView: true,
+          })
+        ) {
+          continue;
+        }
+        const dpdpConsents =
+          profilePrivacy?.privacyJson && typeof profilePrivacy.privacyJson === "object"
+            ? (profilePrivacy.privacyJson as { dpdpConsents?: { allowEmailOutreach?: boolean } })
+                .dpdpConsents
+            : undefined;
+        if (dpdpConsents?.allowEmailOutreach === false) {
+          continue;
+        }
 
-    await prisma.outreachRecipient.create({
-      data: {
-        campaignId: params.campaignId,
-        candidateId: candidate.id,
-        candidateName: candidate.fullName,
-        candidateEmail: candidate.email,
-        status: sendResult.ok ? "SENT" : "FAILED",
-        error: sendResult.ok ? null : sendResult.error || "Failed to send email",
-      },
-    });
+        const sendResult = await sendDirectEmail({
+          organizationId: params.orgId,
+          candidateId: candidate.id,
+          toEmail: candidate.email,
+          subject: personalizedSubject,
+          body: `${personalizedBodyBase}\n${footerLines.join("\n")}`,
+          templateKey: "outreach_campaign",
+        });
+
+        if (sendResult.ok) sentCount += 1;
+        else failedCount += 1;
+
+        await prisma.outreachRecipient.create({
+          data: {
+            campaignId: params.campaignId,
+            candidateId: candidate.id,
+            candidateName: candidate.fullName,
+            candidateEmail: candidate.email,
+            status: sendResult.ok ? "SENT" : "FAILED",
+            error: sendResult.ok ? null : sendResult.error || "Failed to send email",
+          },
+        });
+      } catch (recipientErr) {
+        failedCount += 1;
+        console.error(
+          `[outreach/deliver-campaign] recipient failed for ${candidate.id}:`,
+          recipientErr,
+        );
+        try {
+          await prisma.outreachRecipient.create({
+            data: {
+              campaignId: params.campaignId,
+              candidateId: candidate.id,
+              candidateName: candidate.fullName,
+              candidateEmail: candidate.email,
+              status: "FAILED",
+              error:
+                recipientErr instanceof Error
+                  ? recipientErr.message.slice(0, 500)
+                  : "Failed to send email",
+            },
+          });
+        } catch (recordErr) {
+          console.error("[outreach/deliver-campaign] failed to record failure:", recordErr);
+        }
+      }
+    }
+  } finally {
+    await prisma.outreachCampaign
+      .update({
+        where: { id: params.campaignId },
+        data: { sentCount, failedCount },
+      })
+      .catch((updateErr) => {
+        console.error("[outreach/deliver-campaign] failed to persist counts:", updateErr);
+      });
   }
-
-  await prisma.outreachCampaign.update({
-    where: { id: params.campaignId },
-    data: { sentCount, failedCount },
-  });
 
   await prisma.auditLog.create({
     data: {
@@ -388,7 +509,9 @@ router.post("/preview-candidates", async (req: Request, res: Response) => {
   }
 
   try {
-    const orgId = resolveScopedOrgId(req.user!);
+    const requestedOrgId =
+      typeof req.body?.organizationId === "string" ? req.body.organizationId : undefined;
+    const orgId = resolveScopedOrgId(req.user!, requestedOrgId);
     if (!orgId && req.user!.role !== "SUPER_ADMIN") {
       res.status(403).json({ error: "Organization membership is required" });
       return;
@@ -464,7 +587,7 @@ router.get("/campaigns", async (req: Request, res: Response) => {
 });
 
 // POST /api/outreach/campaigns
-router.post("/campaigns", async (req: Request, res: Response) => {
+router.post("/campaigns", campaignRateLimiter, async (req: Request, res: Response) => {
   const parsed = createCampaignSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
     res.status(400).json({
@@ -526,6 +649,9 @@ router.post("/campaigns", async (req: Request, res: Response) => {
 
     // Sending is queued: a large segment must not hold the HTTP request until
     // every SMTP round-trip completes (the client would time out and retry).
+    // S-008: Report true queued count and whether the segment was capped.
+    const cappedCandidates = candidates.slice(0, MAX_CAMPAIGN_RECIPIENTS);
+    const truncated = candidates.length > MAX_CAMPAIGN_RECIPIENTS;
     void deliverCampaign({
       campaignId: campaign.id,
       orgId,
@@ -533,7 +659,7 @@ router.post("/campaigns", async (req: Request, res: Response) => {
       jobTitle: matchResult.jobTitle || "",
       subject: data.subject,
       body: data.body,
-      candidates: candidates.slice(0, MAX_CAMPAIGN_RECIPIENTS),
+      candidates: cappedCandidates,
       actorId,
     }).catch((deliveryError) => {
       console.error("[outreach/deliver-campaign] delivery failed", deliveryError);
@@ -541,8 +667,12 @@ router.post("/campaigns", async (req: Request, res: Response) => {
 
     res.status(202).json({
       campaign,
-      queued: candidates.length,
-      message: "Campaign created. Emails are being sent in the background.",
+      queued: cappedCandidates.length,
+      totalMatched: candidates.length,
+      truncated,
+      message: truncated
+        ? `Campaign created. First ${cappedCandidates.length} of ${candidates.length} recipients queued for background delivery.`
+        : "Campaign created. Emails are being sent in the background.",
     });
   } catch (err) {
     handleRouteError(res, err, "outreach/create-campaign");
@@ -563,7 +693,9 @@ router.post("/campaigns/:id/sync-replies", async (req: Request, res: Response) =
       return;
     }
 
-    const orgId = resolveScopedOrgId(req.user!);
+    const requestedOrgId =
+      typeof req.body?.organizationId === "string" ? req.body.organizationId : undefined;
+    const orgId = resolveScopedOrgId(req.user!, requestedOrgId);
     if (req.user!.role !== "SUPER_ADMIN" && campaign.organizationId !== orgId) {
       res.status(403).json({ error: "You do not have access to this campaign" });
       return;
@@ -585,43 +717,103 @@ router.post("/campaigns/:id/sync-replies", async (req: Request, res: Response) =
       take: 2000,
     });
 
-    const emailBySender = new Map<string, (typeof sourcedEmails)[number]>();
+    const emailsBySender = new Map<string, (typeof sourcedEmails)>();
     for (const se of sourcedEmails) {
       const key = se.fromEmail.trim().toLowerCase();
-      if (!emailBySender.has(key)) {
-        emailBySender.set(key, se);
+      const bucket = emailsBySender.get(key);
+      if (bucket) {
+        bucket.push(se);
+      } else {
+        emailsBySender.set(key, [se]);
       }
     }
 
+    const refToken = `[MC-REF:${campaign.id}]`;
+    const unsubscribeRegex = /\b(unsubscribe|opt[\s-]?out|remove me|stop emailing)\b/i;
+
+    const recipientUpdates: Array<{
+      id: string;
+      status: "UNSUBSCRIBED" | "REPLIED";
+      replyText: string;
+      repliedAt: Date;
+    }> = [];
     let newlySynced = 0;
+
     for (const recipient of campaign.recipients) {
-      const matched = emailBySender.get(recipient.candidateEmail.trim().toLowerCase());
-      if (matched && isAutoReplySender(matched.fromEmail, matched.subject)) {
+      const senderEmails = emailsBySender.get(recipient.candidateEmail.trim().toLowerCase());
+      if (!senderEmails || senderEmails.length === 0) continue;
+
+      const sentAtMs = recipient.sentAt ? recipient.sentAt.getTime() : 0;
+      const eligibleEmails = senderEmails.filter(
+        (se) =>
+          !isAutoReplySender(se.fromEmail, se.subject) &&
+          se.receivedAt.getTime() >= sentAtMs,
+      );
+      if (eligibleEmails.length === 0) continue;
+
+      // Prefer emails that correlate directly to this campaign's [MC-REF:...] token.
+      const correlated = eligibleEmails.filter((se) => {
+        const hay = `${se.subject || ""}\n${se.bodySnippet || ""}`;
+        return hay.includes(refToken);
+      });
+      const candidateEmails = correlated.length > 0 ? correlated : eligibleEmails;
+
+      const unsubMatch = candidateEmails.find((se) => {
+        const text = `${se.subject || ""}\n${se.bodySnippet || ""}`;
+        return unsubscribeRegex.test(text);
+      });
+      if (unsubMatch && recipient.status !== "UNSUBSCRIBED") {
+        recipientUpdates.push({
+          id: recipient.id,
+          status: "UNSUBSCRIBED",
+          replyText: unsubMatch.subject,
+          repliedAt: unsubMatch.receivedAt,
+        });
         continue;
       }
-      if (matched && recipient.status !== "REPLIED" && recipient.status !== "UNSUBSCRIBED") {
-        await prisma.outreachRecipient.update({
-          where: { id: recipient.id },
-          data: {
-            status: "REPLIED",
-            replyText: matched.subject,
-            repliedAt: matched.receivedAt,
-          },
+
+      const matched = candidateEmails[0];
+      if (
+        recipient.status !== "REPLIED" &&
+        recipient.status !== "ACCEPTED" &&
+        recipient.status !== "DECLINED" &&
+        recipient.status !== "UNSUBSCRIBED"
+      ) {
+        recipientUpdates.push({
+          id: recipient.id,
+          status: "REPLIED",
+          replyText: matched.subject,
+          repliedAt: matched.receivedAt,
         });
         newlySynced += 1;
       }
     }
 
-    const repliedCount = await prisma.outreachRecipient.count({
-      where: {
-        campaignId: campaign.id,
-        status: "REPLIED",
-      },
-    });
+    const repliedCount = await prisma.$transaction(async (tx) => {
+      for (const update of recipientUpdates) {
+        await tx.outreachRecipient.update({
+          where: { id: update.id },
+          data: {
+            status: update.status,
+            replyText: update.replyText,
+            repliedAt: update.repliedAt,
+          },
+        });
+      }
 
-    await prisma.outreachCampaign.update({
-      where: { id: campaign.id },
-      data: { repliedCount },
+      const count = await tx.outreachRecipient.count({
+        where: {
+          campaignId: campaign.id,
+          status: { in: ["REPLIED", "ACCEPTED", "DECLINED"] },
+        },
+      });
+
+      await tx.outreachCampaign.update({
+        where: { id: campaign.id },
+        data: { repliedCount: count },
+      });
+
+      return count;
     });
 
     const message =
@@ -663,7 +855,9 @@ router.post("/recipients/:id/record-reply", async (req: Request, res: Response) 
       return;
     }
 
-    const orgId = resolveScopedOrgId(req.user!);
+    const requestedOrgId =
+      typeof req.body?.organizationId === "string" ? req.body.organizationId : undefined;
+    const orgId = resolveScopedOrgId(req.user!, requestedOrgId);
     if (
       req.user!.role !== "SUPER_ADMIN" &&
       recipient.campaign.organizationId !== orgId
@@ -677,25 +871,29 @@ router.post("/recipients/:id/record-reply", async (req: Request, res: Response) 
       return;
     }
 
-    const updatedRecipient = await prisma.outreachRecipient.update({
-      where: { id: recipient.id },
-      data: {
-        status: "REPLIED",
-        replyText: parsed.data.replyText.trim(),
-        repliedAt: new Date(),
-      },
-    });
+    const { updatedRecipient, repliedCount } = await prisma.$transaction(async (tx) => {
+      const updated = await tx.outreachRecipient.update({
+        where: { id: recipient.id },
+        data: {
+          status: "REPLIED",
+          replyText: parsed.data.replyText.trim(),
+          repliedAt: new Date(),
+        },
+      });
 
-    const repliedCount = await prisma.outreachRecipient.count({
-      where: {
-        campaignId: recipient.campaignId,
-        status: "REPLIED",
-      },
-    });
+      const count = await tx.outreachRecipient.count({
+        where: {
+          campaignId: recipient.campaignId,
+          status: { in: ["REPLIED", "ACCEPTED", "DECLINED"] },
+        },
+      });
 
-    await prisma.outreachCampaign.update({
-      where: { id: recipient.campaignId },
-      data: { repliedCount },
+      await tx.outreachCampaign.update({
+        where: { id: recipient.campaignId },
+        data: { repliedCount: count },
+      });
+
+      return { updatedRecipient: updated, repliedCount: count };
     });
 
     res.status(200).json({

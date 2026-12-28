@@ -1,5 +1,6 @@
 import prisma, { getReadReplicaStatus, prismaRead } from "../lib/prisma";
 import { isCandidateDiscoverableToOrg, type CandidatePrivacyPrefs } from "../lib/privacy";
+import { parseExperienceYears, parseSalaryLacs } from "../lib/postgresKeywordSearch";
 import { embedText, getEmbeddingMetadata } from "./embeddingService";
 import { getEffectiveAISettings } from "./aiProvider";
 import {
@@ -24,26 +25,6 @@ import {
 } from "./qdrantService";
 
 const RRF_K = 60;
-
-function extractExperienceYears(headline: string, summary: string, experienceJson: unknown): number | null {
-  const text = `${headline} ${summary}`;
-  const m = text.match(/\b(\d{1,2}(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b/i);
-  if (m) {
-    const num = Number.parseFloat(m[1]);
-    if (Number.isFinite(num) && num >= 0 && num <= 50) return num;
-  }
-  if (Array.isArray(experienceJson) && experienceJson.length > 0) {
-    return experienceJson.length * 1.5;
-  }
-  return null;
-}
-
-function extractSalaryLakhs(val: string | null | undefined): number | null {
-  if (!val) return null;
-  const num = Number.parseFloat(val.replace(/[^0-9.]/g, ""));
-  if (!Number.isFinite(num) || num <= 0) return null;
-  return num > 1000 ? Math.round((num / 100_000) * 10) / 10 : num;
-}
 
 function extractPrivacyFlags(privacyJson: unknown): {
   visibilityMode: string;
@@ -98,13 +79,17 @@ export function buildOpenSearchDocFromCandidate(c: {
     primarySkills: string[];
     extractedText: string;
   }>;
+  applications?: Array<{ job: { organizationId: string } }>;
 }): OpenSearchCandidateDoc {
   const defResume = c.resumes[0] ?? null;
   const expArr = Array.isArray(c.experienceJson) ? c.experienceJson : [];
   const experienceText = expArr
-    .map((e: unknown) =>
-      e && typeof e === "object" ? Object.values(e as Record<string, unknown>).join(" ") : "",
-    )
+    .map((e: unknown) => {
+      if (!e || typeof e !== "object") return "";
+      return Object.values(e as Record<string, unknown>)
+        .filter((v) => typeof v === "string" || typeof v === "number")
+        .join(" ");
+    })
     .join(" ");
   const skills = c.skills.length > 0 ? c.skills : defResume?.primarySkills ?? [];
   const privacy = extractPrivacyFlags(c.privacyJson);
@@ -120,9 +105,9 @@ export function buildOpenSearchDocFromCandidate(c: {
     summary: c.summary || "",
     skills,
     experienceText,
-    experienceYears: extractExperienceYears(c.headline || "", c.summary || "", c.experienceJson),
-    expectedCtcLakhs: extractSalaryLakhs(c.expectedCtc),
-    currentCtcLakhs: extractSalaryLakhs(c.currentCtc),
+    experienceYears: parseExperienceYears(c.headline || "", c.summary || "", c.experienceJson),
+    expectedCtcLakhs: parseSalaryLacs(c.expectedCtc || ""),
+    currentCtcLakhs: parseSalaryLacs(c.currentCtc || ""),
     noticePeriod: c.noticePeriod || "",
     resumeTitle: defResume?.title ?? "",
     targetRole: defResume?.targetRole ?? "",
@@ -134,6 +119,7 @@ export function buildOpenSearchDocFromCandidate(c: {
     blockedCompanies: privacy.blockedCompanies,
     allowRecruiterDirectView: privacy.allowRecruiterDirectView,
     allowAiMatching: privacy.allowAiMatching,
+    linkedOrgIds: Array.from(new Set((c.applications ?? []).map((a) => a.job.organizationId).filter(Boolean))),
     createdAt: c.createdAt.toISOString(),
     updatedAt: c.updatedAt.toISOString(),
   };
@@ -175,11 +161,21 @@ export async function syncCandidateToSearchBackends(candidateId: string): Promis
           embedding: true,
         },
       },
+      applications: {
+        select: { job: { select: { organizationId: true } } },
+      },
     },
   });
 
   if (!candidate) {
-    await deleteCandidateFromSearchBackends(candidateId);
+    // Guard against read-replica lag deleting a newly created candidate.
+    const existsOnPrimary = await prisma.candidateProfile.findUnique({
+      where: { id: candidateId },
+      select: { id: true },
+    });
+    if (!existsOnPrimary) {
+      await deleteCandidateFromSearchBackends(candidateId);
+    }
     return {
       opensearch: { skipped: !osConfigured, ok: true },
       qdrant: { skipped: !qdrantConfigured, ok: true },
@@ -200,8 +196,12 @@ export async function syncCandidateToSearchBackends(candidateId: string): Promis
   if (qdrantConfigured) {
     const privacy = extractPrivacyFlags(candidate.privacyJson);
     const chunks: QdrantChunkInput[] = [];
+    const { getEffectiveAISettings } = await import("./aiProvider");
+    const embedSettings = await getEffectiveAISettings(
+      candidate.applications[0]?.job.organizationId ?? null,
+    );
     if (candidate.resumeChunks.length > 0) {
-      const embedMeta = getEmbeddingMetadata();
+      const embedMeta = getEmbeddingMetadata(embedSettings);
       for (const ch of candidate.resumeChunks) {
         const vec = Array.isArray(ch.embedding) ? (ch.embedding as number[]) : [];
         if (vec.length === 0) continue;
@@ -224,8 +224,8 @@ export async function syncCandidateToSearchBackends(candidateId: string): Promis
         0,
         2000,
       );
-      const vector = await embedText(summaryText);
-      const embedMeta = getEmbeddingMetadata();
+      const vector = await embedText(summaryText, embedSettings);
+      const embedMeta = getEmbeddingMetadata(embedSettings);
       chunks.push({
         candidateId: candidate.id,
         resumeId: candidate.resumes[0]?.id ?? null,
@@ -240,9 +240,20 @@ export async function syncCandidateToSearchBackends(candidateId: string): Promis
         allowAiMatching: privacy.allowAiMatching,
       });
     }
-    await deleteCandidateChunksFromQdrant(candidate.id);
-    const r = await upsertResumeChunksInQdrant(chunks);
-    qdrantResult = { skipped: false, ok: r.ok, upserted: r.upserted, error: r.error };
+    if (chunks.length > 0) {
+      const r = await upsertResumeChunksInQdrant(chunks);
+      if (r.ok) {
+        await deleteCandidateChunksFromQdrant(candidate.id, chunks.map((ch) => ({
+          candidateId: ch.candidateId,
+          resumeId: ch.resumeId,
+          section: ch.section,
+        })));
+      }
+      qdrantResult = { skipped: false, ok: r.ok, upserted: r.upserted, error: r.error };
+    } else {
+      await deleteCandidateChunksFromQdrant(candidate.id);
+      qdrantResult = { skipped: false, ok: true, upserted: 0 };
+    }
   }
 
   return { opensearch: osResult, qdrant: qdrantResult };
@@ -283,6 +294,9 @@ export async function bulkSyncCandidatesToSearchBackends(candidateIds: string[])
       resumeChunks: {
         select: { resumeId: true, section: true, text: true, embedding: true },
       },
+      applications: {
+        select: { job: { select: { organizationId: true } } },
+      },
     },
   });
 
@@ -301,21 +315,49 @@ export async function bulkSyncCandidatesToSearchBackends(candidateIds: string[])
 
   let qdrantUpserted = 0;
   if (qdrantEnabled && rows.length > 0) {
-    const embedMeta = getEmbeddingMetadata();
     const chunks: QdrantChunkInput[] = [];
+    const { getEffectiveAISettings } = await import("./aiProvider");
+    const settingsCache = new Map<string, Awaited<ReturnType<typeof getEffectiveAISettings>>>();
+    const getCachedSettings = async (orgId: string | null) => {
+      const key = orgId ?? "__global__";
+      if (!settingsCache.has(key)) {
+        settingsCache.set(key, await getEffectiveAISettings(orgId));
+      }
+      return settingsCache.get(key)!;
+    };
     for (const c of rows) {
+      const embedSettings = await getCachedSettings(c.applications[0]?.job.organizationId ?? null);
+      const embedMeta = getEmbeddingMetadata(embedSettings);
       const privacy = extractPrivacyFlags(c.privacyJson);
       const skills = c.skills.length > 0 ? c.skills : c.resumes[0]?.primarySkills ?? [];
-      for (const ch of c.resumeChunks) {
-        const vec = Array.isArray(ch.embedding) ? (ch.embedding as number[]) : [];
-        if (vec.length === 0) continue;
+      if (c.resumeChunks.length > 0) {
+        for (const ch of c.resumeChunks) {
+          const vec = Array.isArray(ch.embedding) ? (ch.embedding as number[]) : [];
+          if (vec.length === 0) continue;
+          chunks.push({
+            candidateId: c.id,
+            resumeId: ch.resumeId,
+            section: ch.section,
+            text: ch.text,
+            vector: vec,
+            embeddingModel: vec.length === embedMeta.dim ? embedMeta.model : `dim-${vec.length}`,
+            skills,
+            city: (c.city || "").trim().toLowerCase(),
+            visibilityMode: privacy.visibilityMode,
+            blockedCompanies: privacy.blockedCompanies,
+            allowAiMatching: privacy.allowAiMatching,
+          });
+        }
+      } else if (c.headline || skills.length > 0 || c.resumeText) {
+        const summaryText = `${c.headline} Skills: ${skills.join(", ")} ${c.summary} ${c.resumeText}`.slice(0, 2000);
+        const vector = await embedText(summaryText, embedSettings);
         chunks.push({
           candidateId: c.id,
-          resumeId: ch.resumeId,
-          section: ch.section,
-          text: ch.text,
-          vector: vec,
-          embeddingModel: vec.length === embedMeta.dim ? embedMeta.model : `dim-${vec.length}`,
+          resumeId: c.resumes[0]?.id ?? null,
+          section: "profile_summary",
+          text: summaryText.slice(0, 1200),
+          vector,
+          embeddingModel: embedMeta.model,
           skills,
           city: (c.city || "").trim().toLowerCase(),
           visibilityMode: privacy.visibilityMode,
@@ -325,10 +367,19 @@ export async function bulkSyncCandidatesToSearchBackends(candidateIds: string[])
       }
     }
     if (chunks.length > 0) {
-      // Remove any stale/removed chunks for these candidates before upserting replacements.
-      await Promise.all(rows.map((c) => deleteCandidateChunksFromQdrant(c.id)));
       const r = await upsertResumeChunksInQdrant(chunks);
-      if (r.ok) qdrantUpserted = r.upserted;
+      if (r.ok) {
+        qdrantUpserted = r.upserted;
+        const byCandidate = new Map<string, Array<{ candidateId: string; resumeId: string | null; section: string }>>();
+        for (const ch of chunks) {
+          const arr = byCandidate.get(ch.candidateId) ?? [];
+          arr.push({ candidateId: ch.candidateId, resumeId: ch.resumeId, section: ch.section });
+          byCandidate.set(ch.candidateId, arr);
+        }
+        for (const [cid, keep] of byCandidate.entries()) {
+          await deleteCandidateChunksFromQdrant(cid, keep);
+        }
+      }
     }
   }
 
@@ -445,6 +496,7 @@ export async function runHybridEnterpriseSearch(params: {
 
   const settings = await getEffectiveAISettings(params.organizationId);
   const queryVec = qdrantConfigured ? await embedText(params.query, settings) : [];
+  const queryEmbedMeta = getEmbeddingMetadata(settings);
 
   const [osRes, qdrantRes] = await Promise.all([
     osConfigured
@@ -452,9 +504,11 @@ export async function runHybridEnterpriseSearch(params: {
           ...params.searchParams,
           query: params.query,
           locationTerms: params.city ? [params.city] : params.searchParams?.locationTerms,
+          callerOrgId: params.organizationId,
           callerOrgName: callerOrg?.name,
           isSuperAdmin: params.isSuperAdmin,
           requireAiMatching: true,
+          requireDirectView: true,
           limit: limit * 2,
           offset: 0,
         })
@@ -462,6 +516,7 @@ export async function runHybridEnterpriseSearch(params: {
     qdrantConfigured
       ? searchQdrantVectors({
           vector: queryVec,
+          embeddingModel: queryEmbedMeta.model,
           limit: limit * 2,
           callerOrgName: callerOrg?.name,
           isSuperAdmin: params.isSuperAdmin,
@@ -475,21 +530,13 @@ export async function runHybridEnterpriseSearch(params: {
   }
 
   const fused = fuseResultsWithRrf(osRes?.hits ?? [], qdrantRes ?? []);
-  const topIds = fused.slice(0, limit * 2).map((h) => h.id);
-  if (topIds.length === 0) {
+  if (fused.length === 0) {
     const engine = osRes && qdrantRes ? "hybrid-opensearch-qdrant" : osRes ? "opensearch-only" : "qdrant-only";
     return { engine, results: [], tookMs: Date.now() - start };
   }
 
-  // Always hydrate display records & re-verify DPDP privacy against PostgreSQL Read Replica.
-  const rows = await prismaRead.candidateProfile.findMany({
-    where: { id: { in: topIds } },
-    include: {
-      user: { select: { fullName: true, email: true } },
-    },
-  });
-  const byId = new Map(rows.map((r) => [r.id, r]));
-
+  // S-016: Walk fused hits in batches until `limit` discoverable candidates are collected
+  // instead of truncating at `limit * 2` before privacy filtering.
   const results: Array<{
     candidateId: string;
     fullName: string;
@@ -505,32 +552,50 @@ export async function runHybridEnterpriseSearch(params: {
     snippet: string;
   }> = [];
 
-  for (const hit of fused) {
-    if (results.length >= limit) break;
-    const c = byId.get(hit.id);
-    if (!c) continue;
-    if (
-      !params.isSuperAdmin &&
-      !isCandidateDiscoverableToOrg(c.privacyJson, callerOrg?.name, { requireAiMatching: true })
-    ) {
-      continue;
-    }
-    const maxRrf = 2 / (RRF_K + 1);
-    const normalizedScore = Math.min(99, Math.round((hit.rrfScore / maxRrf) * 100));
-    results.push({
-      candidateId: c.id,
-      fullName: c.user.fullName,
-      email: c.user.email,
-      headline: c.headline || "Candidate",
-      city: c.city || "",
-      skills: c.skills,
-      noticePeriod: c.noticePeriod || "",
-      score: normalizedScore,
-      bm25Score: Math.round(hit.bm25Score * 1000) / 1000,
-      vectorScore: Math.round(hit.vectorScore * 1000) / 1000,
-      rrfScore: Math.round(hit.rrfScore * 10000) / 10000,
-      snippet: (hit.snippet || c.summary || c.resumeText || "").slice(0, 220),
+  const batchSize = Math.max(limit, 20);
+  const maxRrf = 2 / (RRF_K + 1);
+
+  for (let i = 0; i < fused.length && results.length < limit; i += batchSize) {
+    const batchHits = fused.slice(i, i + batchSize);
+    const batchIds = batchHits.map((h) => h.id);
+    const rows = await prismaRead.candidateProfile.findMany({
+      where: { id: { in: batchIds } },
+      take: batchIds.length,
+      include: {
+        user: { select: { fullName: true, email: true } },
+      },
     });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
+    for (const hit of batchHits) {
+      if (results.length >= limit) break;
+      const c = byId.get(hit.id);
+      if (!c) continue;
+      if (
+        !params.isSuperAdmin &&
+        !isCandidateDiscoverableToOrg(c.privacyJson, callerOrg?.name, {
+          requireAiMatching: true,
+          requireTalentPool: true,
+        })
+      ) {
+        continue;
+      }
+      const normalizedScore = Math.min(99, Math.round((hit.rrfScore / maxRrf) * 100));
+      results.push({
+        candidateId: c.id,
+        fullName: c.user.fullName,
+        email: c.user.email,
+        headline: c.headline || "Candidate",
+        city: c.city || "",
+        skills: c.skills,
+        noticePeriod: c.noticePeriod || "",
+        score: normalizedScore,
+        bm25Score: Math.round(hit.bm25Score * 1000) / 1000,
+        vectorScore: Math.round(hit.vectorScore * 1000) / 1000,
+        rrfScore: Math.round(hit.rrfScore * 10000) / 10000,
+        snippet: (hit.snippet || c.summary || c.resumeText || "").slice(0, 220),
+      });
+    }
   }
 
   const engine =
@@ -596,10 +661,11 @@ export async function backfillEnterpriseSearchIndexes(batchSize = 100): Promise<
   let qdrantUpserted = 0;
   let qdrantFailed = 0;
 
+  const effectiveBatchSize = Math.max(10, Math.min(500, batchSize));
   while (true) {
     const batch = await prisma.candidateProfile.findMany({
       ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-      take: Math.max(10, Math.min(500, batchSize)),
+      take: effectiveBatchSize,
       orderBy: { id: "asc" },
       include: {
         user: { select: { fullName: true, email: true } },
@@ -617,6 +683,9 @@ export async function backfillEnterpriseSearchIndexes(batchSize = 100): Promise<
         resumeChunks: {
           select: { resumeId: true, section: true, text: true, embedding: true },
         },
+        applications: {
+          select: { job: { select: { organizationId: true } } },
+        },
       },
     });
     if (batch.length === 0) break;
@@ -631,9 +700,21 @@ export async function backfillEnterpriseSearchIndexes(batchSize = 100): Promise<
     }
 
     if (qdrantEnabled && !qdrantError) {
-      const embedMeta = getEmbeddingMetadata();
+      const { getEffectiveAISettings } = await import("./aiProvider");
+      const settingsCache = new Map<string, Awaited<ReturnType<typeof getEffectiveAISettings>>>();
+      const getCachedSettings = async (orgId: string | null) => {
+        const key = orgId ?? "__global__";
+        if (!settingsCache.has(key)) {
+          settingsCache.set(key, await getEffectiveAISettings(orgId));
+        }
+        return settingsCache.get(key)!;
+      };
       const chunkInputs: QdrantChunkInput[] = [];
       for (const c of batch) {
+        const embedSettings = await getCachedSettings(
+          c.applications[0]?.job.organizationId ?? null,
+        );
+        const embedMeta = getEmbeddingMetadata(embedSettings);
         const privacy = extractPrivacyFlags(c.privacyJson);
         const skills = c.skills.length > 0 ? c.skills : c.resumes[0]?.primarySkills ?? [];
         if (c.resumeChunks.length > 0) {
@@ -656,7 +737,7 @@ export async function backfillEnterpriseSearchIndexes(batchSize = 100): Promise<
           }
         } else {
           const text = `${c.headline} Skills: ${skills.join(", ")} ${c.summary} ${c.resumeText}`.slice(0, 2000);
-          const vector = await embedText(text);
+          const vector = await embedText(text, embedSettings);
           chunkInputs.push({
             candidateId: c.id,
             resumeId: c.resumes[0]?.id ?? null,
@@ -674,15 +755,25 @@ export async function backfillEnterpriseSearchIndexes(batchSize = 100): Promise<
       }
       if (chunkInputs.length > 0) {
         const res = await upsertResumeChunksInQdrant(chunkInputs);
-        if (res.ok) qdrantUpserted += res.upserted;
-        else {
+        if (res.ok) {
+          qdrantUpserted += res.upserted;
+          const byCandidate = new Map<string, Array<{ candidateId: string; resumeId: string | null; section: string }>>();
+          for (const ch of chunkInputs) {
+            const arr = byCandidate.get(ch.candidateId) ?? [];
+            arr.push({ candidateId: ch.candidateId, resumeId: ch.resumeId, section: ch.section });
+            byCandidate.set(ch.candidateId, arr);
+          }
+          for (const [cid, keep] of byCandidate.entries()) {
+            await deleteCandidateChunksFromQdrant(cid, keep);
+          }
+        } else {
           qdrantFailed += chunkInputs.length;
           if (res.error) qdrantError = res.error;
         }
       }
     }
 
-    if (batch.length < batchSize) break;
+    if (batch.length < effectiveBatchSize) break;
     cursorId = batch[batch.length - 1].id;
   }
 

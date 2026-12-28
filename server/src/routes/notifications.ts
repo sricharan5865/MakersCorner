@@ -7,19 +7,98 @@ import { notificationChanges } from "../services/notificationChanges";
 
 const router = Router();
 
+const sseConnectionsByUser = new Map<string, Set<Response>>();
+const MAX_SSE_PER_USER = 5;
+
+/**
+ * Publishes a notification event to both local SSE listeners and Postgres
+ * LISTEN/NOTIFY (`tn_notifications`) so multi-replica deployments share updates.
+ * Non-blocking: DB notify failures log a warning and do not interrupt local fan-out.
+ */
+export async function publishNotificationEvent(
+  channel: string,
+  payload: Record<string, unknown> | string = {},
+): Promise<void> {
+  const userId =
+    payload && typeof payload === "object" && typeof payload.userId === "string"
+      ? payload.userId
+      : undefined;
+  const category =
+    payload && typeof payload === "object" && typeof payload.category === "string"
+      ? payload.category
+      : channel;
+
+  if (userId) {
+    notificationChanges.emit(userId, category);
+  } else {
+    notificationChanges.emit(channel, category);
+  }
+
+  const serialized = JSON.stringify({
+    channel,
+    payload,
+    emittedAt: new Date().toISOString(),
+  });
+
+  try {
+    await prisma.$executeRaw`SELECT pg_notify('tn_notifications', ${serialized})`;
+  } catch (err) {
+    console.warn(
+      "[notifications] pg_notify failed (continuing with local SSE fan-out):",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+export function closeUserNotificationStreams(userId: string): void {
+  const streams = sseConnectionsByUser.get(userId);
+  if (!streams) return;
+  for (const res of streams) {
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
+  }
+  sseConnectionsByUser.delete(userId);
+}
+
 router.get("/changes", requireAuth, (req, res) => {
   const userId = req.user!.id;
+  let streams = sseConnectionsByUser.get(userId);
+  if (!streams) {
+    streams = new Set<Response>();
+    sseConnectionsByUser.set(userId, streams);
+  }
+  if (streams.size >= MAX_SSE_PER_USER) {
+    res.status(429).json({ error: "Too many open notification streams" });
+    return;
+  }
+  streams.add(res);
   res.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
   res.flushHeaders();
-  res.write(": connected\n\n");
-  const notify = () => { res.write("data: refresh\n\n"); };
+  const safeWrite = (chunk: string) => {
+    if (res.writableEnded || res.destroyed) return;
+    try {
+      res.write(chunk);
+    } catch {
+      // client disconnected mid-write
+    }
+  };
+  safeWrite(": connected\n\n");
+  const notify = (category: string) => { safeWrite(`data: ${category.replace(/[^A-Z_]/g, "")}\n\n`); };
   notificationChanges.on(userId, notify);
-  const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), 25000);
-  const renew = setTimeout(() => res.end(), 300000);
+  const heartbeat = setInterval(() => safeWrite(": heartbeat\n\n"), 25000);
+  const renew = setTimeout(() => {
+    if (!res.writableEnded) res.end();
+  }, 300000);
   res.on("close", () => {
     clearInterval(heartbeat);
     clearTimeout(renew);
     notificationChanges.off(userId, notify);
+    const active = sseConnectionsByUser.get(userId);
+    if (active) {
+      active.delete(res);
+      if (active.size === 0) sseConnectionsByUser.delete(userId);
+    }
   });
 });
 
@@ -87,7 +166,7 @@ async function candidateNotifications(userId: string): Promise<NotificationItem[
       select: { id: true, roundType: true, company: true, role: true, scheduledAt: true, format: true },
     }),
     prisma.offer.findMany({
-      where: { candidateId: profile.id, status: { in: ["Pending Approval", "Offer Released"] } },
+      where: { candidateId: profile.id, status: "Offer Released" },
       orderBy: { updatedAt: "desc" },
       take: 2,
       select: { id: true, roleTitle: true, compensation: true, status: true, updatedAt: true },
@@ -107,8 +186,9 @@ async function candidateNotifications(userId: string): Promise<NotificationItem[
       ? prisma.job.count({
           where: {
             status: "ACTIVE",
-            // Count only live tenants' roles, not suspended ones (#111).
+            // Count only live tenants' roles, not suspended ones (#111) or expired roles.
             organization: { status: { in: ["ACTIVE", "TRIAL"] } },
+            OR: [{ applicationDeadline: null }, { applicationDeadline: { gte: now } }],
             createdAt: { gte: new Date(now.getTime() - 7 * 86_400_000) },
             skills: { hasSome: skills },
           },
@@ -165,17 +245,20 @@ async function candidateNotifications(userId: string): Promise<NotificationItem[
   return items;
 }
 
-async function employerNotifications(organizationId: string): Promise<NotificationItem[]> {
+async function employerNotifications(organizationId: string, role?: string): Promise<NotificationItem[]> {
   const now = new Date();
   const dayStart = startOfToday();
   const dayEnd = new Date(dayStart.getTime() + 86_400_000);
   const weekAhead = new Date(now.getTime() + 7 * 86_400_000);
   const slaCutoff = new Date(now.getTime() - 48 * 3_600_000);
+  const isInterviewer = role === "INTERVIEWER";
 
   const [awaitingReview, todaysInterviews, pendingOffers, overdueFeedback, closingJobs] = await Promise.all([
-    prisma.application.count({
-      where: { job: { organizationId }, stage: "Applied" },
-    }),
+    isInterviewer
+      ? Promise.resolve(0)
+      : prisma.application.count({
+          where: { job: { organizationId }, stage: "Applied" },
+        }),
     prisma.interview.count({
       where: {
         organizationId,
@@ -183,7 +266,9 @@ async function employerNotifications(organizationId: string): Promise<Notificati
         scheduledAt: { gte: dayStart, lt: dayEnd },
       },
     }),
-    prisma.offer.count({ where: { organizationId, status: "Pending Approval" } }),
+    isInterviewer
+      ? Promise.resolve(0)
+      : prisma.offer.count({ where: { organizationId, status: "Pending Approval" } }),
     prisma.interview.count({
       where: {
         organizationId,
@@ -192,16 +277,18 @@ async function employerNotifications(organizationId: string): Promise<Notificati
         feedbacks: { none: {} },
       },
     }),
-    prisma.job.findMany({
-      where: {
-        organizationId,
-        status: "ACTIVE",
-        applicationDeadline: { gte: now, lte: weekAhead },
-      },
-      orderBy: { applicationDeadline: "asc" },
-      take: 3,
-      select: { id: true, title: true, applicationDeadline: true },
-    }),
+    isInterviewer
+      ? Promise.resolve([])
+      : prisma.job.findMany({
+          where: {
+            organizationId,
+            status: "ACTIVE",
+            applicationDeadline: { gte: now, lte: weekAhead },
+          },
+          orderBy: { applicationDeadline: "asc" },
+          take: 3,
+          select: { id: true, title: true, applicationDeadline: true },
+        }),
   ]);
 
   const items: NotificationItem[] = [];
@@ -267,13 +354,63 @@ async function employerNotifications(organizationId: string): Promise<Notificati
 
 async function adminNotifications(): Promise<NotificationItem[]> {
   const now = new Date();
-  const [pendingOrgs, suspendedOrgs, newUsers] = await Promise.all([
+  const dayAgo = new Date(now.getTime() - 86_400_000);
+  const [
+    pendingOrgs,
+    suspendedOrgs,
+    newUsers,
+    failedOutbox,
+    openJobReports,
+    failedAgentRuns,
+  ] = await Promise.all([
     prisma.organization.count({ where: { status: "PENDING_APPROVAL" } }),
     prisma.organization.count({ where: { status: "SUSPENDED" } }),
     prisma.user.count({ where: { createdAt: { gte: new Date(now.getTime() - 7 * 86_400_000) } } }),
+    prisma.domainEventOutbox.count({ where: { status: "FAILED" } }),
+    prisma.jobReport.count({ where: { status: "OPEN" } }),
+    prisma.auditLog.count({
+      where: {
+        action: "AI_AGENT_RUN",
+        createdAt: { gte: dayAgo },
+        metadata: { path: ["status"], equals: "error" },
+      },
+    }),
   ]);
 
   const items: NotificationItem[] = [];
+
+  if (openJobReports > 0) {
+    items.push({
+      id: "open-job-reports",
+      title: `${openJobReports} reported job${openJobReports === 1 ? "" : "s"} awaiting review`,
+      detail: "Moderate candidate-submitted fake or abusive job reports",
+      time: "Trust & Safety",
+      to: "/admin/security",
+      createdAt: now.toISOString(),
+    });
+  }
+
+  if (failedOutbox > 0) {
+    items.push({
+      id: "failed-outbox-events",
+      title: `${failedOutbox} failed background event${failedOutbox === 1 ? "" : "s"}`,
+      detail: "Check search sync and onboarding outbox health",
+      time: "System",
+      to: "/admin",
+      createdAt: now.toISOString(),
+    });
+  }
+
+  if (failedAgentRuns > 0) {
+    items.push({
+      id: "failed-agent-runs",
+      title: `${failedAgentRuns} AI agent error${failedAgentRuns === 1 ? "" : "s"} in last 24h`,
+      detail: "Review provider errors or pause affected agents",
+      time: "24h",
+      to: "/admin/agents",
+      createdAt: now.toISOString(),
+    });
+  }
 
   if (pendingOrgs > 0) {
     items.push({
@@ -328,7 +465,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         : user.role === "SUPER_ADMIN"
           ? adminNotifications()
           : user.organizationId
-            ? employerNotifications(user.organizationId)
+            ? employerNotifications(user.organizationId, user.role)
             : Promise.resolve([]),
     ]);
 
@@ -364,6 +501,10 @@ router.patch("/:id/read", requireAuth, async (req: Request, res: Response) => {
       where: { id: notifId, userId: req.user!.id },
       data: { isRead: true },
     });
+    if (updated.count === 0) {
+      res.status(404).json({ error: "Notification not found" });
+      return;
+    }
     res.status(200).json({ ok: true, updated: updated.count });
   } catch (err) {
     handleRouteError(res, err, "notifications/read");

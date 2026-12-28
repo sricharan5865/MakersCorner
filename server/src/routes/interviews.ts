@@ -71,16 +71,106 @@ function mapInterviewStatus(raw: string): InterviewStatus | null {
   return null;
 }
 
+const TRAVEL_TIME_BUFFER_MINS = 30;
+const TRAVEL_TIME_BUFFER_MS = TRAVEL_TIME_BUFFER_MINS * 60_000;
+const ICS_SEQ_REGEX = /\[ICS_SEQ:(\d+)\]/;
+const FEEDBACK_SEAT_REGEX = /\[SEAT:([^\]]+)\]/;
+const FEEDBACK_ABSTAIN_REGEX = /^\[ABSTAIN\]\s*/;
+
+function isOnSiteFormat(format: string): boolean {
+  return /in[- ]?person|on[- ]?site|office|studio/i.test(format || "");
+}
+
+function normalizeLocation(value: string): string {
+  return (value || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function checkInterviewConflict(
+  aStart: Date,
+  aEnd: Date,
+  aFormat: string,
+  aLocation: string,
+  bStart: Date,
+  bEnd: Date,
+  bFormat: string,
+  bLocation: string,
+): "overlap" | "travel_buffer" | null {
+  if (aStart < bEnd && aEnd > bStart) return "overlap";
+  if (isOnSiteFormat(aFormat) && isOnSiteFormat(bFormat)) {
+    const locA = normalizeLocation(aLocation || aFormat);
+    const locB = normalizeLocation(bLocation || bFormat);
+    if (locA !== locB) {
+      const aBufferedEnd = new Date(aEnd.getTime() + TRAVEL_TIME_BUFFER_MS);
+      const bBufferedEnd = new Date(bEnd.getTime() + TRAVEL_TIME_BUFFER_MS);
+      if (aStart < bBufferedEnd && aBufferedEnd > bStart) {
+        return "travel_buffer";
+      }
+    }
+  }
+  return null;
+}
+
+function readIcsSequence(notes: string | null | undefined, createdAt?: Date, updatedAt?: Date): number {
+  const match = (notes || "").match(ICS_SEQ_REGEX);
+  if (match) return Math.max(0, Number.parseInt(match[1], 10) || 0);
+  if (createdAt && updatedAt && updatedAt.getTime() - createdAt.getTime() > 1000) {
+    return 1;
+  }
+  return 0;
+}
+
+function stripIcsSequenceTag(notes: string | null | undefined): string {
+  return (notes || "").replace(ICS_SEQ_REGEX, "").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function bumpIcsSequenceInNotes(
+  baseNotes: string | null | undefined,
+  createdAt?: Date,
+  updatedAt?: Date,
+): string {
+  const currentSeq = readIcsSequence(baseNotes, createdAt, updatedAt);
+  const nextSeq = currentSeq + 1;
+  const cleaned = stripIcsSequenceTag(baseNotes);
+  const tag = `[ICS_SEQ:${nextSeq}]`;
+  return cleaned ? `${cleaned}\n${tag}` : tag;
+}
+
+function normalizePanelSeat(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+}
+
+function extractFeedbackSeat(summary: string | null | undefined): string | null {
+  const match = (summary || "").match(FEEDBACK_SEAT_REGEX);
+  return match ? match[1].trim() : null;
+}
+
+function formatFeedbackResponse<
+  T extends { recommendation: Recommendation | null; summary: string },
+>(fb: T): Omit<T, "recommendation"> & { recommendation: string | null; panelSeat: string | null } {
+  const rawSummary = fb.summary || "";
+  const panelSeat = extractFeedbackSeat(rawSummary);
+  const withoutSeat = rawSummary.replace(FEEDBACK_SEAT_REGEX, "").trim();
+  const isAbstain = fb.recommendation === null && FEEDBACK_ABSTAIN_REGEX.test(withoutSeat);
+  const cleanSummary = withoutSeat.replace(FEEDBACK_ABSTAIN_REGEX, "").trim();
+  return {
+    ...fb,
+    recommendation: isAbstain ? "ABSTAIN" : fb.recommendation,
+    summary: cleanSummary,
+    panelSeat,
+  };
+}
+
 function mapRecommendation(
   raw?: string | null,
-): { value: Recommendation | null; valid: boolean } {
-  if (!raw || !raw.trim()) return { value: null, valid: true };
+): { value: Recommendation | null; isAbstain: boolean; valid: boolean } {
+  if (!raw || !raw.trim()) return { value: null, isAbstain: false, valid: true };
   const normalized = raw.trim().toUpperCase().replace(/\s+/g, "_");
-  if (normalized === "STRONG_HIRE") return { value: Recommendation.STRONG_HIRE, valid: true };
-  if (normalized === "HIRE") return { value: Recommendation.HIRE, valid: true };
-  if (normalized === "HOLD") return { value: Recommendation.HOLD, valid: true };
-  if (normalized === "NO_HIRE") return { value: Recommendation.NO_HIRE, valid: true };
-  return { value: null, valid: false };
+  if (normalized === "STRONG_HIRE") return { value: Recommendation.STRONG_HIRE, isAbstain: false, valid: true };
+  if (normalized === "HIRE") return { value: Recommendation.HIRE, isAbstain: false, valid: true };
+  if (normalized === "HOLD") return { value: Recommendation.HOLD, isAbstain: false, valid: true };
+  if (normalized === "NO_HIRE") return { value: Recommendation.NO_HIRE, isAbstain: false, valid: true };
+  if (normalized === "ABSTAIN") return { value: null, isAbstain: true, valid: true };
+  return { value: null, isAbstain: false, valid: false };
 }
 
 // Organizations were all implicitly pinned to IST (#57). This is now
@@ -165,47 +255,48 @@ function buildScheduledAt(
 const hhmmRegex = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 const publishAvailabilitySchema = z.object({
-  interviewerName: z.string().min(1, "Interviewer name is required"),
-  roleTitle: z.string().min(1, "Role title is required"),
-  roundType: z.string().min(1).default("Technical Round"),
+  interviewerName: z.string().min(1, "Interviewer name is required").max(200),
+  roleTitle: z.string().min(1, "Role title is required").max(200),
+  roundType: z.string().min(1).max(200).default("Technical Round"),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
   windowStart: z.string().regex(hhmmRegex, "windowStart must be HH:mm"),
   windowEnd: z.string().regex(hhmmRegex, "windowEnd must be HH:mm"),
   slotDurationMins: z.coerce.number().int().min(10).max(180).default(45),
-  format: z.string().min(1).default("Google Meet Video Call"),
-  organizationId: z.string().optional(),
+  format: z.string().min(1).max(200).default("Google Meet Video Call"),
+  organizationId: z.string().max(100).optional(),
 });
 
 const bookSlotSchema = z.object({
-  slotId: z.string().min(1, "slotId is required"),
-  applicationId: z.string().min(1, "Select an application to book this slot"),
-  candidateName: z.string().optional(),
-  bookedByCandidateName: z.string().optional(),
+  slotId: z.string().min(1, "slotId is required").max(100),
+  applicationId: z.string().min(1, "Select an application to book this slot").max(100),
+  candidateName: z.string().max(120).optional(),
+  bookedByCandidateName: z.string().max(120).optional(),
 });
 
 const createInterviewSchema = z.object({
   title: z.string().min(1, "Interview title is required").max(200),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
   candidateName: z.string().min(1, "Candidate name is required").max(120),
-  candidateId: z.string().optional(),
+  candidateId: z.string().max(100).optional(),
   company: z.string().min(1, "Company name is required").max(160).optional(),
   role: z.string().min(1, "Role is required").max(160),
   roundType: z.string().min(1).max(120).default("Technical Round"),
-  scheduledAt: z.string().optional(),
-  date: z.string().optional(),
-  startTime: z.string().optional(),
+  scheduledAt: z.string().max(100).optional(),
+  date: z.string().max(32).optional(),
+  startTime: z.string().max(32).optional(),
   durationMins: z.coerce.number().int().min(10).max(240).default(45),
   format: z.string().min(1).max(120).default("Google Meet Video Call"),
   meetingLink: z.string().max(500).default(""),
   panelMembers: z.array(z.string().max(120)).max(20).default([]),
   notes: z.string().max(4000).default(""),
-  applicationId: z.string().optional(),
+  applicationId: z.string().max(100).optional(),
 });
 
 const updateStatusSchema = z.object({
-  status: z.string().min(1, "Status is required"),
-  scheduledAt: z.string().optional(),
+  status: z.string().min(1, "Status is required").max(60),
+  scheduledAt: z.string().max(100).optional(),
   notes: z.string().max(4000).optional(),
+  meetingLink: z.string().max(500).optional(),
 });
 
 const submitFeedbackSchema = z.object({
@@ -221,6 +312,8 @@ const submitFeedbackSchema = z.object({
   communicationScore: z.coerce.number().int().min(1).max(5).optional(),
   cultureScore: z.coerce.number().int().min(1).max(5).optional(),
   recommendation: z.string().max(40).optional(),
+  abstainReason: z.string().max(1000).optional(),
+  panelSeat: z.string().trim().max(120).optional(),
   strengths: z.string().max(2000).default(""),
   concerns: z.string().max(2000).default(""),
   summary: z.string().max(4000).default(""),
@@ -330,6 +423,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         ? await prisma.application.findMany({
             where: { candidateId },
             select: { job: { select: { organizationId: true } } },
+            take: 200,
           })
         : [];
       const appliedOrgIds = Array.from(
@@ -350,15 +444,26 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
       availabilityWhere = { organizationId: user.organizationId };
     }
 
-    const [interviews, availabilities] = await Promise.all([
+    const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+    const limit = Math.min(500, Math.max(1, Number.parseInt(String(req.query.limit ?? "200"), 10) || 200));
+    const skip = (page - 1) * limit;
+
+    const availPage = Math.max(1, Number.parseInt(String(req.query.availabilityPage ?? "1"), 10) || 1);
+    const availLimit = Math.min(200, Math.max(1, Number.parseInt(String(req.query.availabilityLimit ?? "100"), 10) || 100));
+    const availSkip = (availPage - 1) * availLimit;
+
+    const [interviews, totalInterviews, availabilities, totalAvailabilities] = await Promise.all([
       prisma.interview.findMany({
         where: interviewWhere,
+        ...(isCandidate ? { omit: { notes: true } } : {}),
         include: {
           slot: { select: { id: true, availabilityId: true } },
         },
         orderBy: { scheduledAt: "asc" },
-        take: 500,
+        skip,
+        take: limit,
       }),
+      prisma.interview.count({ where: interviewWhere }),
       prisma.interviewerAvailability.findMany({
         where: availabilityWhere,
         include: {
@@ -381,7 +486,10 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
           },
         },
         orderBy: { createdAt: "desc" },
+        skip: availSkip,
+        take: availLimit,
       }),
+      prisma.interviewerAvailability.count({ where: availabilityWhere }),
     ]);
 
     const interviewIds = interviews.map((i) => i.id);
@@ -401,6 +509,7 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
                 : {}),
             },
             orderBy: { submittedAt: "desc" },
+            take: 1000,
           });
 
     // Blind scorecards (#172): INTERVIEWER only sees peer feedback on an interview
@@ -417,7 +526,19 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
           })()
         : rawFeedbacks;
 
-    res.status(200).json({ interviews, availabilities, feedbacks });
+    res.status(200).json({
+      interviews,
+      availabilities,
+      feedbacks: feedbacks.map(formatFeedbackResponse),
+      totals: {
+        interviews: totalInterviews,
+        availabilities: totalAvailabilities,
+      },
+      hasMore: {
+        interviews: skip + interviews.length < totalInterviews,
+        availabilities: availSkip + availabilities.length < totalAvailabilities,
+      },
+    });
   } catch (err) {
     handleRouteError(res, err, "interviews/list");
   }
@@ -486,43 +607,46 @@ router.post(
         return;
       }
 
-      const existingSameDay = await prisma.interviewerAvailability.findMany({
-        where: { interviewerId, date: data.date },
-        select: { windowStart: true, windowEnd: true },
-      });
-      const hasOverlap = existingSameDay.some(
-        (w) => data.windowStart < w.windowEnd && data.windowEnd > w.windowStart,
-      );
-      if (hasOverlap) {
-        res.status(409).json({
-          error: "This window overlaps with an existing availability window on the same date",
+      const availability = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`avail:${interviewerId}:${data.date}`}))`;
+        const existingSameDay = await tx.interviewerAvailability.findMany({
+          where: { interviewerId, date: data.date },
+          select: { windowStart: true, windowEnd: true },
+          take: 100,
         });
-        return;
-      }
-
-      const availability = await prisma.interviewerAvailability.create({
-        data: {
-          interviewerId,
-          interviewerName: data.interviewerName.trim(),
-          organizationId,
-          roleTitle: data.roleTitle.trim(),
-          roundType: data.roundType.trim(),
-          date: data.date,
-          windowStart: data.windowStart,
-          windowEnd: data.windowEnd,
-          slotDurationMins: data.slotDurationMins,
-          format: data.format.trim(),
-          slots: {
-            create: slicedSlots,
+        const hasOverlap = existingSameDay.some(
+          (w) => data.windowStart < w.windowEnd && data.windowEnd > w.windowStart,
+        );
+        if (hasOverlap) {
+          throw Object.assign(
+            new Error("This window overlaps with an existing availability window on the same date"),
+            { statusCode: 409 },
+          );
+        }
+        return tx.interviewerAvailability.create({
+          data: {
+            interviewerId,
+            interviewerName: data.interviewerName.trim(),
+            organizationId,
+            roleTitle: data.roleTitle.trim(),
+            roundType: data.roundType.trim(),
+            date: data.date,
+            windowStart: data.windowStart,
+            windowEnd: data.windowEnd,
+            slotDurationMins: data.slotDurationMins,
+            format: data.format.trim(),
+            slots: {
+              create: slicedSlots,
+            },
           },
-        },
-        include: {
-          organization: { select: { id: true, name: true } },
-          interviewer: { select: { id: true, role: true } },
-          slots: {
-            orderBy: { startTime: "asc" },
+          include: {
+            organization: { select: { id: true, name: true } },
+            interviewer: { select: { id: true, role: true } },
+            slots: {
+              orderBy: { startTime: "asc" },
+            },
           },
-        },
+        });
       });
 
       res.status(201).json({ availability });
@@ -594,8 +718,9 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
         orderBy: { updatedAt: "desc" },
       });
       if (!bookedApplication) {
-        throw new PastSlotError(
-          "No active eligible application found for this organization",
+        throw Object.assign(
+          new Error("No eligible active application found for this slot booking"),
+          { statusCode: data.applicationId ? 404 : 409 },
         );
       }
 
@@ -624,11 +749,12 @@ router.post("/book-slot", requireAuth, bookSlotRateLimiter, async (req: Request,
             in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE],
           },
           scheduledAt: {
-            gte: new Date(scheduledAt.getTime() - 4 * 60 * 60_000),
             lte: scheduledEnd,
           },
         },
         select: { id: true, scheduledAt: true, durationMins: true },
+        orderBy: { scheduledAt: "desc" },
+        take: 200,
       });
       const overlapsExisting = nearbyBookings.some((other) => {
         const otherEnd = new Date(
@@ -802,6 +928,19 @@ router.post(
         ? await resolveOrganizationId(data.organizationId || req.user?.organizationId)
         : req.user!.organizationId!;
 
+      if (validApplicationId && data.applicationId) {
+        const appOrg = await prisma.application.findUnique({
+          where: { id: validApplicationId },
+          select: { job: { select: { organizationId: true } } },
+        });
+        if (appOrg && appOrg.job.organizationId !== organizationId) {
+          res.status(400).json({
+            error: "Application does not belong to the specified organization",
+          });
+          return;
+        }
+      }
+
       // An employer could attach any candidate id (#63); the candidate must be
       // in this organization's pipeline.
       if (resolvedCandidateId) {
@@ -817,77 +956,130 @@ router.post(
         }
       }
 
-      // Direct scheduling skipped conflict detection entirely (#62).
       const requestedEnd = new Date(
         scheduledAt.getTime() + data.durationMins * 60_000,
       );
-      const nearby = await prisma.interview.findMany({
-        where: {
-          organizationId,
-          status: { in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE] },
-          scheduledAt: {
-            gte: new Date(scheduledAt.getTime() - 4 * 60 * 60_000),
-            lte: new Date(scheduledAt.getTime() + 4 * 60 * 60_000),
-          },
-        },
-        select: {
-          id: true,
-          scheduledAt: true,
-          durationMins: true,
-          candidateId: true,
-          panelMembers: true,
-        },
-      });
-      const conflictsWith = nearby.find((other) => {
-        const otherEnd = new Date(
-          other.scheduledAt.getTime() + (other.durationMins || 45) * 60_000,
-        );
-        const overlaps =
-          scheduledAt < otherEnd && requestedEnd > other.scheduledAt;
-        if (!overlaps) return false;
-        const sameCandidate =
-          Boolean(resolvedCandidateId) && other.candidateId === resolvedCandidateId;
-        const sharedPanel = other.panelMembers.some((member) =>
-          data.panelMembers.includes(member),
-        );
-        return sameCandidate || sharedPanel;
-      });
-      if (conflictsWith) {
-        res.status(409).json({
-          error:
-            "A conflicting interview already exists for this candidate or panel member at that time.",
-          conflictId: conflictsWith.id,
-        });
-        return;
-      }
-
+      const normalizedRequestedPanel = new Set(
+        data.panelMembers.map((m) => m.trim().toLowerCase()).filter(Boolean),
+      );
       const companyName = isSuperAdmin
         ? (data.company?.trim() || "Organization")
         : (req.user!.organizationName || data.company?.trim() || "Organization");
 
-      const interview = await prisma.interview.create({
-        data: {
-          // Never null: an organization-less interview was unreachable by every
-          // employer through the authorization helper (#64).
-          organizationId,
-          applicationId: validApplicationId,
-          candidateId: resolvedCandidateId,
-          title: data.title.trim(),
-          candidateName: data.candidateName.trim(),
-          company: companyName,
-          role: data.role.trim(),
-          roundType: data.roundType.trim(),
-          scheduledAt,
-          durationMins: data.durationMins,
-          format: data.format.trim(),
-          meetingLink: data.meetingLink.trim(),
-          panelMembers: data.panelMembers,
-          status: InterviewStatus.SCHEDULED,
-          notes: data.notes.trim(),
-        },
-        include: {
-          slot: { select: { id: true, availabilityId: true } },
-        },
+      const interview = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`sched:${organizationId}`}))`;
+        const conflictOrConditions: Array<Record<string, unknown>> = [
+          { organizationId },
+        ];
+        if (resolvedCandidateId) {
+          conflictOrConditions.push({ candidateId: resolvedCandidateId });
+        }
+        const nearby = await tx.interview.findMany({
+          where: {
+            OR: conflictOrConditions,
+            status: { in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE] },
+            scheduledAt: {
+              lte: new Date(requestedEnd.getTime() + TRAVEL_TIME_BUFFER_MS),
+            },
+          },
+          select: {
+            id: true,
+            scheduledAt: true,
+            durationMins: true,
+            candidateId: true,
+            panelMembers: true,
+            organizationId: true,
+            format: true,
+            meetingLink: true,
+          },
+          orderBy: { scheduledAt: "desc" },
+          take: 200,
+        });
+        let conflictReason: "overlap" | "travel_buffer" | null = null;
+        const conflictsWith = nearby.find((other) => {
+          const otherEnd = new Date(
+            other.scheduledAt.getTime() + (other.durationMins || 45) * 60_000,
+          );
+          const sameCandidate =
+            Boolean(resolvedCandidateId) && other.candidateId === resolvedCandidateId;
+          const sharedPanel =
+            other.organizationId === organizationId &&
+            other.panelMembers.some((member) =>
+              normalizedRequestedPanel.has(member.trim().toLowerCase()),
+            );
+          if (!sameCandidate && !sharedPanel) return false;
+          const reason = checkInterviewConflict(
+            scheduledAt,
+            requestedEnd,
+            data.format,
+            data.meetingLink,
+            other.scheduledAt,
+            otherEnd,
+            other.format,
+            other.meetingLink,
+          );
+          if (reason) {
+            conflictReason = reason;
+            return true;
+          }
+          return false;
+        });
+        if (conflictsWith) {
+          throw Object.assign(
+            new Error(
+              conflictReason === "travel_buffer"
+                ? `A ${TRAVEL_TIME_BUFFER_MINS}-minute travel-time buffer is required between consecutive on-site interviews at different locations.`
+                : "A conflicting interview already exists for this candidate or panel member at that time.",
+            ),
+            { statusCode: 409 },
+          );
+        }
+
+        const createdInterview = await tx.interview.create({
+          data: {
+            // Never null: an organization-less interview was unreachable by every
+            // employer through the authorization helper (#64).
+            organizationId,
+            applicationId: validApplicationId,
+            candidateId: resolvedCandidateId,
+            title: data.title.trim(),
+            candidateName: data.candidateName.trim(),
+            company: companyName,
+            role: data.role.trim(),
+            roundType: data.roundType.trim(),
+            scheduledAt,
+            durationMins: data.durationMins,
+            format: data.format.trim(),
+            meetingLink: data.meetingLink.trim(),
+            panelMembers: data.panelMembers,
+            status: InterviewStatus.SCHEDULED,
+            notes: data.notes.trim(),
+          },
+          include: {
+            slot: { select: { id: true, availabilityId: true } },
+          },
+        });
+
+        if (validApplicationId) {
+          const linkedApp = await tx.application.findUnique({
+            where: { id: validApplicationId },
+            select: { stage: true },
+          });
+          if (
+            linkedApp &&
+            ["Applied", "Under review", "Shortlisted", "Assessment"].includes(linkedApp.stage)
+          ) {
+            await applyApplicationStageTransition(tx, {
+              applicationId: validApplicationId,
+              toStage: "Interview",
+              actorId: await resolveActorId(req.user),
+              actorEmail: req.user?.email ?? null,
+              note: `Interview scheduled (${data.roundType.trim()})`,
+            });
+          }
+        }
+
+        return createdInterview;
       });
 
       if (resolvedCandidateId) {
@@ -924,14 +1116,19 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
     return;
   }
 
-  if (
-    req.user!.role === "CANDIDATE" &&
-    mappedStatus !== InterviewStatus.PENDING_RESCHEDULE
-  ) {
-    res.status(403).json({
-      error: "Candidates may only request a reschedule",
-    });
-    return;
+  if (req.user!.role === "CANDIDATE") {
+    if (mappedStatus !== InterviewStatus.PENDING_RESCHEDULE) {
+      res.status(403).json({
+        error: "Candidates may only request a reschedule",
+      });
+      return;
+    }
+    if (parsed.data.notes !== undefined || parsed.data.scheduledAt !== undefined) {
+      res.status(403).json({
+        error: "Candidates cannot directly edit interview notes or scheduled time",
+      });
+      return;
+    }
   }
 
   let parsedScheduledAt: Date | undefined;
@@ -957,6 +1154,13 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
         status: true,
         candidateId: true,
         slotId: true,
+        scheduledAt: true,
+        format: true,
+        meetingLink: true,
+        notes: true,
+        createdAt: true,
+        updatedAt: true,
+        panelMembers: true,
         applicationId: true,
         candidateName: true,
         durationMins: true,
@@ -968,6 +1172,7 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
         },
         application: {
           select: {
+            candidateId: true,
             candidate: { select: { userId: true } },
             job: { select: { organizationId: true } },
           },
@@ -1001,67 +1206,142 @@ router.patch("/:id/status", requireAuth, async (req: Request, res: Response) => 
       return;
     }
 
-    // Re-check conflicts when a new time is proposed; a reschedule used to
-    // skip the overlap check that direct scheduling performs.
-    const proposal = parsedScheduledAt;
-    if (proposal && existing.candidateId) {
-      const proposalEnd = new Date(
-        proposal.getTime() + Math.max(15, existing.durationMins || 45) * 60_000,
-      );
-      const others = await prisma.interview.findMany({
-        where: {
-          id: { not: existing.id },
-          candidateId: existing.candidateId,
-          status: {
-            in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE],
-          },
-          scheduledAt: {
-            gte: new Date(proposal.getTime() - 4 * 60 * 60_000),
-            lte: proposalEnd,
-          },
-        },
-        select: { id: true, scheduledAt: true, durationMins: true },
+    if (
+      mappedStatus === InterviewStatus.COMPLETED &&
+      (parsedScheduledAt ?? existing.scheduledAt).getTime() > Date.now()
+    ) {
+      res.status(400).json({
+        error: "Cannot mark an interview as completed before its scheduled start time.",
       });
-      const clash = others.find((other) => {
-        const otherEnd = new Date(
-          other.scheduledAt.getTime() + other.durationMins * 60_000,
-        );
-        return proposal < otherEnd && proposalEnd > other.scheduledAt;
-      });
-      if (clash) {
-        res.status(409).json({
-          error: "The candidate already has an interview at that time",
-          conflictId: clash.id,
-        });
-        return;
-      }
+      return;
     }
 
     const interview = await prisma.$transaction(async (tx) => {
+      const orgLockKey = existing.organizationId || existing.slot?.availability?.organizationId || existing.application?.job?.organizationId || "global";
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`sched:${orgLockKey}`}))`;
+      // Re-check conflicts when a new time is proposed (candidate + normalized panel members).
+      const proposal = parsedScheduledAt;
+      if (proposal) {
+        const effectiveCandidateId =
+          existing.candidateId ??
+          existing.slot?.bookedByCandidateId ??
+          existing.application?.candidateId ??
+          null;
+        const normalizedPanel = new Set(
+          (existing.panelMembers ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean),
+        );
+        const proposalEnd = new Date(
+          proposal.getTime() + Math.max(15, existing.durationMins || 45) * 60_000,
+        );
+        const orConditions: Array<Record<string, unknown>> = [];
+        if (effectiveCandidateId) {
+          orConditions.push({ candidateId: effectiveCandidateId });
+        }
+        if (normalizedPanel.size > 0 && orgLockKey !== "global") {
+          orConditions.push({ organizationId: orgLockKey });
+        }
+        if (orConditions.length > 0) {
+          const others = await tx.interview.findMany({
+            where: {
+              id: { not: existing.id },
+              OR: orConditions,
+              status: {
+                in: [InterviewStatus.SCHEDULED, InterviewStatus.PENDING_RESCHEDULE],
+              },
+              scheduledAt: {
+                lte: new Date(proposalEnd.getTime() + TRAVEL_TIME_BUFFER_MS),
+              },
+            },
+            select: {
+              id: true,
+              scheduledAt: true,
+              durationMins: true,
+              candidateId: true,
+              panelMembers: true,
+              format: true,
+              meetingLink: true,
+            },
+            orderBy: { scheduledAt: "desc" },
+            take: 200,
+          });
+          let clashReason: "overlap" | "travel_buffer" | null = null;
+          const clash = others.find((other) => {
+            const otherEnd = new Date(
+              other.scheduledAt.getTime() + Math.max(15, other.durationMins || 45) * 60_000,
+            );
+            const sameCandidate = Boolean(effectiveCandidateId) && other.candidateId === effectiveCandidateId;
+            const sharedPanel = other.panelMembers.some((m) => normalizedPanel.has(m.trim().toLowerCase()));
+            if (!sameCandidate && !sharedPanel) return false;
+            const reason = checkInterviewConflict(
+              proposal,
+              proposalEnd,
+              existing.format,
+              parsed.data.meetingLink !== undefined ? parsed.data.meetingLink.trim() : existing.meetingLink,
+              other.scheduledAt,
+              otherEnd,
+              other.format,
+              other.meetingLink,
+            );
+            if (reason) {
+              clashReason = reason;
+              return true;
+            }
+            return false;
+          });
+          if (clash) {
+            throw Object.assign(
+              new Error(
+                clashReason === "travel_buffer"
+                  ? `A ${TRAVEL_TIME_BUFFER_MINS}-minute travel-time buffer is required between consecutive on-site interviews at different locations.`
+                  : "A conflicting interview already exists for this candidate or panel member at that time",
+              ),
+              { statusCode: 409 },
+            );
+          }
+        }
+      }
+
       const isCancelling = mappedStatus === InterviewStatus.CANCELLED;
       // Moving the interview to a new time releases the slot it held; the old
       // code kept it booked forever.
       const isRescheduling = Boolean(parsedScheduledAt && existing.slotId);
       const shouldFreeSlot = isCancelling || isRescheduling;
       const previousSlotId = existing.slotId;
+      const slotIsFuture = existing.scheduledAt.getTime() > Date.now();
+      const willDetachSlot = shouldFreeSlot && slotIsFuture && Boolean(previousSlotId);
+      const timeChanged = Boolean(
+        parsedScheduledAt && parsedScheduledAt.getTime() !== existing.scheduledAt.getTime(),
+      );
+      const locationChanged =
+        parsed.data.meetingLink !== undefined &&
+        parsed.data.meetingLink.trim() !== existing.meetingLink;
+      const nextNotes =
+        timeChanged || locationChanged
+          ? bumpIcsSequenceInNotes(
+              parsed.data.notes !== undefined ? parsed.data.notes : existing.notes,
+              existing.createdAt,
+              existing.updatedAt,
+            )
+          : parsed.data.notes !== undefined
+            ? parsed.data.notes.trim()
+            : undefined;
       const updated = await tx.interview.update({
         where: { id: existing.id },
         data: {
           status: mappedStatus,
           ...(parsedScheduledAt ? { scheduledAt: parsedScheduledAt } : {}),
-          ...(parsed.data.notes !== undefined
-            ? { notes: parsed.data.notes.trim() }
-            : {}),
+          ...(locationChanged ? { meetingLink: parsed.data.meetingLink!.trim() } : {}),
+          ...(nextNotes !== undefined ? { notes: nextNotes } : {}),
           // Detach the slot before freeing it, so a released slot can never be
           // re-booked while a cancelled interview still points at it (#59).
-          ...(shouldFreeSlot ? { slotId: null } : {}),
+          ...(willDetachSlot ? { slotId: null } : {}),
         },
         include: {
           slot: { select: { id: true, availabilityId: true } },
         },
       });
 
-      if (shouldFreeSlot && previousSlotId) {
+      if (willDetachSlot && previousSlotId) {
         await tx.timeSlot.update({
           where: { id: previousSlotId },
           data: {
@@ -1131,7 +1411,15 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
   const rec = mapRecommendation(data.recommendation);
   if (!rec.valid) {
     res.status(400).json({
-      error: "Recommendation must be one of STRONG_HIRE, HIRE, HOLD, or NO_HIRE",
+      error: "Recommendation must be one of STRONG_HIRE, HIRE, HOLD, NO_HIRE, or ABSTAIN",
+    });
+    return;
+  }
+
+  const effectiveAbstainReason = (data.abstainReason || data.summary || "").trim();
+  if (rec.isAbstain && !effectiveAbstainReason) {
+    res.status(400).json({
+      error: "A brief reason is required when selecting Abstain",
     });
     return;
   }
@@ -1147,6 +1435,7 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
     communicationScore === null &&
     cultureScore === null &&
     !rec.value &&
+    !rec.isAbstain &&
     !data.summary.trim()
   ) {
     res.status(400).json({ error: "Provide at least one rating, recommendation, or summary" });
@@ -1165,6 +1454,7 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
         applicationId: true,
         candidateName: true,
         durationMins: true,
+        panelMembers: true,
         slot: {
           select: {
             bookedByCandidateId: true,
@@ -1203,19 +1493,50 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
     const reviewerId = req.user!.id;
     const reviewerName = req.user!.fullName;
     const reviewerRole = req.user!.role;
-
-    const duplicate = await prisma.interviewFeedback.findUnique({
-      where: { interviewId_reviewerId: { interviewId: existing.id, reviewerId } },
-      select: { id: true },
+    const explicitSeat = data.panelSeat ? normalizePanelSeat(data.panelSeat) : "";
+    const matchedPanelMember = (existing.panelMembers || []).find((m) => {
+      const norm = m.trim().toLowerCase();
+      return norm && (norm === reviewerName.trim().toLowerCase() || (req.user!.email && norm === req.user!.email.toLowerCase()));
     });
-    if (duplicate) {
-      res.status(409).json({
-        error: "You have already submitted feedback for this interview",
-      });
-      return;
-    }
+    const resolvedSeat = explicitSeat || (matchedPanelMember ? normalizePanelSeat(matchedPanelMember) : "");
 
     const feedback = await prisma.$transaction(async (tx) => {
+      // Serialize feedback submissions per interview so a replacement interviewer
+      // cannot race past seat-based vote deduplication (MC-078).
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`feedback:${existing.id}`}))`;
+
+      const existingFeedbacks = await tx.interviewFeedback.findMany({
+        where: { interviewId: existing.id },
+        select: { id: true, reviewerId: true, summary: true },
+      });
+
+      if (existingFeedbacks.some((f) => f.reviewerId === reviewerId)) {
+        throw Object.assign(
+          new Error("You have already submitted feedback for this interview"),
+          { statusCode: 409 },
+        );
+      }
+
+      if (resolvedSeat) {
+        const seatTaken = existingFeedbacks.some(
+          (f) => extractFeedbackSeat(f.summary) === resolvedSeat,
+        );
+        if (seatTaken) {
+          throw Object.assign(
+            new Error(
+              "A vote for this panel seat has already been recorded. A replacement interviewer cannot double-vote for the same seat.",
+            ),
+            { statusCode: 409 },
+          );
+        }
+      }
+
+      const summaryParts: string[] = [];
+      if (rec.isAbstain) summaryParts.push("[ABSTAIN]");
+      const baseSummary = rec.isAbstain ? effectiveAbstainReason : data.summary.trim();
+      if (baseSummary) summaryParts.push(baseSummary);
+      if (resolvedSeat) summaryParts.push(`[SEAT:${resolvedSeat}]`);
+
       const created = await tx.interviewFeedback.create({
         data: {
           interviewId: existing.id,
@@ -1229,7 +1550,7 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
           recommendation: rec.value,
           strengths: data.strengths.trim(),
           concerns: data.concerns.trim(),
-          summary: data.summary.trim(),
+          summary: summaryParts.join(" "),
           sharedWithCandidate: data.sharedWithCandidate,
         },
       });
@@ -1239,7 +1560,7 @@ router.post("/:id/feedback", requireAuth, async (req: Request, res: Response) =>
       return created;
     });
 
-    res.status(201).json({ feedback });
+    res.status(201).json({ feedback: formatFeedbackResponse(feedback) });
   } catch (err) {
     handleRouteError(res, err, "interviews/submit-feedback");
   }
@@ -1289,11 +1610,13 @@ router.patch(
       const isAuthor =
         feedback.reviewerId === req.user!.id &&
         feedback.interviewId === String(req.params.id);
-      const isOrgAdmin =
+      const isOrgOps =
         req.user!.role === "SUPER_ADMIN" ||
-        (interviewOrgId != null && interviewOrgId === req.user!.organizationId);
+        (["RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN"].includes(req.user!.role) &&
+          interviewOrgId != null &&
+          interviewOrgId === req.user!.organizationId);
 
-      if (!isAuthor && !isOrgAdmin) {
+      if (!isAuthor && !isOrgOps) {
         res.status(403).json({ error: "You do not have permission to change this feedback" });
         return;
       }
@@ -1310,14 +1633,21 @@ router.patch(
             roundType: true,
             company: true,
             candidate: { select: { userId: true } },
+            application: { select: { candidate: { select: { userId: true } } } },
+            slot: { select: { bookedByCandidate: { select: { userId: true } } } },
           },
         });
-        if (interviewRow?.candidate?.userId) {
-          void notifyUser(interviewRow.candidate.userId, {
+        const recipientUserId =
+          interviewRow?.candidate?.userId ??
+          interviewRow?.application?.candidate?.userId ??
+          interviewRow?.slot?.bookedByCandidate?.userId ??
+          null;
+        if (recipientUserId) {
+          void notifyUser(recipientUserId, {
             organizationId: interviewOrgId,
             category: "INTERVIEW",
-            title: `Interview feedback shared · ${interviewRow.company}`,
-            detail: `Feedback for your ${interviewRow.roundType} interview is now available.`,
+            title: `Interview feedback shared · ${interviewRow?.company || "Organization"}`,
+            detail: `Feedback for your ${interviewRow?.roundType || "interview"} interview is now available.`,
             to: "/candidate/interviews",
           });
         }
@@ -1337,8 +1667,18 @@ router.get("/:id/ics", requireAuth, async (req: Request, res: Response) => {
       where: { id: String(req.params.id) },
       include: {
         candidate: { select: { userId: true } },
-        slot: { select: { availability: { select: { organizationId: true } } } },
-        application: { select: { job: { select: { organizationId: true } } } },
+        slot: {
+          select: {
+            bookedByCandidateId: true,
+            availability: { select: { organizationId: true } },
+          },
+        },
+        application: {
+          select: {
+            candidate: { select: { userId: true } },
+            job: { select: { organizationId: true } },
+          },
+        },
       },
     });
     if (!interview) {
@@ -1351,20 +1691,33 @@ router.get("/:id/ics", requireAuth, async (req: Request, res: Response) => {
       interview.application?.job?.organizationId ??
       null;
     const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
-    const isCandidate = req.user!.role === "CANDIDATE" && interview.candidate?.userId === req.user!.id;
+    const callerCandidateId =
+      req.user!.role === "CANDIDATE" ? await resolveCandidateProfileId(req.user!) : null;
+    const isCandidate =
+      req.user!.role === "CANDIDATE" &&
+      (interview.candidate?.userId === req.user!.id ||
+        interview.application?.candidate?.userId === req.user!.id ||
+        (Boolean(callerCandidateId) && interview.slot?.bookedByCandidateId === callerCandidateId));
     const isOrgUser = EMPLOYER_ROLES.has(req.user!.role) && orgId != null && orgId === req.user!.organizationId;
     if (!isSuperAdmin && !isCandidate && !isOrgUser) {
       res.status(403).json({ error: "You do not have permission to download this invite" });
       return;
     }
+    const sequence = readIcsSequence(
+      interview.notes,
+      interview.createdAt,
+      interview.updatedAt,
+    );
+    const cleanNotes = stripIcsSequenceTag(interview.notes);
     const ics = generateInterviewIcs({
       uid: interview.id,
+      sequence,
       title: `${interview.roundType}: ${interview.role} (${interview.company})`,
       description: [
         `Candidate: ${interview.candidateName}`,
         `Format: ${interview.format}`,
         interview.meetingLink ? `Meeting link: ${interview.meetingLink}` : "",
-        !isCandidate && interview.notes ? `Notes: ${interview.notes}` : "",
+        !isCandidate && cleanNotes ? `Notes: ${cleanNotes}` : "",
       ].filter(Boolean).join("\n"),
       location: interview.meetingLink || interview.format,
       start: interview.scheduledAt,
@@ -1379,40 +1732,72 @@ router.get("/:id/ics", requireAuth, async (req: Request, res: Response) => {
   }
 });
 
+const accommodationSchema = z
+  .object({
+    note: z.string().trim().min(1, "Please describe the accommodation you need").max(600),
+  })
+  .strict();
+
 // POST /api/interviews/:id/accommodation — Candidate accessibility/accommodation request (#261)
 router.post("/:id/accommodation", requireAuth, requireRole("CANDIDATE"), async (req: Request, res: Response) => {
-  const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 600) : "";
-  if (!note) {
-    res.status(400).json({ error: "Please describe the accommodation you need" });
+  const parsed = accommodationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Please describe the accommodation you need",
+    });
     return;
   }
+  const note = parsed.data.note;
   try {
     const candidateId = await resolveCandidateProfileId(req.user!);
     const interview = await prisma.interview.findUnique({
       where: { id: String(req.params.id) },
       select: {
         id: true,
+        status: true,
         candidateId: true,
         candidateName: true,
         organizationId: true,
         roundType: true,
         role: true,
-        notes: true,
+        application: { select: { candidateId: true } },
+        slot: { select: { bookedByCandidateId: true } },
       },
     });
     if (!interview) {
       res.status(404).json({ error: "Interview not found" });
       return;
     }
-    if (!candidateId || interview.candidateId !== candidateId) {
+    if (
+      interview.status === InterviewStatus.CANCELLED ||
+      interview.status === InterviewStatus.COMPLETED
+    ) {
+      res.status(400).json({
+        error: `Cannot request accommodations for a ${interview.status.toLowerCase()} interview`,
+      });
+      return;
+    }
+    const ownsInterview =
+      Boolean(candidateId) &&
+      (interview.candidateId === candidateId ||
+        interview.application?.candidateId === candidateId ||
+        interview.slot?.bookedByCandidateId === candidateId);
+    if (!ownsInterview) {
       res.status(403).json({ error: "You do not have permission to update this interview" });
       return;
     }
     const stamp = `[Accommodation Request ${new Date().toISOString().slice(0, 10)}]: ${note}`;
-    const updatedNotes = interview.notes ? `${interview.notes}\n${stamp}` : stamp;
-    await prisma.interview.update({
-      where: { id: interview.id },
-      data: { notes: updatedNotes },
+    await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Interview" WHERE id = ${interview.id} FOR UPDATE`;
+      const fresh = await tx.interview.findUnique({
+        where: { id: interview.id },
+        select: { notes: true },
+      });
+      const updatedNotes = fresh?.notes ? `${fresh.notes}\n${stamp}` : stamp;
+      await tx.interview.update({
+        where: { id: interview.id },
+        data: { notes: updatedNotes },
+      });
     });
     if (interview.organizationId) {
       void notifyOrgRoles(interview.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
+import { EmployerExtrasPanel } from "../components/PersonaExtrasPanels"
 import { getToken } from "../lib/authToken"
 import { EmployerHiringPlanner } from "../components/EmployerHiringPlanner"
 import {
@@ -129,11 +130,93 @@ function normalizeBreakdown(raw: unknown): BreakdownItem[] {
 }
 
 function csvEscape(value: string | number | null | undefined): string {
-  const str = value === null || value === undefined ? "" : String(value)
+  const raw = value === null || value === undefined ? "" : String(value)
+  const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`
   }
   return str
+}
+
+// MC-115: Start placement guarantee period on confirmed joining date (local browser tracker).
+interface GuaranteeConfig {
+  confirmedStartDate: string // YYYY-MM-DD
+  guaranteeDays: number
+}
+
+const GUARANTEE_STORAGE_KEY = "mc_placement_guarantees_v1"
+const REPLACEMENTS_STORAGE_KEY = "mc_placement_replacements_v1"
+const SPLITS_STORAGE_KEY = "mc_placement_splits_v1"
+
+// MC-117: Link replacement placement to original without counting a second paid placement (local-only).
+interface ReplacementLink {
+  originalPlacementId: string
+  feeReference: string
+  replacementStartDate: string
+}
+
+// MC-120: Track partner splits (sourcing, interviewing, closing); must sum to 100% before finalizing.
+interface PlacementSplit {
+  sourcing: number
+  interviewing: number
+  closing: number
+  finalized: boolean
+}
+
+function loadRecord<T>(key: string): Record<string, T> {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, T>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveRecord<T>(key: string, map: Record<string, T>) {
+  try {
+    localStorage.setItem(key, JSON.stringify(map))
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadGuaranteeConfigs(): Record<string, GuaranteeConfig> {
+  try {
+    const raw = localStorage.getItem(GUARANTEE_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, GuaranteeConfig>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveGuaranteeConfigs(map: Record<string, GuaranteeConfig>) {
+  try {
+    localStorage.setItem(GUARANTEE_STORAGE_KEY, JSON.stringify(map))
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function toIsoDateInput(dateStr?: string | null): string {
+  if (!dateStr) return ""
+  const parsed = new Date(dateStr)
+  if (Number.isNaN(parsed.getTime())) return ""
+  return parsed.toISOString().slice(0, 10)
+}
+
+function computeGuaranteeEndIso(confirmedStartIso: string, guaranteeDays: number): string | null {
+  if (!confirmedStartIso || !/^\d{4}-\d{2}-\d{2}$/.test(confirmedStartIso)) return null
+  const days = Number.isFinite(guaranteeDays) && guaranteeDays > 0 ? Math.round(guaranteeDays) : 0
+  if (days <= 0) return null
+  const [y, m, d] = confirmedStartIso.split("-").map(Number)
+  const utc = new Date(Date.UTC(y, m - 1, d))
+  if (Number.isNaN(utc.getTime())) return null
+  utc.setUTCDate(utc.getUTCDate() + days)
+  return utc.toISOString().slice(0, 10)
 }
 
 export function EmployerPlacementsPage() {
@@ -146,6 +229,78 @@ export function EmployerPlacementsPage() {
   const [sourceFilter, setSourceFilter] = useState("ALL")
   const [toast, setToast] = useState("")
   const [refreshTick, setRefreshTick] = useState(0)
+  // MC-115: Confirmed joining date & guarantee duration per placement ID (local-only)
+  const [guaranteeConfigs, setGuaranteeConfigs] = useState<Record<string, GuaranteeConfig>>(() =>
+    loadGuaranteeConfigs(),
+  )
+  // MC-117: Replacement placement links (local-only)
+  const [replacements, setReplacements] = useState<Record<string, ReplacementLink>>(() =>
+    loadRecord<ReplacementLink>(REPLACEMENTS_STORAGE_KEY),
+  )
+  const [repTargetId, setRepTargetId] = useState("")
+  const [repOriginalId, setRepOriginalId] = useState("")
+  const [repFeeRef, setRepFeeRef] = useState("")
+  const [repStartDate, setRepStartDate] = useState("")
+  // MC-120: Partner splits (sourcing / interviewing / closing)
+  const [splits, setSplits] = useState<Record<string, PlacementSplit>>(() =>
+    loadRecord<PlacementSplit>(SPLITS_STORAGE_KEY),
+  )
+  const [splitPlacementId, setSplitPlacementId] = useState("")
+
+  const linkReplacement = () => {
+    if (!repTargetId || !repOriginalId || repTargetId === repOriginalId || !repFeeRef.trim() || !repStartDate) return
+    const next = {
+      ...replacements,
+      [repTargetId]: {
+        originalPlacementId: repOriginalId,
+        feeReference: repFeeRef.trim(),
+        replacementStartDate: repStartDate,
+      },
+    }
+    setReplacements(next)
+    saveRecord(REPLACEMENTS_STORAGE_KEY, next)
+    setRepTargetId("")
+    setRepOriginalId("")
+    setRepFeeRef("")
+    setRepStartDate("")
+    setToast("Replacement placement linked to original fee reference (not counted as a second paid placement).")
+  }
+
+  const updateSplit = (placementId: string, patch: Partial<PlacementSplit>) => {
+    const existing = splits[placementId] ?? { sourcing: 0, interviewing: 0, closing: 0, finalized: false }
+    const next = {
+      ...splits,
+      [placementId]: { ...existing, ...patch },
+    }
+    setSplits(next)
+    saveRecord(SPLITS_STORAGE_KEY, next)
+  }
+
+  const finalizeSplit = (placementId: string) => {
+    const cur = splits[placementId] ?? { sourcing: 0, interviewing: 0, closing: 0, finalized: false }
+    const total = Number(cur.sourcing) + Number(cur.interviewing) + Number(cur.closing)
+    if (total !== 100) {
+      setToast(`Cannot finalize: partner splits must add to 100% (currently ${total}%).`)
+      return
+    }
+    updateSplit(placementId, { finalized: true })
+    setToast("Placement partner splits finalized locally at 100%.")
+  }
+
+  const updateGuaranteeConfig = (placementId: string, patch: Partial<GuaranteeConfig>, fallbackDate?: string) => {
+    setGuaranteeConfigs((prev) => {
+      const existing = prev[placementId] ?? {
+        confirmedStartDate: toIsoDateInput(fallbackDate),
+        guaranteeDays: 90,
+      }
+      const next: Record<string, GuaranteeConfig> = {
+        ...prev,
+        [placementId]: { ...existing, ...patch },
+      }
+      saveGuaranteeConfigs(next)
+      return next
+    })
+  }
 
   useEffect(() => {
     // Cookie (`tn_session`) sessions have no in-memory token after a hard
@@ -160,11 +315,11 @@ export function EmployerPlacementsPage() {
       : {}
 
     Promise.all([
-      fetch("/api/placements", { headers, credentials: "include" }).then(async (res) => {
+      fetch("/api/placements", { headers, credentials: "include", signal: AbortSignal.timeout(20000) }).then(async (res) => {
         if (!res.ok) throw new Error(`Placements request failed (${res.status})`)
         return res.json()
       }),
-      fetch("/api/placements/analytics", { headers, credentials: "include" })
+      fetch("/api/placements/analytics", { headers, credentials: "include", signal: AbortSignal.timeout(20000) })
         .then((res) => (res.ok ? res.json() : null))
         .catch(() => null),
     ])
@@ -345,6 +500,32 @@ export function EmployerPlacementsPage() {
     () => Array.from(new Set(placements.map((p) => p.department))).sort(),
     [placements],
   )
+  // MC-116: Guarantee expirations due within the next 14 days (completed guarantees drop out).
+  const expiringGuarantees = useMemo(() => {
+    const todayIso = new Date().toISOString().slice(0, 10)
+    const todayMs = Date.parse(`${todayIso}T00:00:00Z`)
+    return placements
+      .map((p) => {
+        const cfg = guaranteeConfigs[p.id] ?? {
+          confirmedStartDate: toIsoDateInput(p.joiningDate),
+          guaranteeDays: 90,
+        }
+        const endIso = computeGuaranteeEndIso(cfg.confirmedStartDate, cfg.guaranteeDays)
+        if (!endIso) return null
+        const endMs = Date.parse(`${endIso}T00:00:00Z`)
+        const daysLeft = Math.round((endMs - todayMs) / 86400000)
+        if (daysLeft < 0 || daysLeft > 14) return null
+        return { placement: p, endIso, daysLeft }
+      })
+      .filter((item): item is { placement: PlacementRecord; endIso: string; daysLeft: number } => item !== null)
+      .sort((a, b) => a.daysLeft - b.daysLeft)
+  }, [placements, guaranteeConfigs])
+
+  // MC-117: Paid placements count excludes linked replacement placements.
+  const paidPlacementsCount = useMemo(
+    () => placements.filter((p) => !replacements[p.id]).length,
+    [placements, replacements],
+  )
   const sources = useMemo(
     () => Array.from(new Set(placements.map((p) => p.source))).sort(),
     [placements],
@@ -471,7 +652,10 @@ export function EmployerPlacementsPage() {
             {computedSummary.totalPlacements}
           </strong>
           <small className="text-xs text-blue-600 font-bold mt-1 block">
-            Confirmed hires & joiners
+            Paid placements: {paidPlacementsCount}
+            {placements.length !== paidPlacementsCount
+              ? ` · ${placements.length - paidPlacementsCount} replacement`
+              : ""}
           </small>
         </Card>
 
@@ -603,6 +787,29 @@ export function EmployerPlacementsPage() {
         </Card>
       </div>
 
+      {/* MC-116: Guarantee expirations due within the next two weeks */}
+      {expiringGuarantees.length > 0 && (
+        <Card className="p-4 border-l-4 border-l-amber-500 bg-amber-50/70 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong className="text-amber-950 text-sm">
+              Guarantee expirations due within 14 days ({expiringGuarantees.length})
+            </strong>
+            <span className="text-amber-800">Completed guarantees automatically drop out after their final day.</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {expiringGuarantees.map(({ placement, endIso, daysLeft }) => (
+              <div
+                key={placement.id}
+                className="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-amber-950"
+              >
+                <strong>{placement.candidateName}</strong> ({placement.roleTitle}) · ends{" "}
+                <span className="font-mono">{endIso}</span> ({daysLeft === 0 ? "today" : `${daysLeft}d left`})
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
       {/* Placed Candidates Table */}
       <Card className="p-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-gray-100 pb-3 mb-4">
@@ -622,6 +829,7 @@ export function EmployerPlacementsPage() {
               />
             </div>
             <Select
+              aria-label="Filter placements by department"
               value={departmentFilter}
               onChange={(e) => setDepartmentFilter(e.target.value)}
               className="h-8 text-xs w-40"
@@ -634,6 +842,7 @@ export function EmployerPlacementsPage() {
               ))}
             </Select>
             <Select
+              aria-label="Filter placements by source"
               value={sourceFilter}
               onChange={(e) => setSourceFilter(e.target.value)}
               className="h-8 text-xs w-36"
@@ -689,6 +898,7 @@ export function EmployerPlacementsPage() {
                   <th className="py-2.5 px-3">Hike %</th>
                   <th className="py-2.5 px-3">Time-to-Hire</th>
                   <th className="py-2.5 px-3">Joining Date</th>
+                  <th className="py-2.5 px-3">Guarantee Period</th>
                   <th className="py-2.5 px-3">Status</th>
                 </tr>
               </thead>
@@ -725,10 +935,66 @@ export function EmployerPlacementsPage() {
                       {p.timeToHireDays !== null ? `${Math.round(p.timeToHireDays)}d` : "—"}
                     </td>
                     <td className="py-3 px-3">{p.joiningDate}</td>
+                    <td className="py-3 px-3 min-w-[205px]">
+                      {(() => {
+                        const cfg = guaranteeConfigs[p.id] ?? {
+                          confirmedStartDate: toIsoDateInput(p.joiningDate),
+                          guaranteeDays: 90,
+                        }
+                        const endIso = computeGuaranteeEndIso(cfg.confirmedStartDate, cfg.guaranteeDays)
+                        return (
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="date"
+                                aria-label={`Confirmed start date for ${p.candidateName}`}
+                                className="input h-7 px-1.5 py-0 text-[11px] w-[122px]"
+                                value={cfg.confirmedStartDate}
+                                onChange={(e) =>
+                                  updateGuaranteeConfig(
+                                    p.id,
+                                    { confirmedStartDate: e.target.value },
+                                    p.joiningDate,
+                                  )
+                                }
+                              />
+                              <select
+                                aria-label={`Guarantee days for ${p.candidateName}`}
+                                className="input h-7 px-1 py-0 text-[11px] w-[62px]"
+                                value={cfg.guaranteeDays}
+                                onChange={(e) =>
+                                  updateGuaranteeConfig(
+                                    p.id,
+                                    { guaranteeDays: Number(e.target.value) || 90 },
+                                    p.joiningDate,
+                                  )
+                                }
+                              >
+                                <option value={30}>30d</option>
+                                <option value={60}>60d</option>
+                                <option value={90}>90d</option>
+                                <option value={180}>180d</option>
+                              </select>
+                            </div>
+                            <div className="text-[11px] font-mono text-gray-600">
+                              {endIso ? `Ends ${endIso}` : "Confirm start date"}
+                            </div>
+                          </div>
+                        )
+                      })()}
+                    </td>
                     <td className="py-3 px-3">
-                      <Badge tone={p.status === "Joined" || p.status === "Accepted" ? "green" : "blue"}>
-                        {p.status}
-                      </Badge>
+                      <div className="space-y-1">
+                        <Badge tone={p.status === "Joined" || p.status === "Accepted" ? "green" : "blue"}>
+                          {p.status}
+                        </Badge>
+                        {replacements[p.id] && (
+                          <div className="text-[10px] text-amber-800 font-medium">
+                            Replacement · Fee ref: {replacements[p.id].feeReference} (Start{" "}
+                            {replacements[p.id].replacementStartDate})
+                          </div>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -738,6 +1004,159 @@ export function EmployerPlacementsPage() {
         )}
       </Card>
 
+      {/* MC-117: Link replacement placement & MC-120: Partner splits */}
+      {placements.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card className="p-5 space-y-3 text-xs">
+            <div>
+              <strong className="text-sm text-gray-900 block">Link Replacement Placement (local)</strong>
+              <p className="text-gray-500 mt-0.5">
+                Link a replacement to the original placement without counting a second paid placement. Shares original fee reference.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label>
+                Replacement placement
+                <select
+                  aria-label="Replacement placement"
+                  className="input w-full mt-0.5 text-xs"
+                  value={repTargetId}
+                  onChange={(e) => setRepTargetId(e.target.value)}
+                >
+                  <option value="">Choose placement</option>
+                  {placements.map((p) => (
+                    <option key={p.id} value={p.id}>{p.candidateName} · {p.roleTitle}</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Original placement
+                <select
+                  aria-label="Original placement"
+                  className="input w-full mt-0.5 text-xs"
+                  value={repOriginalId}
+                  onChange={(e) => setRepOriginalId(e.target.value)}
+                >
+                  <option value="">Choose original</option>
+                  {placements
+                    .filter((p) => p.id !== repTargetId)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>{p.candidateName} · {p.roleTitle}</option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                Original fee reference
+                <Input
+                  className="mt-0.5 text-xs"
+                  placeholder="e.g. FEE-2026-0042"
+                  value={repFeeRef}
+                  onChange={(e) => setRepFeeRef(e.target.value)}
+                />
+              </label>
+              <label>
+                Replacement start date
+                <Input
+                  type="date"
+                  className="mt-0.5 text-xs"
+                  value={repStartDate}
+                  onChange={(e) => setRepStartDate(e.target.value)}
+                />
+              </label>
+            </div>
+            <Button
+              variant="secondary"
+              disabled={!repTargetId || !repOriginalId || repTargetId === repOriginalId || !repFeeRef.trim() || !repStartDate}
+              onClick={linkReplacement}
+            >
+              Link replacement (0 extra paid placement)
+            </Button>
+          </Card>
+
+          <Card className="p-5 space-y-3 text-xs">
+            <div>
+              <strong className="text-sm text-gray-900 block">Partner Placement Splits (local)</strong>
+              <p className="text-gray-500 mt-0.5">
+                Splits among sourcing, interviewing, and closing partners must add to 100% before finalizing.
+              </p>
+            </div>
+            <label className="block">
+              Placement
+              <select
+                aria-label="Placement for partner split"
+                className="input w-full mt-0.5 text-xs"
+                value={splitPlacementId}
+                onChange={(e) => setSplitPlacementId(e.target.value)}
+              >
+                <option value="">Choose placement</option>
+                {placements.map((p) => (
+                  <option key={p.id} value={p.id}>{p.candidateName} · {p.roleTitle}</option>
+                ))}
+              </select>
+            </label>
+            {splitPlacementId && (() => {
+              const s = splits[splitPlacementId] ?? { sourcing: 0, interviewing: 0, closing: 0, finalized: false }
+              const total = Number(s.sourcing) + Number(s.interviewing) + Number(s.closing)
+              const valid = total === 100
+              return (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <label>
+                      Sourcing %
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        disabled={s.finalized}
+                        value={String(s.sourcing)}
+                        onChange={(e) => updateSplit(splitPlacementId, { sourcing: Math.max(0, Number(e.target.value) || 0) })}
+                      />
+                    </label>
+                    <label>
+                      Interviewing %
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        disabled={s.finalized}
+                        value={String(s.interviewing)}
+                        onChange={(e) => updateSplit(splitPlacementId, { interviewing: Math.max(0, Number(e.target.value) || 0) })}
+                      />
+                    </label>
+                    <label>
+                      Closing %
+                      <Input
+                        type="number"
+                        min={0}
+                        max={100}
+                        disabled={s.finalized}
+                        value={String(s.closing)}
+                        onChange={(e) => updateSplit(splitPlacementId, { closing: Math.max(0, Number(e.target.value) || 0) })}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone={s.finalized ? "green" : valid ? "blue" : "amber"}>
+                      Total: {total}% / 100%{s.finalized ? " · Finalized" : ""}
+                    </Badge>
+                    {s.finalized ? (
+                      <Button variant="ghost" onClick={() => updateSplit(splitPlacementId, { finalized: false })}>
+                        Reopen split
+                      </Button>
+                    ) : (
+                      <Button variant="secondary" disabled={!valid} onClick={() => finalizeSplit(splitPlacementId)}>
+                        Finalize placement split
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })()}
+          </Card>
+        </div>
+      )}
+
+      <EmployerExtrasPanel />
       {/* Global Toast */}
       {toast && (
         <div className="toast">

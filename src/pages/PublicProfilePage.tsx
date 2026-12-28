@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { Link, useParams } from "react-router"
 import { Badge, Card } from "../components/ui"
+import { DetailPageSkeleton } from "../components/MotionPrimitives"
 
 type PublicProfile = {
   fullName: string
@@ -60,7 +61,7 @@ export function PublicProfilePage() {
     <main className="min-h-screen bg-[var(--canvas)] px-4 py-10 text-[var(--ink)]">
       <div className="mx-auto max-w-3xl space-y-5">
         <Link to="/" className="text-sm font-semibold text-[var(--primary)]">Home</Link>
-        {loading && <Card className="p-6">Loading profile…</Card>}
+        {loading && <DetailPageSkeleton twoColumn={false} />}
         {!loading && error && <div role="status"><Card className="p-6">{error}</Card></div>}
         {profile && <>
           <Card className="space-y-2 p-6">

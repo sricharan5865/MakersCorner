@@ -1,3 +1,5 @@
+import { apiClient, fetchWithTimeout } from "../lib/apiClient";
+import { usePortalResource } from "../context/portalResources";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import {
@@ -26,7 +28,11 @@ import {
   X,
 } from "lucide-react";
 import { Avatar, Badge, Button, Card, EmptyState, Input, Modal, Select } from "../components/ui";
-import { ResdexResultsView } from "../components/ResdexResultsView";
+import {
+  ResdexResultsView,
+  type FilterImpactItem,
+  type SavedReviewPosition,
+} from "../components/ResdexResultsView";
 import { CandidateDetailDrawer, type CandidateDrawerSummary } from "../components/CandidateDetailDrawer";
 import { useAuth } from "../context/AuthContext";
 import { useAppState } from "../context/AppStateContext";
@@ -45,6 +51,7 @@ interface SearchFormState {
   excludeKeywords: string;
   showItSkills: boolean;
   itSkills: string;
+  exactSkill: boolean;
   minExp: string;
   maxExp: string;
   location: string;
@@ -88,6 +95,7 @@ interface SearchFormState {
   verifiedMobile: boolean;
   verifiedEmail: boolean;
   onlyWithResume: boolean;
+  assessmentBacked: boolean;
   activeInDays: string;
 }
 
@@ -122,6 +130,18 @@ interface SearchCandidate {
   defaultResumeFileName: string | null;
   atsScore: number | null;
   hasResume: boolean;
+  assessmentBacked?: boolean;
+  assessmentCount?: number;
+  assessmentEvidence?: Array<{
+    submissionId: string;
+    assessmentId: string | null;
+    title: string;
+    type: string;
+    status: string;
+    score: number | null;
+    passed: boolean | null;
+    submittedAt: string | null;
+  }>;
   stage: string | null;
   matchScore: number | null;
   scoreBasis?: string;
@@ -138,6 +158,7 @@ const DEFAULT_FORM: SearchFormState = {
   excludeKeywords: "",
   showItSkills: false,
   itSkills: "",
+  exactSkill: false,
   minExp: "",
   maxExp: "",
   location: "",
@@ -177,6 +198,7 @@ const DEFAULT_FORM: SearchFormState = {
   verifiedMobile: false,
   verifiedEmail: false,
   onlyWithResume: false,
+  assessmentBacked: false,
   activeInDays: "180",
 };
 
@@ -283,6 +305,248 @@ function formatUpdatedLabel(iso: string): string {
   return `Active ${months}mo ago`;
 }
 
+function validateBooleanParenthesesClient(input: string): {
+  valid: boolean;
+  error: string | null;
+  offendingIndex: number | null;
+  offendingChar: "(" | ")" | null;
+} {
+  const stack: number[] = [];
+  let inQuotes = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
+    if (ch === "(") {
+      stack.push(i);
+    } else if (ch === ")") {
+      if (stack.length === 0) {
+        return {
+          valid: false,
+          error: `Unmatched closing parenthesis ")" at position ${i + 1}.`,
+          offendingIndex: i,
+          offendingChar: ")",
+        };
+      }
+      stack.pop();
+    }
+  }
+  if (stack.length > 0) {
+    const idx = stack[stack.length - 1];
+    return {
+      valid: false,
+      error: `Unclosed opening parenthesis "(" at position ${idx + 1}.`,
+      offendingIndex: idx,
+      offendingChar: "(",
+    };
+  }
+  return { valid: true, error: null, offendingIndex: null, offendingChar: null };
+}
+
+interface ActiveFilterDescriptor {
+  key: string;
+  label: string;
+  reset: Partial<SearchFormState>;
+}
+
+function getActiveFiltersList(activeForm: SearchFormState): ActiveFilterDescriptor[] {
+  const list: ActiveFilterDescriptor[] = [];
+  if (activeForm.keywords.trim()) {
+    list.push({
+      key: "keywords",
+      label: `Keywords: ${activeForm.keywords.trim().slice(0, 22)}`,
+      reset: { keywords: "" },
+    });
+  }
+  if (activeForm.excludeKeywords.trim()) {
+    list.push({
+      key: "excludeKeywords",
+      label: `Exclude: ${activeForm.excludeKeywords.trim().slice(0, 20)}`,
+      reset: { excludeKeywords: "", showExcludeKeywords: false },
+    });
+  }
+  if (activeForm.itSkills.trim()) {
+    list.push({
+      key: "itSkills",
+      label: `IT Skills: ${activeForm.itSkills.trim().slice(0, 20)}`,
+      reset: { itSkills: "", showItSkills: false },
+    });
+  }
+  if (activeForm.minExp.trim()) {
+    list.push({
+      key: "minExp",
+      label: `Min exp: ${activeForm.minExp.trim()}y`,
+      reset: { minExp: "" },
+    });
+  }
+  if (activeForm.maxExp.trim()) {
+    list.push({
+      key: "maxExp",
+      label: `Max exp: ${activeForm.maxExp.trim()}y`,
+      reset: { maxExp: "" },
+    });
+  }
+  if (activeForm.location.trim()) {
+    list.push({
+      key: "location",
+      label: `Location: ${activeForm.location.trim().slice(0, 20)}`,
+      reset: { location: "" },
+    });
+  }
+  if (activeForm.excludeLocation.trim()) {
+    list.push({
+      key: "excludeLocation",
+      label: `Exclude loc: ${activeForm.excludeLocation.trim().slice(0, 18)}`,
+      reset: { excludeLocation: "", showExcludeLocation: false },
+    });
+  }
+  if (activeForm.minSalary.trim()) {
+    list.push({
+      key: "minSalary",
+      label: `Min salary: ${activeForm.minSalary.trim()}L`,
+      reset: { minSalary: "" },
+    });
+  }
+  if (activeForm.maxSalary.trim()) {
+    list.push({
+      key: "maxSalary",
+      label: `Max salary: ${activeForm.maxSalary.trim()}L`,
+      reset: { maxSalary: "" },
+    });
+  }
+  if (activeForm.designation.trim()) {
+    list.push({
+      key: "designation",
+      label: `Designation: ${activeForm.designation.trim().slice(0, 18)}`,
+      reset: { designation: "" },
+    });
+  }
+  if (activeForm.company.trim()) {
+    list.push({
+      key: "company",
+      label: `Company: ${activeForm.company.trim().slice(0, 18)}`,
+      reset: { company: "" },
+    });
+  }
+  if (activeForm.noticePeriods.length > 0 && !activeForm.noticePeriods.includes("Any")) {
+    list.push({
+      key: "noticePeriods",
+      label: `Notice: ${activeForm.noticePeriods.join(", ").slice(0, 18)}`,
+      reset: { noticePeriods: ["Any"] },
+    });
+  }
+  if (activeForm.onlyWithResume) {
+    list.push({
+      key: "onlyWithResume",
+      label: "Attached resume only",
+      reset: { onlyWithResume: false },
+    });
+  }
+  if (activeForm.assessmentBacked) {
+    list.push({
+      key: "assessmentBacked",
+      label: "Assessment-backed only",
+      reset: { assessmentBacked: false },
+    });
+  }
+  if (activeForm.activeInDays !== "all") {
+    list.push({
+      key: "activeInDays",
+      label: `Active in ${activeForm.activeInDays}d`,
+      reset: { activeInDays: "all" },
+    });
+  }
+  return list;
+}
+
+function buildSearchParams(
+  activeForm: SearchFormState,
+  opts: {
+    sortBy?: "relevance" | "active" | "modified";
+    refineKeyword?: string;
+    limit?: number;
+    offset?: number;
+    cursor?: string | null;
+  } = {},
+): URLSearchParams {
+  const params = new URLSearchParams();
+  if (activeForm.keywords.trim()) params.set("q", activeForm.keywords.trim());
+  params.set("booleanMode", activeForm.booleanMode ? "1" : "0");
+  params.set("mandatory", activeForm.mandatory ? "1" : "0");
+  params.set("searchIn", activeForm.searchIn);
+  if (activeForm.excludeKeywords.trim()) params.set("exclude", activeForm.excludeKeywords.trim());
+  if (activeForm.itSkills.trim()) params.set("itSkills", activeForm.itSkills.trim());
+  if (activeForm.exactSkill) params.set("exactSkill", "1");
+  if (opts.refineKeyword?.trim()) params.set("refineKeyword", opts.refineKeyword.trim());
+  params.set("sortBy", opts.sortBy ?? "relevance");
+  if (activeForm.minExp.trim()) params.set("minExp", activeForm.minExp.trim());
+  if (activeForm.maxExp.trim()) params.set("maxExp", activeForm.maxExp.trim());
+  if (activeForm.location.trim()) params.set("location", activeForm.location.trim());
+  params.set("includeRelocate", activeForm.includeRelocate ? "1" : "0");
+  if (activeForm.excludeLocation.trim()) params.set("excludeLocation", activeForm.excludeLocation.trim());
+  if (activeForm.minSalary.trim()) params.set("minSalary", activeForm.minSalary.trim());
+  if (activeForm.maxSalary.trim()) params.set("maxSalary", activeForm.maxSalary.trim());
+  params.set("includeNoSalary", activeForm.includeNoSalary ? "1" : "0");
+
+  // Employment Details
+  if (activeForm.department.trim()) params.set("department", activeForm.department.trim());
+  if (activeForm.industry.trim()) params.set("industry", activeForm.industry.trim());
+  if (activeForm.company.trim()) params.set("company", activeForm.company.trim());
+  if (activeForm.companyScope) params.set("companyScope", activeForm.companyScope);
+  if (activeForm.excludeCompany.trim()) params.set("excludeCompany", activeForm.excludeCompany.trim());
+  if (activeForm.designation.trim()) params.set("designation", activeForm.designation.trim());
+  if (activeForm.designationScope) params.set("designationScope", activeForm.designationScope);
+  params.set("designationBoolean", activeForm.designationBoolean ? "1" : "0");
+  if (activeForm.noticePeriods.length > 0 && !activeForm.noticePeriods.includes("Any")) {
+    params.set("noticePeriod", activeForm.noticePeriods.join(","));
+  }
+
+  // Education Details
+  if (activeForm.ugMode === "none") params.set("ugQual", "none");
+  else if (activeForm.ugMode === "specific" && activeForm.ugSpecific.trim()) {
+    params.set("ugQual", activeForm.ugSpecific.trim());
+  }
+  if (activeForm.pgMode === "none") params.set("pgQual", "none");
+  else if (activeForm.pgMode === "specific" && activeForm.pgSpecific.trim()) {
+    params.set("pgQual", activeForm.pgSpecific.trim());
+  }
+  if (activeForm.ppgSpecific.trim()) params.set("ppgQual", activeForm.ppgSpecific.trim());
+
+  // Diversity Hiring
+  if (activeForm.gender !== "all") params.set("gender", activeForm.gender);
+  if (activeForm.careerBreak) params.set("careerBreak", "1");
+  if (activeForm.differentlyAbled !== "Any") {
+    params.set("differentlyAbled", activeForm.differentlyAbled);
+  }
+  if (activeForm.defence !== "Any") params.set("defence", activeForm.defence);
+
+  // Additional Details
+  if (activeForm.candidateCategory.trim()) {
+    params.set("candidateCategory", activeForm.candidateCategory.trim());
+  }
+  if (activeForm.minAge.trim()) params.set("minAge", activeForm.minAge.trim());
+  if (activeForm.maxAge.trim()) params.set("maxAge", activeForm.maxAge.trim());
+  if (activeForm.jobType.trim()) params.set("jobType", activeForm.jobType.trim());
+  if (activeForm.employmentType.trim()) {
+    params.set("employmentType", activeForm.employmentType.trim());
+  }
+  if (activeForm.workPermit.trim()) params.set("workPermit", activeForm.workPermit.trim());
+  if (activeForm.displayShow !== "all") params.set("displayShow", activeForm.displayShow);
+  if (activeForm.verifiedMobile) params.set("verifiedMobile", "1");
+  if (activeForm.verifiedEmail) params.set("verifiedEmail", "1");
+  if (activeForm.onlyWithResume) params.set("attachedResume", "1");
+  if (activeForm.assessmentBacked) params.set("assessmentBacked", "1");
+
+  if (activeForm.activeInDays !== "all") params.set("activeInDays", activeForm.activeInDays);
+  params.set("limit", String(opts.limit ?? 40));
+  params.set("offset", String(opts.offset ?? 0));
+  if (opts.cursor) params.set("cursor", opts.cursor);
+  return params;
+}
+
 function PillToggle({
   label,
   active,
@@ -311,12 +575,12 @@ export function AdvancedSearchPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
-  const { jobsList } = useAppState();
 
   const userKey = user?.id || user?.email || "guest";
   const recentStorageKey = `makerscorner.resdex.recent.${userKey}`;
   const savedStorageKey = `makerscorner.resdex.saved.${userKey}`;
   const savedProfilesKey = `makerscorner.resdex.profiles.${userKey}`;
+  const reviewPositionsKey = `makerscorner.review_positions.${userKey}`;
 
   // Keyboard-navigable tabs ("search" | "nvite")
   const [activeTab, setActiveTab] = useState<ActiveTab>("search");
@@ -324,7 +588,8 @@ export function AdvancedSearchPage() {
   const searchTabRef = useRef<HTMLButtonElement | null>(null);
   const nviteTabRef = useRef<HTMLButtonElement | null>(null);
 
-  // Profiles saved for later
+  // Profiles saved for later (persist only IDs in localStorage; keep full candidate objects in memory)
+  const [savedProfileIdList, setSavedProfileIdList] = useState<string[]>([]);
   const [savedProfiles, setSavedProfiles] = useState<SearchCandidate[]>([]);
   const [showSavedProfilesPanel, setShowSavedProfilesPanel] = useState(false);
 
@@ -368,6 +633,36 @@ export function AdvancedSearchPage() {
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saveSearchName, setSaveSearchName] = useState("");
 
+  // MC-009: Filter impact predictions
+  const [filterImpacts, setFilterImpacts] = useState<FilterImpactItem[]>([]);
+  const [isCheckingImpacts, setIsCheckingImpacts] = useState(false);
+
+  // MC-010: Compare two saved searches
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [compareIdA, setCompareIdA] = useState("");
+  const [compareIdB, setCompareIdB] = useState("");
+  const [isComparing, setIsComparing] = useState(false);
+  const [compareError, setCompareError] = useState("");
+  const [compareResult, setCompareResult] = useState<{
+    nameA: string;
+    nameB: string;
+    totalA: number;
+    totalB: number;
+    truncated: boolean;
+    onlyA: SearchCandidate[];
+    shared: SearchCandidate[];
+    onlyB: SearchCandidate[];
+  } | null>(null);
+
+  // MC-017: Restore focus & scroll position after closing drawer
+  const lastTriggerElRef = useRef<HTMLElement | null>(null);
+  const lastTriggerCandidateIdRef = useRef<string | null>(null);
+  const lastScrollYRef = useRef<number>(0);
+
+  // MC-020: Per-requisition review positions
+  const [activeReviewJobId, setActiveReviewJobId] = useState("");
+  const [reviewPositions, setReviewPositions] = useState<Record<string, SavedReviewPosition>>({});
+
   // Live search results
   const [viewMode, setViewMode] = useState<"form" | "results">("form");
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -376,31 +671,67 @@ export function AdvancedSearchPage() {
   const [totalResults, setTotalResults] = useState(0);
   const [hasMoreResults, setHasMoreResults] = useState(false);
   const [nextOffset, setNextOffset] = useState(0);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<"relevance" | "active" | "modified">("relevance");
+  const [refineKeyword, setRefineKeyword] = useState("");
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [settledQueryLabel, setSettledQueryLabel] = useState("");
   const [hasSearched, setHasSearched] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [searchErrorOffset, setSearchErrorOffset] = useState<number>(0);
+  const [searchErrorCursor, setSearchErrorCursor] = useState<string | null>(null);
   const [queryWarning, setQueryWarning] = useState("");
   const [selectionNotice, setSelectionNotice] = useState("");
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [profileCandidate, setProfileCandidate] = useState<SearchCandidate | null>(null);
+  const [drawerListSource, setDrawerListSource] = useState<"results" | "saved">("results");
   const [drawerInitialTab, setDrawerInitialTab] = useState<"overview" | "resume">("overview");
+  const [drawerTab, setDrawerTab] = useState<"overview" | "resume">("overview");
   const [notesByCandidate, setNotesByCandidate] = useState<Record<string, string>>({});
 
+  const activeDrawerList = drawerListSource === "saved" ? savedProfiles : results;
+  const activeDrawerIndex = profileCandidate
+    ? activeDrawerList.findIndex((item) => item.id === profileCandidate.id)
+    : -1;
+  const canStepPrev = activeDrawerIndex > 0;
+  const canStepNext = activeDrawerIndex >= 0 && activeDrawerIndex < activeDrawerList.length - 1;
+  const drawerPositionLabel =
+    activeDrawerIndex >= 0 ? `${activeDrawerIndex + 1} / ${activeDrawerList.length}` : undefined;
+
+  const keywordsInputRef = useRef<HTMLInputElement | null>(null);
   const activeSearchAbortRef = useRef<AbortController | null>(null);
   const searchRequestIdRef = useRef(0);
   const lastAttemptedFormRef = useRef<SearchFormState>(DEFAULT_FORM);
+  const refineDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const booleanParenCheck = useMemo(
+    () =>
+      form.booleanMode && form.keywords.trim()
+        ? validateBooleanParenthesesClient(form.keywords)
+        : { valid: true, error: null, offendingIndex: null, offendingChar: null },
+    [form.booleanMode, form.keywords],
+  );
+
+  const focusOffendingBracket = useCallback((index: number | null) => {
+    if (index === null || !keywordsInputRef.current) return;
+    keywordsInputRef.current.focus();
+    keywordsInputRef.current.setSelectionRange(index, index + 1);
+  }, []);
 
   useEffect(() => {
     return () => {
       activeSearchAbortRef.current?.abort();
+      if (refineDebounceRef.current) clearTimeout(refineDebounceRef.current);
     };
   }, []);
 
   // Selection + Send NVite state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const selectedIdsRef = useRef(selectedIds);
+  useEffect(() => {
+    selectedIdsRef.current = selectedIds;
+  }, [selectedIds]);
   const [nviteSubject, setNviteSubject] = useState(
     "Invitation to apply — Opportunity at our team",
   );
@@ -415,9 +746,25 @@ export function AdvancedSearchPage() {
   );
   const [singleNviteCandidate, setSingleNviteCandidate] = useState<SearchCandidate | null>(null);
 
+  const needsJobs =
+    activeTab === "nvite" ||
+    Boolean(singleNviteCandidate) ||
+    Boolean(profileCandidate && drawerTab === "overview");
+  const { searchPages } = useAppState();
+  const [jobsList, setJobsList] = useState<{ id: string; title: string }[]>([]);
+  const [jobLoadError, setJobLoadError] = useState("");
+  usePortalResource("jobs", needsJobs, async signal => {
+    const res = await apiClient<{ jobs: typeof jobsList }>("/api/jobs/options", { signal });
+    if (signal.aborted) return false;
+    setJobLoadError(res.error || "");
+    if (!res.data) return false;
+    setJobsList(res.data.jobs);
+    return true;
+  });
+
   const resultsRef = useRef<HTMLDivElement | null>(null);
 
-  // Load recent, saved searches, and saved profiles from localStorage
+  // Load recent, saved searches, and saved profile IDs (never PII) from localStorage
   useEffect(() => {
     try {
       const rawRecent = localStorage.getItem(recentStorageKey);
@@ -425,13 +772,48 @@ export function AdvancedSearchPage() {
       const rawSaved = localStorage.getItem(savedStorageKey);
       setSavedSearches(rawSaved ? JSON.parse(rawSaved) : []);
       const rawProfiles = localStorage.getItem(savedProfilesKey);
-      setSavedProfiles(rawProfiles ? JSON.parse(rawProfiles) : []);
+      const rawPositions = localStorage.getItem(reviewPositionsKey);
+      if (rawPositions) {
+        const parsedPos = JSON.parse(rawPositions) as unknown;
+        if (parsedPos && typeof parsedPos === "object" && !Array.isArray(parsedPos)) {
+          setReviewPositions(parsedPos as Record<string, SavedReviewPosition>);
+        } else {
+          setReviewPositions({});
+        }
+      } else {
+        setReviewPositions({});
+      }
+      if (rawProfiles) {
+        const parsed = JSON.parse(rawProfiles) as unknown;
+        if (Array.isArray(parsed)) {
+          const ids = parsed
+            .map((entry) => {
+              if (typeof entry === "string") return entry;
+              if (entry && typeof entry === "object" && "id" in entry && typeof (entry as { id: unknown }).id === "string") {
+                return (entry as { id: string }).id;
+              }
+              return null;
+            })
+            .filter((id): id is string => Boolean(id));
+          const uniqueIds = Array.from(new Set(ids));
+          setSavedProfileIdList(uniqueIds);
+          // Scrub legacy full candidate objects if present so PII is not retained in localStorage.
+          if (parsed.some((entry) => typeof entry !== "string")) {
+            localStorage.setItem(savedProfilesKey, JSON.stringify(uniqueIds));
+          }
+        } else {
+          setSavedProfileIdList([]);
+        }
+      } else {
+        setSavedProfileIdList([]);
+      }
     } catch {
       setRecentSearches([]);
       setSavedSearches([]);
-      setSavedProfiles([]);
+      setSavedProfileIdList([]);
     }
-  }, [recentStorageKey, savedStorageKey, savedProfilesKey]);
+    setSavedProfiles([]);
+  }, [recentStorageKey, savedStorageKey, savedProfilesKey, reviewPositionsKey]);
 
   const persistRecent = useCallback(
     (items: StoredSearchItem[]) => {
@@ -459,33 +841,61 @@ export function AdvancedSearchPage() {
 
   const toggleSaveProfileForLater = useCallback(
     (candidate: SearchCandidate) => {
+      let removed = false;
       setSavedProfiles((prev) => {
         const exists = prev.some((p) => p.id === candidate.id);
-        const next = exists
-          ? prev.filter((p) => p.id !== candidate.id)
-          : [candidate, ...prev];
+        removed = exists;
+        return exists ? prev.filter((p) => p.id !== candidate.id) : [candidate, ...prev];
+      });
+      setSavedProfileIdList((prevIds) => {
+        const exists = prevIds.includes(candidate.id) || removed;
+        const nextIds = exists
+          ? prevIds.filter((id) => id !== candidate.id)
+          : [candidate.id, ...prevIds];
         try {
-          localStorage.setItem(savedProfilesKey, JSON.stringify(next));
+          localStorage.setItem(savedProfilesKey, JSON.stringify(nextIds));
         } catch {
           // ignore storage errors
         }
-        return next;
+        return nextIds;
       });
     },
     [savedProfilesKey],
   );
 
   const savedProfileIds = useMemo(
-    () => new Set(savedProfiles.map((p) => p.id)),
-    [savedProfiles],
+    () => new Set([...savedProfileIdList, ...savedProfiles.map((p) => p.id)]),
+    [savedProfileIdList, savedProfiles],
   );
 
   const runSearch = useCallback(
-    async (overrideForm?: SearchFormState, recordRecent = true, offset = 0) => {
+    async (
+      overrideForm?: SearchFormState,
+      recordRecent = true,
+      offset = 0,
+      options?: {
+        cursor?: string | null;
+        sortByOverride?: "relevance" | "active" | "modified";
+        refineKeywordOverride?: string;
+      },
+    ) => {
       const startedAt = performance.now();
-      const isPagination = offset > 0;
+      const isPagination = offset > 0 || Boolean(options?.cursor);
       const activeForm = overrideForm ?? (isPagination ? lastAttemptedFormRef.current : form);
+      const effectiveSort = options?.sortByOverride ?? sortBy;
+      const effectiveRefine = options?.refineKeywordOverride ?? refineKeyword;
+      const effectiveCursor = options?.cursor ?? null;
       lastAttemptedFormRef.current = activeForm;
+
+      // MC-008: Pinpoint unmatched parentheses before sending a Boolean search.
+      if (activeForm.booleanMode && activeForm.keywords.trim()) {
+        const parenIssue = validateBooleanParenthesesClient(activeForm.keywords);
+        if (!parenIssue.valid && parenIssue.error) {
+          setQueryWarning(`${parenIssue.error} Fix the highlighted parenthesis or turn Boolean mode off.`);
+          focusOffendingBracket(parenIssue.offendingIndex);
+          return;
+        }
+      }
 
       activeSearchAbortRef.current?.abort();
       const controller = new AbortController();
@@ -501,85 +911,40 @@ export function AdvancedSearchPage() {
       setSearchError("");
       setQueryWarning("");
       setSearchErrorOffset(offset);
+      setSearchErrorCursor(effectiveCursor);
       setHasSearched(true);
 
       try {
-        const params = new URLSearchParams();
-        if (activeForm.keywords.trim()) params.set("q", activeForm.keywords.trim());
-        params.set("booleanMode", activeForm.booleanMode ? "1" : "0");
-        params.set("mandatory", activeForm.mandatory ? "1" : "0");
-        params.set("searchIn", activeForm.searchIn);
-        if (activeForm.excludeKeywords.trim()) params.set("exclude", activeForm.excludeKeywords.trim());
-        if (activeForm.itSkills.trim()) params.set("itSkills", activeForm.itSkills.trim());
-        if (activeForm.minExp.trim()) params.set("minExp", activeForm.minExp.trim());
-        if (activeForm.maxExp.trim()) params.set("maxExp", activeForm.maxExp.trim());
-        if (activeForm.location.trim()) params.set("location", activeForm.location.trim());
-        params.set("includeRelocate", activeForm.includeRelocate ? "1" : "0");
-        if (activeForm.excludeLocation.trim()) params.set("excludeLocation", activeForm.excludeLocation.trim());
-        if (activeForm.minSalary.trim()) params.set("minSalary", activeForm.minSalary.trim());
-        if (activeForm.maxSalary.trim()) params.set("maxSalary", activeForm.maxSalary.trim());
-        params.set("includeNoSalary", activeForm.includeNoSalary ? "1" : "0");
-
-        // Employment Details
-        if (activeForm.department.trim()) params.set("department", activeForm.department.trim());
-        if (activeForm.industry.trim()) params.set("industry", activeForm.industry.trim());
-        if (activeForm.company.trim()) params.set("company", activeForm.company.trim());
-        if (activeForm.excludeCompany.trim()) params.set("excludeCompany", activeForm.excludeCompany.trim());
-        if (activeForm.designation.trim()) params.set("designation", activeForm.designation.trim());
-        params.set("designationBoolean", activeForm.designationBoolean ? "1" : "0");
-        if (activeForm.noticePeriods.length > 0 && !activeForm.noticePeriods.includes("Any")) {
-          params.set("noticePeriod", activeForm.noticePeriods.join(","));
-        }
-
-        // Education Details
-        if (activeForm.ugMode === "none") params.set("ugQual", "none");
-        else if (activeForm.ugMode === "specific" && activeForm.ugSpecific.trim()) {
-          params.set("ugQual", activeForm.ugSpecific.trim());
-        }
-        if (activeForm.pgMode === "none") params.set("pgQual", "none");
-        else if (activeForm.pgMode === "specific" && activeForm.pgSpecific.trim()) {
-          params.set("pgQual", activeForm.pgSpecific.trim());
-        }
-        if (activeForm.ppgSpecific.trim()) params.set("ppgQual", activeForm.ppgSpecific.trim());
-
-        // Diversity Hiring
-        if (activeForm.gender !== "all") params.set("gender", activeForm.gender);
-        if (activeForm.careerBreak) params.set("careerBreak", "1");
-        if (activeForm.differentlyAbled !== "Any") {
-          params.set("differentlyAbled", activeForm.differentlyAbled);
-        }
-        if (activeForm.defence !== "Any") params.set("defence", activeForm.defence);
-
-        // Additional Details
-        if (activeForm.candidateCategory.trim()) {
-          params.set("candidateCategory", activeForm.candidateCategory.trim());
-        }
-        if (activeForm.jobType.trim()) params.set("jobType", activeForm.jobType.trim());
-        if (activeForm.employmentType.trim()) {
-          params.set("employmentType", activeForm.employmentType.trim());
-        }
-        if (activeForm.workPermit.trim()) params.set("workPermit", activeForm.workPermit.trim());
-        if (activeForm.displayShow !== "all") params.set("displayShow", activeForm.displayShow);
-        if (activeForm.verifiedMobile) params.set("verifiedMobile", "1");
-        if (activeForm.verifiedEmail) params.set("verifiedEmail", "1");
-        if (activeForm.onlyWithResume) params.set("attachedResume", "1");
-
-        if (activeForm.activeInDays !== "all") params.set("activeInDays", activeForm.activeInDays);
-        params.set("limit", "40");
-        params.set("offset", String(offset));
-
-        const token = getToken();
-        const res = await fetch(`/api/candidates/search?${params.toString()}`, {
-          credentials: "include",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          signal: controller.signal,
+        const params = buildSearchParams(activeForm, {
+          sortBy: effectiveSort,
+          refineKeyword: effectiveRefine,
+          limit: 40,
+          offset,
+          cursor: effectiveCursor,
         });
-        if (!res.ok) {
-          const errPayload = await res.json().catch(() => ({}));
-          throw new Error(errPayload.error || `Search failed (${res.status})`);
+
+        const key = params.toString();
+        const cached = searchPages.get(key);
+        let data = cached && cached.expires > Date.now() ? cached.data : undefined;
+        if (!data) {
+          const token = getToken();
+          const res = await fetchWithTimeout(`/api/candidates/search?${params.toString()}`, {
+            credentials: "include",
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const errPayload = await res.json().catch(() => ({}));
+            throw new Error(errPayload.error || `Search failed (${res.status})`);
+          }
+          const payload = await res.json();
+          if (requestId !== searchRequestIdRef.current || controller.signal.aborted) return;
+          if (!Array.isArray(payload.candidates)) throw new Error("Invalid search response");
+          data = payload;
+          if (searchPages.size >= 12) searchPages.delete(searchPages.keys().next().value!);
+          searchPages.set(key, { expires: Date.now() + 30_000, data: payload });
         }
-        const data = await res.json();
-        if (requestId !== searchRequestIdRef.current) return;
+        if (!data) return;
 
         const list: SearchCandidate[] = Array.isArray(data.candidates) ? data.candidates : [];
         const serverOffset =
@@ -605,14 +970,13 @@ export function AdvancedSearchPage() {
           setResults((prev) => dedupeById([...prev, ...list]));
         } else {
           setResults(dedupeById(list));
-          setSelectedIds((prev) => {
-            if (prev.size > 0) {
-              setSelectionNotice("Previous selections were cleared for the new search.");
-            } else {
-              setSelectionNotice("");
-            }
-            return new Set();
-          });
+          setFilterImpacts([]);
+          setSelectionNotice(
+            selectedIdsRef.current.size > 0
+              ? "Previous selections were cleared for the new search."
+              : "",
+          );
+          setSelectedIds(new Set());
           setSettledQueryLabel(buildSearchSummary(activeForm));
         }
 
@@ -620,7 +984,9 @@ export function AdvancedSearchPage() {
         setSearchEngine(typeof data.engine === "string" ? data.engine : "");
         setTotalResults(serverTotal);
         setHasMoreResults(serverHasMore);
-        setNextOffset(serverOffset + list.length);
+        setNextOffset(data.nextOffset ?? serverOffset + list.length);
+        const rawNextCursor = (data as { nextCursor?: unknown }).nextCursor;
+        setNextCursor(typeof rawNextCursor === "string" && rawNextCursor ? rawNextCursor : null);
         setQueryWarning(typeof data.queryWarning === "string" ? data.queryWarning : "");
 
         if (recordRecent && !isPagination) {
@@ -648,11 +1014,13 @@ export function AdvancedSearchPage() {
 
         setSearchError(err instanceof Error ? err.message : "Failed to search candidates");
         setSearchErrorOffset(offset);
+        setSearchErrorCursor(effectiveCursor);
         if (!isPagination) {
           setResults([]);
           setTotalResults(0);
           setHasMoreResults(false);
           setNextOffset(0);
+          setNextCursor(null);
           setSettledQueryLabel("");
           setSelectedIds(new Set());
           setSelectionNotice("");
@@ -664,7 +1032,7 @@ export function AdvancedSearchPage() {
         }
       }
     },
-    [form, persistRecent, recentSearches],
+    [focusOffendingBracket, form, persistRecent, recentSearches, refineKeyword, searchPages, sortBy],
   );
 
   // Do not auto-load all candidates on mount — wait until the recruiter runs a search or applies a filter.
@@ -720,13 +1088,18 @@ export function AdvancedSearchPage() {
       setSavedProfiles((prev) => {
         const existingIds = new Set(prev.map((p) => p.id));
         const additions = selectedList.filter((c) => !existingIds.has(c.id));
-        const next = [...additions, ...prev];
+        return [...additions, ...prev];
+      });
+      setSavedProfileIdList((prevIds) => {
+        const existing = new Set(prevIds);
+        const additions = selectedList.map((c) => c.id).filter((id) => !existing.has(id));
+        const nextIds = [...additions, ...prevIds];
         try {
-          localStorage.setItem(savedProfilesKey, JSON.stringify(next));
+          localStorage.setItem(savedProfilesKey, JSON.stringify(nextIds));
         } catch {
           // ignore storage errors
         }
-        return next;
+        return nextIds;
       });
     },
     [savedProfilesKey],
@@ -760,9 +1133,13 @@ export function AdvancedSearchPage() {
     setTotalResults(0);
     setHasMoreResults(false);
     setNextOffset(0);
+    setNextCursor(null);
+    setSortBy("relevance");
+    setRefineKeyword("");
     setSettledQueryLabel("");
     setSearchError("");
     setSearchErrorOffset(0);
+    setSearchErrorCursor(null);
     setQueryWarning("");
     setSelectionNotice("");
     setSelectedIds(new Set());
@@ -777,7 +1154,7 @@ export function AdvancedSearchPage() {
     setDownloadingId(candidate.id);
     try {
       const token = getToken();
-      const res = await fetch(`/api/resumes/${encodeURIComponent(targetResumeId)}/download`, {
+      const res = await fetchWithTimeout(`/api/resumes/${encodeURIComponent(targetResumeId)}/download`, {
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
@@ -848,7 +1225,7 @@ export function AdvancedSearchPage() {
     for (const candidate of targets) {
       const personalizedBody = nviteBody.replace(/\{\{\s*name\s*\}\}/gi, candidate.fullName);
       try {
-        const res = await fetch("/api/messages/nvite", {
+        const res = await fetchWithTimeout("/api/messages/nvite", {
           method: "POST",
           credentials: "include",
           headers: {
@@ -890,6 +1267,203 @@ export function AdvancedSearchPage() {
       });
     }
   };
+
+  const activeFiltersList = useMemo(
+    () => getActiveFiltersList(lastAttemptedFormRef.current),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [form, settledQueryLabel],
+  );
+
+  const handleCheckFilterImpacts = useCallback(async () => {
+    const baseForm = lastAttemptedFormRef.current;
+    const filters = getActiveFiltersList(baseForm).slice(0, 6);
+    if (filters.length === 0) return;
+    setIsCheckingImpacts(true);
+    const token = getToken();
+    const items: FilterImpactItem[] = [];
+    for (const f of filters) {
+      const relaxed: SearchFormState = { ...baseForm, ...f.reset };
+      const params = buildSearchParams(relaxed, {
+        sortBy,
+        refineKeyword,
+        limit: 1,
+        offset: 0,
+      });
+      try {
+        const res = await fetchWithTimeout(`/api/candidates/search?${params.toString()}`, {
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!res.ok) continue;
+        const payload = (await res.json()) as { total?: number };
+        const predictedTotal =
+          typeof payload.total === "number" && Number.isFinite(payload.total)
+            ? payload.total
+            : 0;
+        items.push({
+          key: f.key,
+          label: f.label,
+          predictedTotal,
+          recovered: Math.max(0, predictedTotal - totalResults),
+        });
+      } catch {
+        // skip failed probe
+      }
+    }
+    setFilterImpacts(items);
+    setIsCheckingImpacts(false);
+  }, [refineKeyword, sortBy, totalResults]);
+
+  const handleRemoveFilterByKey = useCallback(
+    (key: string) => {
+      const baseForm = lastAttemptedFormRef.current;
+      const target = getActiveFiltersList(baseForm).find((f) => f.key === key);
+      if (!target) return;
+      const nextForm: SearchFormState = { ...baseForm, ...target.reset };
+      setForm(nextForm);
+      setFilterImpacts([]);
+      void runSearch(nextForm, false, 0, { cursor: null });
+    },
+    [runSearch],
+  );
+
+  const handleCompareSavedSearches = useCallback(async () => {
+    const itemA = savedSearches.find((s) => s.id === compareIdA);
+    const itemB = savedSearches.find((s) => s.id === compareIdB);
+    if (!itemA || !itemB) {
+      setCompareError("Select two saved searches to compare.");
+      return;
+    }
+    setIsComparing(true);
+    setCompareError("");
+    setCompareResult(null);
+    const token = getToken();
+    try {
+      const paramsA = buildSearchParams({ ...DEFAULT_FORM, ...itemA.form }, { limit: 100, offset: 0 });
+      const paramsB = buildSearchParams({ ...DEFAULT_FORM, ...itemB.form }, { limit: 100, offset: 0 });
+      const [resA, resB] = await Promise.all([
+        fetchWithTimeout(`/api/candidates/search?${paramsA.toString()}`, {
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }),
+        fetchWithTimeout(`/api/candidates/search?${paramsB.toString()}`, {
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        }),
+      ]);
+      if (!resA.ok || !resB.ok) {
+        throw new Error("Could not load one or both saved searches.");
+      }
+      const dataA = (await resA.json()) as { candidates?: SearchCandidate[]; total?: number };
+      const dataB = (await resB.json()) as { candidates?: SearchCandidate[]; total?: number };
+      const listA = Array.isArray(dataA.candidates) ? dataA.candidates : [];
+      const listB = Array.isArray(dataB.candidates) ? dataB.candidates : [];
+      const mapA = new Map(listA.map((c) => [c.id, c]));
+      const mapB = new Map(listB.map((c) => [c.id, c]));
+      const shared: SearchCandidate[] = [];
+      const onlyA: SearchCandidate[] = [];
+      const onlyB: SearchCandidate[] = [];
+      for (const [id, c] of mapA) {
+        if (mapB.has(id)) shared.push(c);
+        else onlyA.push(c);
+      }
+      for (const [id, c] of mapB) {
+        if (!mapA.has(id)) onlyB.push(c);
+      }
+      const totalA = typeof dataA.total === "number" ? dataA.total : listA.length;
+      const totalB = typeof dataB.total === "number" ? dataB.total : listB.length;
+      setCompareResult({
+        nameA: itemA.name || itemA.summary,
+        nameB: itemB.name || itemB.summary,
+        totalA,
+        totalB,
+        truncated: totalA > listA.length || totalB > listB.length,
+        onlyA,
+        shared,
+        onlyB,
+      });
+    } catch (err) {
+      setCompareError(err instanceof Error ? err.message : "Comparison failed.");
+    } finally {
+      setIsComparing(false);
+    }
+  }, [compareIdA, compareIdB, savedSearches]);
+
+  const openCandidateDrawer = useCallback(
+    (
+      c: SearchCandidate,
+      source: "results" | "saved",
+      tab: "overview" | "resume" = "overview",
+      jobIdOverride?: string,
+    ) => {
+      lastTriggerElRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      lastTriggerCandidateIdRef.current = c.id;
+      lastScrollYRef.current = window.scrollY;
+      setDrawerListSource(source);
+      setDrawerInitialTab(tab);
+      setDrawerTab(tab);
+      if (typeof jobIdOverride === "string") setActiveReviewJobId(jobIdOverride);
+      setProfileCandidate(c);
+    },
+    [],
+  );
+
+  const closeCandidateDrawer = useCallback(() => {
+    const triggerEl = lastTriggerElRef.current;
+    const candidateId = lastTriggerCandidateIdRef.current;
+    const scrollY = lastScrollYRef.current;
+    setProfileCandidate(null);
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: scrollY, behavior: "auto" });
+      if (triggerEl && triggerEl.isConnected) {
+        triggerEl.focus({ preventScroll: true });
+      } else if (candidateId) {
+        const cardBtn = document.querySelector<HTMLElement>(
+          `[data-candidate-card-id="${candidateId}"] button`,
+        );
+        cardBtn?.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
+  // Persist current review position per requisition (MC-020)
+  useEffect(() => {
+    if (!profileCandidate || drawerListSource !== "results") return;
+    const idx = results.findIndex((r) => r.id === profileCandidate.id);
+    if (idx < 0) return;
+    const key = activeReviewJobId || "general";
+    const jobTitle = activeReviewJobId
+      ? jobsList.find((j) => j.id === activeReviewJobId)?.title || "Requisition"
+      : "General review";
+    setReviewPositions((prev) => {
+      const next: Record<string, SavedReviewPosition> = {
+        ...prev,
+        [key]: {
+          jobId: activeReviewJobId,
+          jobTitle,
+          candidateId: profileCandidate.id,
+          candidateName: profileCandidate.fullName,
+          index: idx,
+          updatedAt: new Date().toISOString(),
+        },
+      };
+      try {
+        localStorage.setItem(reviewPositionsKey, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, [activeReviewJobId, drawerListSource, jobsList, profileCandidate, results, reviewPositionsKey]);
+
+  const savedReviewPositionsList = useMemo(
+    () =>
+      Object.values(reviewPositions)
+        .filter((pos) => results.some((r) => r.id === pos.candidateId))
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()),
+    [results, reviewPositions],
+  );
 
   const visibleSavedSearches = showAllSaved ? savedSearches : savedSearches.slice(0, 3);
 
@@ -940,10 +1514,7 @@ export function AdvancedSearchPage() {
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => {
-                      setDrawerInitialTab("overview");
-                      setProfileCandidate(p);
-                    }}
+                    onClick={() => openCandidateDrawer(p, "saved", "overview")}
                     className="rounded-md px-2 py-1 text-xs font-semibold text-[#0369A1] hover:bg-[#E0F2FE]"
                   >
                     View
@@ -1037,6 +1608,7 @@ export function AdvancedSearchPage() {
               onClick={() => {
                 setActiveTab("nvite");
                 setFocusedTab("nvite");
+                setNviteStatus(null);
               }}
               onFocus={() => setFocusedTab("nvite")}
               onKeyDown={(e) => handleTabKeyDown(e, "nvite")}
@@ -1070,8 +1642,16 @@ export function AdvancedSearchPage() {
             totalResults={totalResults}
             hasMore={hasMoreResults}
             isLoadingMore={isLoadingMore}
-            onLoadMore={() => void runSearch(lastAttemptedFormRef.current, false, nextOffset)}
-            onRetry={() => void runSearch(lastAttemptedFormRef.current, false, searchErrorOffset)}
+            onLoadMore={() =>
+              void runSearch(lastAttemptedFormRef.current, false, nextOffset, {
+                cursor: nextCursor,
+              })
+            }
+            onRetry={() =>
+              void runSearch(lastAttemptedFormRef.current, false, searchErrorOffset, {
+                cursor: searchErrorCursor,
+              })
+            }
             isSearching={isSearching}
             elapsedMs={elapsedMs}
             searchEngine={searchEngine}
@@ -1081,7 +1661,26 @@ export function AdvancedSearchPage() {
             onActiveInChange={(days) => {
               const updated = { ...form, activeInDays: days };
               setForm(updated);
-              void runSearch(updated, false, 0);
+              void runSearch(updated, false, 0, { cursor: null });
+            }}
+            sortBy={sortBy}
+            onSortChange={(nextSort) => {
+              setSortBy(nextSort);
+              void runSearch(lastAttemptedFormRef.current, false, 0, {
+                cursor: null,
+                sortByOverride: nextSort,
+              });
+            }}
+            refineKeyword={refineKeyword}
+            onRefineKeywordChange={(val) => {
+              setRefineKeyword(val);
+              if (refineDebounceRef.current) clearTimeout(refineDebounceRef.current);
+              refineDebounceRef.current = setTimeout(() => {
+                void runSearch(lastAttemptedFormRef.current, false, 0, {
+                  cursor: null,
+                  refineKeywordOverride: val,
+                });
+              }, 350);
             }}
             onModifySearch={() => setViewMode("form")}
             onOpenSaveSearch={() => setSaveModalOpen(true)}
@@ -1100,9 +1699,19 @@ export function AdvancedSearchPage() {
             savedProfileIds={savedProfileIds}
             onToggleSaveProfile={toggleSaveProfileForLater}
             onAddSelectedToSaved={handleAddSelectedToSaved}
-            onViewProfile={(c, tab) => {
-              setDrawerInitialTab(tab ?? "overview");
-              setProfileCandidate(c);
+            onViewProfile={(c, tab) => openCandidateDrawer(c, "results", tab ?? "overview")}
+            onOpenPipeline={(c) => navigate(`/employer/pipeline?candidateId=${encodeURIComponent(c.id)}`)}
+            activeFilterCount={activeFiltersList.length}
+            filterImpacts={filterImpacts}
+            isCheckingImpacts={isCheckingImpacts}
+            onCheckFilterImpacts={() => void handleCheckFilterImpacts()}
+            onRemoveFilter={handleRemoveFilterByKey}
+            savedReviewPositions={savedReviewPositionsList}
+            onResumeReviewPosition={(pos) => {
+              const target = results.find((r) => r.id === pos.candidateId);
+              if (target) {
+                openCandidateDrawer(target, "results", "overview", pos.jobId);
+              }
             }}
             onDownloadResume={(c) => void handleDownloadResume(c)}
             downloadingId={downloadingId}
@@ -1159,7 +1768,11 @@ export function AdvancedSearchPage() {
                   </button>
                 </div>
 
-                <Input
+                <input
+                  ref={keywordsInputRef}
+                  type="text"
+                  aria-label="Keywords"
+                  maxLength={500}
                   value={form.keywords}
                   onChange={(e) => setForm((f) => ({ ...f, keywords: e.target.value }))}
                   onKeyDown={(e) => {
@@ -1170,24 +1783,53 @@ export function AdvancedSearchPage() {
                       ? 'e.g. ("React" OR "Next.js") AND ("TypeScript" OR "Node.js")'
                       : "Enter keywords like React, TypeScript, Data Engineer..."
                   }
+                  className="h-10 w-full rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] outline-none transition-colors placeholder:text-[var(--faint)] focus:border-[var(--primary)] focus:ring-[3px] focus:ring-[var(--primary-soft)]"
                 />
 
+                {!booleanParenCheck.valid && booleanParenCheck.error && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                  >
+                    <span>{booleanParenCheck.error}</span>
+                    <button
+                      type="button"
+                      onClick={() => focusOffendingBracket(booleanParenCheck.offendingIndex)}
+                      className="shrink-0 font-semibold text-[#0369A1] underline"
+                    >
+                      Select bracket
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
-                    <input
-                      type="checkbox"
-                      checked={form.mandatory}
-                      onChange={(e) => setForm((f) => ({ ...f, mandatory: e.target.checked }))}
-                      className="h-4 w-4 rounded border-[var(--border)] accent-[#0369A1]"
-                    />
-                    <span>Mark all keywords as mandatory</span>
-                  </label>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+                      <input
+                        type="checkbox"
+                        checked={form.mandatory}
+                        onChange={(e) => setForm((f) => ({ ...f, mandatory: e.target.checked }))}
+                        className="h-4 w-4 rounded border-[var(--border)] accent-[#0369A1]"
+                      />
+                      <span>Mark all keywords as mandatory</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+                      <input
+                        type="checkbox"
+                        checked={form.exactSkill}
+                        onChange={(e) => setForm((f) => ({ ...f, exactSkill: e.target.checked }))}
+                        className="h-4 w-4 rounded border-[var(--border)] accent-[#0369A1]"
+                      />
+                      <span>Exact skill match (e.g. Java vs JavaScript, C)</span>
+                    </label>
+                  </div>
 
                   <div className="flex items-center gap-2">
                     <span className="shrink-0 whitespace-nowrap text-xs font-medium text-[var(--muted)]">
                       Search keyword in
                     </span>
                     <select
+                      aria-label="Search keyword in"
                       value={form.searchIn}
                       onChange={(e) =>
                         setForm((f) => ({ ...f, searchIn: e.target.value as SearchInScope }))
@@ -1231,6 +1873,7 @@ export function AdvancedSearchPage() {
                       </label>
                       <button
                         type="button"
+                        aria-label="Hide exclude keywords"
                         onClick={() =>
                           setForm((f) => ({ ...f, showExcludeKeywords: false, excludeKeywords: "" }))
                         }
@@ -1255,6 +1898,7 @@ export function AdvancedSearchPage() {
                       </label>
                       <button
                         type="button"
+                        aria-label="Hide IT skills"
                         onClick={() =>
                           setForm((f) => ({ ...f, showItSkills: false, itSkills: "" }))
                         }
@@ -1278,6 +1922,7 @@ export function AdvancedSearchPage() {
                 <div className="flex flex-nowrap items-center gap-2">
                   <input
                     type="number"
+                    aria-label="Minimum experience in years"
                     min={0}
                     max={50}
                     list="exp-suggestions"
@@ -1291,6 +1936,7 @@ export function AdvancedSearchPage() {
                   </span>
                   <input
                     type="number"
+                    aria-label="Maximum experience in years"
                     min={0}
                     max={50}
                     list="exp-suggestions"
@@ -1357,6 +2003,7 @@ export function AdvancedSearchPage() {
                       </label>
                       <button
                         type="button"
+                        aria-label="Hide exclude locations"
                         onClick={() =>
                           setForm((f) => ({
                             ...f,
@@ -1387,6 +2034,7 @@ export function AdvancedSearchPage() {
                   </span>
                   <input
                     type="number"
+                    aria-label="Minimum annual salary in INR lacs"
                     min={0}
                     list="salary-suggestions"
                     value={form.minSalary}
@@ -1399,6 +2047,7 @@ export function AdvancedSearchPage() {
                   </span>
                   <input
                     type="number"
+                    aria-label="Maximum annual salary in INR lacs"
                     min={0}
                     list="salary-suggestions"
                     value={form.maxSalary}
@@ -1482,6 +2131,7 @@ export function AdvancedSearchPage() {
                               Search in
                             </span>
                             <select
+                              aria-label="Search company in"
                               value={form.companyScope}
                               onChange={(e) =>
                                 setForm((f) => ({
@@ -1555,6 +2205,7 @@ export function AdvancedSearchPage() {
                               Search in
                             </span>
                             <select
+                              aria-label="Search designation in"
                               value={form.designationScope}
                               onChange={(e) =>
                                 setForm((f) => ({
@@ -1874,6 +2525,7 @@ export function AdvancedSearchPage() {
                             <div className="flex flex-nowrap items-center gap-2">
                               <input
                                 type="number"
+                                aria-label="Minimum candidate age"
                                 min={18}
                                 max={80}
                                 value={form.minAge}
@@ -1886,6 +2538,7 @@ export function AdvancedSearchPage() {
                               </span>
                               <input
                                 type="number"
+                                aria-label="Maximum candidate age"
                                 min={18}
                                 max={80}
                                 value={form.maxAge}
@@ -2018,6 +2671,17 @@ export function AdvancedSearchPage() {
                               />
                               <span>Attached resume</span>
                             </label>
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+                              <input
+                                type="checkbox"
+                                checked={form.assessmentBacked}
+                                onChange={(e) =>
+                                  setForm((f) => ({ ...f, assessmentBacked: e.target.checked }))
+                                }
+                                className="h-4 w-4 rounded border-[var(--border)] accent-[#0369A1]"
+                              />
+                              <span>Assessment-backed (completed assessments)</span>
+                            </label>
                           </div>
                         </div>
                       </div>
@@ -2033,6 +2697,7 @@ export function AdvancedSearchPage() {
                     Active in -
                   </span>
                   <select
+                    aria-label="Active in period"
                     value={form.activeInDays}
                     onChange={(e) => setForm((f) => ({ ...f, activeInDays: e.target.value }))}
                     className="h-8 w-auto shrink-0 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] py-0 pl-2.5 pr-7 text-xs font-medium leading-8 text-[var(--ink)] outline-none transition-colors focus:border-[var(--primary)]"
@@ -2126,15 +2791,32 @@ export function AdvancedSearchPage() {
                     Saved Searches
                   <span className="text-[10px] font-medium text-[var(--muted)] ml-1">(this device)</span>
                   </h3>
-                  {savedSearches.length > 3 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllSaved((v) => !v)}
-                      className="text-xs font-semibold text-[#0369A1] hover:underline"
-                    >
-                      {showAllSaved ? "Show less" : "View all"}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2.5">
+                    {savedSearches.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompareIdA(savedSearches[0]?.id || "");
+                          setCompareIdB(savedSearches[1]?.id || "");
+                          setCompareResult(null);
+                          setCompareError("");
+                          setCompareModalOpen(true);
+                        }}
+                        className="text-xs font-semibold text-[#0369A1] hover:underline"
+                      >
+                        Compare two
+                      </button>
+                    )}
+                    {savedSearches.length > 3 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllSaved((v) => !v)}
+                        className="text-xs font-semibold text-[#0369A1] hover:underline"
+                      >
+                        {showAllSaved ? "Show less" : "View all"}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {savedSearches.length === 0 ? (
@@ -2393,10 +3075,7 @@ export function AdvancedSearchPage() {
                           <Button
                             variant="ghost"
                             className="px-3 py-1.5 text-xs"
-                            onClick={() => {
-                              setDrawerInitialTab("overview");
-                              setProfileCandidate(candidate);
-                            }}
+                            onClick={() => openCandidateDrawer(candidate, "results", "overview")}
                           >
                             <UserCheck className="h-3.5 w-3.5" />
                             Profile
@@ -2505,6 +3184,7 @@ export function AdvancedSearchPage() {
                 Invitation Message
               </label>
               <textarea
+                aria-label="Invitation message"
                 rows={7}
                 value={nviteBody}
                 onChange={(e) => setNviteBody(e.target.value)}
@@ -2619,7 +3299,10 @@ export function AdvancedSearchPage() {
       {/* Single Candidate NVite Modal */}
       <Modal
         open={Boolean(singleNviteCandidate)}
-        onClose={() => setSingleNviteCandidate(null)}
+        onClose={() => {
+          setSingleNviteCandidate(null);
+          setNviteStatus(null);
+        }}
         title={`Send NVite to ${singleNviteCandidate?.fullName || ""}`}
       >
         {singleNviteCandidate && (
@@ -2649,6 +3332,7 @@ export function AdvancedSearchPage() {
                 Message
               </label>
               <textarea
+                aria-label="Single candidate NVite message"
                 rows={5}
                 value={nviteBody}
                 onChange={(e) => setNviteBody(e.target.value)}
@@ -2672,11 +3356,130 @@ export function AdvancedSearchPage() {
         )}
       </Modal>
 
+      {/* Compare Two Saved Searches Modal (MC-010) */}
+      <Modal
+        open={compareModalOpen}
+        onClose={() => setCompareModalOpen(false)}
+        title="Compare Saved Searches"
+      >
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[var(--ink)]">
+                Search A
+              </label>
+              <Select value={compareIdA} onChange={(e) => setCompareIdA(e.target.value)}>
+                {savedSearches.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name || s.summary}
+                  </option>
+                ))}
+              </Select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-[var(--ink)]">
+                Search B
+              </label>
+              <Select value={compareIdB} onChange={(e) => setCompareIdB(e.target.value)}>
+                {savedSearches.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name || s.summary}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button
+              variant="primary"
+              disabled={isComparing || !compareIdA || !compareIdB}
+              onClick={() => void handleCompareSavedSearches()}
+            >
+              {isComparing ? "Comparing..." : "Compare"}
+            </Button>
+          </div>
+
+          {compareError && (
+            <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {compareError}
+            </p>
+          )}
+
+          {compareResult && (
+            <div className="space-y-3 border-t border-[var(--border)] pt-3">
+              {compareResult.truncated && (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800">
+                  Comparison reflects the first 100 profiles per search ({compareResult.totalA} total in A,{" "}
+                  {compareResult.totalB} total in B).
+                </p>
+              )}
+              <div className="grid grid-cols-3 gap-2 text-center" data-testid="saved-search-compare-counts">
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-2.5">
+                  <p className="text-lg font-bold tabular-nums text-[var(--ink)]">
+                    {compareResult.onlyA.length}
+                  </p>
+                  <p className="truncate text-[11px] text-[var(--muted)]">Only in A</p>
+                </div>
+                <div className="rounded-xl border border-[#0369A1]/30 bg-[#E0F2FE]/50 p-2.5">
+                  <p className="text-lg font-bold tabular-nums text-[#0369A1]">
+                    {compareResult.shared.length}
+                  </p>
+                  <p className="text-[11px] text-[#0369A1]">Shared</p>
+                </div>
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-2.5">
+                  <p className="text-lg font-bold tabular-nums text-[var(--ink)]">
+                    {compareResult.onlyB.length}
+                  </p>
+                  <p className="truncate text-[11px] text-[var(--muted)]">Only in B</p>
+                </div>
+              </div>
+              <div className="grid max-h-48 grid-cols-3 gap-2 overflow-y-auto text-[11px]">
+                <ul className="space-y-1">
+                  {compareResult.onlyA.slice(0, 15).map((c) => (
+                    <li key={c.id} className="truncate rounded bg-[var(--canvas)] px-2 py-1 text-[var(--ink)]">
+                      {c.fullName}
+                    </li>
+                  ))}
+                </ul>
+                <ul className="space-y-1">
+                  {compareResult.shared.slice(0, 15).map((c) => (
+                    <li key={c.id} className="truncate rounded bg-[#E0F2FE]/40 px-2 py-1 font-medium text-[#0369A1]">
+                      {c.fullName}
+                    </li>
+                  ))}
+                </ul>
+                <ul className="space-y-1">
+                  {compareResult.onlyB.slice(0, 15).map((c) => (
+                    <li key={c.id} className="truncate rounded bg-[var(--canvas)] px-2 py-1 text-[var(--ink)]">
+                      {c.fullName}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
+        </div>
+      </Modal>
+
       {/* Candidate Detail & Inline Resume Drawer */}
+      {needsJobs && jobLoadError && <p role="alert">{jobLoadError}</p>}
       <CandidateDetailDrawer
         candidate={profileCandidate}
         initialTab={drawerInitialTab}
-        onClose={() => setProfileCandidate(null)}
+        onTabChange={setDrawerTab}
+        onClose={closeCandidateDrawer}
+        initialJobId={activeReviewJobId}
+        onJobScopeChange={setActiveReviewJobId}
+        hasPrev={canStepPrev}
+        hasNext={canStepNext}
+        positionLabel={drawerPositionLabel}
+        onPrev={() => {
+          if (canStepPrev) setProfileCandidate(activeDrawerList[activeDrawerIndex - 1]);
+        }}
+        onNext={() => {
+          if (canStepNext) setProfileCandidate(activeDrawerList[activeDrawerIndex + 1]);
+        }}
         isSaved={Boolean(profileCandidate && savedProfileIds.has(profileCandidate.id))}
         onToggleSave={(c: CandidateDrawerSummary) => {
           const target = results.find((r) => r.id === c.id) ?? profileCandidate ?? (c as SearchCandidate);
@@ -2701,6 +3504,23 @@ export function AdvancedSearchPage() {
         onSaveNote={(candidateId, note) =>
           setNotesByCandidate((prev) => ({ ...prev, [candidateId]: note }))
         }
+        availableJobs={jobsList}
+        onScoreUpdated={(candidateId, atsScore, matchScore, jobTitle) => {
+          const scoreBasis = jobTitle
+            ? `Application match for ${jobTitle}`
+            : atsScore !== null
+              ? "Résumé ATS score"
+              : "Score unavailable";
+          setResults((prev) =>
+            prev.map((r) =>
+              r.id === candidateId ? { ...r, atsScore, matchScore, scoreBasis } : r,
+            ),
+          );
+          searchPages.clear();
+          setProfileCandidate((prev) =>
+            prev && prev.id === candidateId ? { ...prev, atsScore, matchScore, scoreBasis } : prev,
+          );
+        }}
       />
     </div>
   );

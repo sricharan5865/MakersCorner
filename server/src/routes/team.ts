@@ -5,6 +5,7 @@ import prisma from "../lib/prisma";
 import { handleRouteError } from "../lib/routeHelpers";
 import { roleRank } from "../lib/roles";
 import { requireAuth, requireRole } from "../middleware/auth";
+import { closeUserNotificationStreams } from "./notifications";
 
 const router = Router();
 
@@ -30,10 +31,14 @@ const COMMON_WEAK_PASSWORDS = new Set([
   "123456789",
   "password",
   "password123",
+  "qwerty",
   "qwerty123",
+  "abc123",
   "admin123",
-  "welcome1",
+  "letmein",
   "letmein1",
+  "welcome",
+  "welcome1",
 ]);
 
 const createTeamMemberSchema = z.object({
@@ -49,7 +54,7 @@ const createTeamMemberSchema = z.object({
       message: "Please choose a stronger, less common password",
     }),
   role: z.enum(TEAM_ROLES),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
 });
 
 router.get(
@@ -87,6 +92,11 @@ router.get(
           take: 500,
         }),
       ]);
+
+      if (!organization) {
+        res.status(404).json({ error: "Organization not found" });
+        return;
+      }
 
       // Member emails are personal data: only org admins see them in full.
       const canSeeEmails =
@@ -144,32 +154,28 @@ router.post(
     const normalizedEmail = data.email.toLowerCase().trim();
 
     try {
-      const org = await prisma.organization.findUnique({
-        where: { id: orgId },
-        select: { id: true, name: true, seatsTotal: true, status: true },
-      });
-      if (!org) {
-        res.status(404).json({ error: "Organization not found" });
-        return;
-      }
-
-      // Suspended/pending organizations must not gain new members (#35).
-      if (org.status !== "ACTIVE" && org.status !== "TRIAL") {
-        res.status(403).json({
-          error:
-            org.status === "SUSPENDED"
-              ? "Your organization is suspended and cannot add team members."
-              : "Your organization is not approved yet and cannot add team members.",
-        });
-        return;
-      }
-
       const passwordHash = await bcrypt.hash(data.password, 10);
 
       const member = await prisma.$transaction(async (tx) => {
-        // Row lock makes the seat check and the write atomic, so concurrent
-        // invites cannot push seatsUsed past seatsTotal (#34).
-        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${org.id} FOR UPDATE`;
+        // Row lock makes org status, seat check, and write atomic (#15, #34).
+        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${orgId} FOR UPDATE`;
+        const org = await tx.organization.findUnique({
+          where: { id: orgId },
+          select: { id: true, name: true, seatsTotal: true, status: true },
+        });
+        if (!org) {
+          throw Object.assign(new Error("Organization not found"), { statusCode: 404 });
+        }
+        if (org.status !== "ACTIVE" && org.status !== "TRIAL") {
+          throw Object.assign(
+            new Error(
+              org.status === "SUSPENDED"
+                ? "Your organization is suspended and cannot add team members."
+                : "Your organization is not approved yet and cannot add team members.",
+            ),
+            { statusCode: 403 },
+          );
+        }
         const activeCount = await tx.user.count({
           where: { organizationId: org.id, isActive: true },
         });
@@ -292,8 +298,24 @@ router.patch(
 
       const updated = await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
+        const current = await tx.user.findUnique({
+          where: { id: memberId },
+          select: { id: true, organizationId: true, role: true, isActive: true, email: true },
+        });
+        if (!current || current.organizationId !== targetOrgId) {
+          throw Object.assign(new Error("Team member not found"), { statusCode: 404 });
+        }
+        if (
+          req.user!.role !== "SUPER_ADMIN" &&
+          roleRank(current.role) >= roleRank(req.user!.role)
+        ) {
+          throw Object.assign(
+            new Error("You cannot change the status of a member with equal or higher privileges."),
+            { statusCode: 403 },
+          );
+        }
 
-        if (!parsed.data.isActive && target.isActive && target.role === "COMPANY_ADMIN") {
+        if (!parsed.data.isActive && current.isActive && current.role === "COMPANY_ADMIN") {
           const activeAdmins = await tx.user.count({
             where: { organizationId: targetOrgId, role: "COMPANY_ADMIN", isActive: true },
           });
@@ -306,7 +328,7 @@ router.patch(
         }
 
         // Reactivating a member used to bypass the seat limit (#37).
-        if (parsed.data.isActive && !target.isActive) {
+        if (parsed.data.isActive && !current.isActive) {
           const [org, activeCount] = await Promise.all([
             tx.organization.findUniqueOrThrow({
               where: { id: targetOrgId },
@@ -345,9 +367,27 @@ router.patch(
           data: { seatsUsed: activeSeats },
         });
 
+        await tx.auditLog.create({
+          data: {
+            actorId: req.user!.id,
+            action: parsed.data.isActive ? "TEAM_MEMBER_ACTIVATED" : "TEAM_MEMBER_DEACTIVATED",
+            targetType: "User",
+            targetId: member.id,
+            metadata: {
+              organizationId: targetOrgId,
+              email: member.email,
+              role: member.role,
+              isActive: member.isActive,
+            },
+          },
+        });
+
         return member;
       });
 
+      if (!parsed.data.isActive) {
+        closeUserNotificationStreams(memberId);
+      }
       res.status(200).json({ member: updated });
     } catch (err) {
       if (err instanceof SeatLimitError) {
@@ -411,6 +451,34 @@ router.patch(
       }
 
       const member = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${target.organizationId!} FOR UPDATE`;
+        const current = await tx.user.findUnique({
+          where: { id: memberId },
+          select: { id: true, role: true, isActive: true, email: true },
+        });
+        if (!current) {
+          throw Object.assign(new Error("Team member not found"), { statusCode: 404 });
+        }
+        if (
+          current.role === "COMPANY_ADMIN" &&
+          current.isActive &&
+          parsed.data.role !== "COMPANY_ADMIN"
+        ) {
+          const activeAdmins = await tx.user.count({
+            where: {
+              organizationId: target.organizationId!,
+              role: "COMPANY_ADMIN",
+              isActive: true,
+            },
+          });
+          if (activeAdmins <= 1) {
+            throw Object.assign(
+              new Error("Cannot demote the last active Company Admin"),
+              { statusCode: 400 },
+            );
+          }
+        }
+
         const updated = await tx.user.update({
           where: { id: memberId },
           data: {
@@ -437,7 +505,7 @@ router.patch(
             metadata: {
               organizationId: target.organizationId,
               email: updated.email,
-              previousRole: target.role,
+              previousRole: current.role,
               role: updated.role,
             },
           },
@@ -446,6 +514,7 @@ router.patch(
         return updated;
       });
 
+      closeUserNotificationStreams(memberId);
       res.status(200).json({ member });
     } catch (err) {
       handleRouteError(res, err, "team/update-role");
@@ -496,9 +565,22 @@ router.delete(
 
       await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${targetOrgId} FOR UPDATE`;
+        const current = await tx.user.findUnique({
+          where: { id: memberId },
+          select: { id: true, organizationId: true, role: true, isActive: true, email: true },
+        });
+        if (!current || current.organizationId !== targetOrgId) {
+          throw Object.assign(new Error("Team member not found"), { statusCode: 404 });
+        }
+        if (!isSuperAdmin && roleRank(current.role) >= roleRank(req.user!.role)) {
+          throw Object.assign(
+            new Error("You cannot remove a member with equal or higher privileges."),
+            { statusCode: 403 },
+          );
+        }
 
         // Re-check last active Company Admin inside the lock to avoid TOCTOU races (#62).
-        if (target.role === "COMPANY_ADMIN" && target.isActive) {
+        if (current.role === "COMPANY_ADMIN" && current.isActive) {
           const activeAdmins = await tx.user.count({
             where: {
               organizationId: targetOrgId,
@@ -532,13 +614,14 @@ router.delete(
             targetId: memberId,
             metadata: {
               organizationId: targetOrgId,
-              email: target.email,
-              role: target.role,
+              email: current.email,
+              role: current.role,
             },
           },
         });
       });
 
+      closeUserNotificationStreams(memberId);
       res.status(200).json({ removed: true, id: memberId });
     } catch (err) {
       const code = (err as { code?: string })?.code;

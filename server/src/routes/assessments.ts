@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import type { UserRole } from "@prisma/client";
 import { z } from "zod";
@@ -6,10 +7,46 @@ import { EMPLOYER_ROLES } from "../lib/roles";
 import { handleRouteError, resolveCandidateProfileId, resolveOrganizationId } from "../lib/routeHelpers";
 import { requireAuth, requireRole } from "../middleware/auth";
 import { domainEvents } from "../lib/events";
+import { notifyUser } from "../services/notificationService";
 
 const router = Router();
 const EMPLOYER_OR_ADMIN = [...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[];
 const EMPLOYER_OPS = ["RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"] as UserRole[];
+
+function computeAssessmentRevisionHash(assessment: {
+  id: string;
+  title: string;
+  type: string;
+  durationMins: number;
+  passingScore: number;
+  instructions: string;
+  questionsJson: unknown;
+}): string {
+  const payload = JSON.stringify({
+    id: assessment.id,
+    title: assessment.title,
+    type: assessment.type,
+    durationMins: assessment.durationMins,
+    passingScore: assessment.passingScore,
+    instructions: assessment.instructions,
+    questionsJson: assessment.questionsJson,
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 12);
+}
+
+function readSubmissionSnapshotMeta(answersJson: unknown): {
+  revisionHash: string | null;
+  startedAt: string | null;
+} {
+  if (answersJson && typeof answersJson === "object" && !Array.isArray(answersJson)) {
+    const obj = answersJson as Record<string, unknown>;
+    return {
+      revisionHash: typeof obj.__revisionHash === "string" ? obj.__revisionHash : null,
+      startedAt: typeof obj.__startedAt === "string" ? obj.__startedAt : null,
+    };
+  }
+  return { revisionHash: null, startedAt: null };
+}
 
 const mcqQuestionSchema = z
   .object({
@@ -31,7 +68,7 @@ const mcqQuestionSchema = z
 const createAssessmentSchema = z.object({
   title: z.string().trim().min(2).max(160),
   type: z.enum(["MCQ", "CODING", "CASE_STUDY", "ASSIGNMENT", "COMMUNICATION"]).default("MCQ"),
-  jobId: z.string().optional(),
+  jobId: z.string().max(100).optional(),
   durationMins: z.number().int().min(5).max(480).default(30),
   passingScore: z.number().int().min(0).max(100).default(60),
   instructions: z.string().max(4000).default(""),
@@ -40,8 +77,14 @@ const createAssessmentSchema = z.object({
 
 router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Request, res: Response) => {
   try {
-    const orgId = await resolveOrganizationId(req.user!.organizationId);
-    if (!orgId && req.user!.role !== "SUPER_ADMIN") {
+    const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+    const isInterviewer = req.user!.role === "INTERVIEWER";
+    const orgId = req.user!.organizationId
+      ? await resolveOrganizationId(req.user!.organizationId)
+      : isSuperAdmin
+        ? null
+        : await resolveOrganizationId(null);
+    if (!orgId && !isSuperAdmin) {
       res.status(403).json({ error: "Organization membership required" });
       return;
     }
@@ -51,7 +94,15 @@ router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Requ
         submissions: {
           orderBy: { createdAt: "desc" },
           include: {
-            candidate: { include: { user: { select: { fullName: true, email: true } } } },
+            candidate: {
+              select: {
+                id: true,
+                headline: true,
+                city: true,
+                skills: true,
+                user: { select: { fullName: true, email: !isInterviewer } },
+              },
+            },
             application: { select: { id: true, stage: true, job: { select: { title: true } } } },
           },
         },
@@ -59,7 +110,29 @@ router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Requ
       orderBy: { createdAt: "desc" },
       take: 100,
     });
-    res.status(200).json({ assessments });
+    const safeAssessments = assessments.map((a) => ({
+      ...a,
+      currentRevisionHash: computeAssessmentRevisionHash(a),
+      questionsJson:
+        isInterviewer && Array.isArray(a.questionsJson)
+          ? a.questionsJson.map((q) => {
+              if (q && typeof q === "object" && !Array.isArray(q)) {
+                const { correctIndex: _ci, ...rest } = q as Record<string, unknown>;
+                return rest;
+              }
+              return q;
+            })
+          : a.questionsJson,
+      submissions: a.submissions.map((sub) => {
+        const meta = readSubmissionSnapshotMeta(sub.answersJson);
+        return {
+          ...sub,
+          revisionHash: meta.revisionHash,
+          startedAt: meta.startedAt,
+        };
+      }),
+    }));
+    res.status(200).json({ assessments: safeAssessments });
   } catch (err) {
     handleRouteError(res, err, "assessments/list");
   }
@@ -108,7 +181,7 @@ router.post("/", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request,
 
 router.post("/:id/assign", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request, res: Response) => {
   const parsed = z.object({
-    applicationId: z.string().min(1),
+    applicationId: z.string().min(1).max(200),
     dueAt: z.string().datetime().optional(),
   }).safeParse(req.body);
   if (!parsed.success) {
@@ -136,34 +209,59 @@ router.post("/:id/assign", requireAuth, requireRole(...EMPLOYER_OPS), async (req
       res.status(404).json({ error: "Application not found in this organization" });
       return;
     }
+    if (["Rejected", "Withdrawn", "Hired", "Joined"].includes(app.stage)) {
+      res.status(400).json({
+        error: `Cannot assign an assessment to an application in stage "${app.stage}"`,
+      });
+      return;
+    }
     // Validate dueAt is in the future when explicitly set
     if (parsed.data.dueAt && new Date(parsed.data.dueAt).getTime() <= Date.now()) {
       res.status(400).json({ error: "Assessment due date must be in the future" });
       return;
     }
-    const existingSubmission = await prisma.assessmentSubmission.findUnique({
-      where: { assessmentId_applicationId: { assessmentId: assessment.id, applicationId: app.id } },
-      select: { id: true, dueAt: true },
-    });
-    const nextDueAt =
-      parsed.data.dueAt !== undefined
-        ? parsed.data.dueAt
-          ? new Date(parsed.data.dueAt)
-          : null
-        : existingSubmission?.dueAt ?? null;
-    const submission = existingSubmission
-      ? await prisma.assessmentSubmission.update({
-          where: { id: existingSubmission.id },
-          data: { dueAt: nextDueAt },
-        })
-      : await prisma.assessmentSubmission.create({
-          data: {
-            assessmentId: assessment.id,
-            applicationId: app.id,
-            candidateId: app.candidateId,
-            dueAt: nextDueAt,
-          },
+    const { submission, existingSubmission, nextDueAt } = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`assess:${assessment.id}:${app.id}`}))`;
+      const existing = await tx.assessmentSubmission.findUnique({
+        where: { assessmentId_applicationId: { assessmentId: assessment.id, applicationId: app.id } },
+        select: { id: true, dueAt: true, status: true },
+      });
+      if (existing && (existing.status === "SUBMITTED" || existing.status === "GRADED")) {
+        throw Object.assign(
+          new Error("Cannot change due date after the assessment has been submitted or graded"),
+          { statusCode: 400 },
+        );
+      }
+      const computedDueAt =
+        parsed.data.dueAt !== undefined
+          ? parsed.data.dueAt
+            ? new Date(parsed.data.dueAt)
+            : null
+          : existing?.dueAt ?? null;
+      if (existing) {
+        const updated = await tx.assessmentSubmission.updateMany({
+          where: { id: existing.id, status: { notIn: ["SUBMITTED", "GRADED"] } },
+          data: { dueAt: computedDueAt },
         });
+        if (updated.count === 0) {
+          throw Object.assign(
+            new Error("Cannot change due date after the assessment has been submitted or graded"),
+            { statusCode: 400 },
+          );
+        }
+        const sub = await tx.assessmentSubmission.findUniqueOrThrow({ where: { id: existing.id } });
+        return { submission: sub, existingSubmission: existing, nextDueAt: computedDueAt };
+      }
+      const sub = await tx.assessmentSubmission.create({
+        data: {
+          assessmentId: assessment.id,
+          applicationId: app.id,
+          candidateId: app.candidateId,
+          dueAt: computedDueAt,
+        },
+      });
+      return { submission: sub, existingSubmission: null, nextDueAt: computedDueAt };
+    });
     // Notify candidate only on initial assignment or when due date actually changes (F12).
     const dueChanged =
       existingSubmission &&
@@ -207,22 +305,97 @@ router.get("/me", requireAuth, requireRole("CANDIDATE"), async (req: Request, re
         application: { select: { id: true, job: { select: { title: true } } } },
       },
       orderBy: { createdAt: "desc" },
+      take: 200,
     });
     // Never leak MCQ correctIndex answers or private reviewerNote to candidates
-    const sanitized = submissions.map((s) => ({
-      ...s,
-      score: s.sharedResult ? s.score : null,
-      reviewerNote: s.sharedResult ? s.reviewerNote : "",
-      assessment: {
-        ...s.assessment,
-        questionsJson: Array.isArray(s.assessment.questionsJson)
-          ? (s.assessment.questionsJson as Array<Record<string, unknown>>).map(({ correctIndex: _c, ...rest }) => rest)
-          : [],
-      },
-    }));
+    const sanitized = submissions.map((s) => {
+      const meta = readSubmissionSnapshotMeta(s.answersJson);
+      return {
+        ...s,
+        revisionHash: meta.revisionHash,
+        startedAt: meta.startedAt,
+        score: s.sharedResult ? s.score : null,
+        reviewerNote: s.sharedResult ? s.reviewerNote : "",
+        assessment: {
+          ...s.assessment,
+          questionsJson: Array.isArray(s.assessment.questionsJson)
+            ? (s.assessment.questionsJson as Array<Record<string, unknown>>).map(({ correctIndex: _c, ...rest }) => rest)
+            : [],
+        },
+      };
+    });
     res.status(200).json({ submissions: sanitized });
   } catch (err) {
     handleRouteError(res, err, "assessments/me");
+  }
+});
+
+// POST /api/assessments/submissions/:id/start — snapshot/bind question-bank & rubric revision hash (MC-081)
+router.post("/submissions/:id/start", requireAuth, requireRole("CANDIDATE"), async (req: Request, res: Response) => {
+  try {
+    const candidateId = await resolveCandidateProfileId(req.user!);
+    const submission = await prisma.assessmentSubmission.findUnique({
+      where: { id: String(req.params.id) },
+      include: {
+        assessment: true,
+        application: { select: { stage: true } },
+      },
+    });
+    if (!submission || !candidateId || submission.candidateId !== candidateId) {
+      res.status(404).json({ error: "Assessment submission not found" });
+      return;
+    }
+    if (["Rejected", "Withdrawn", "Hired", "Joined"].includes(submission.application.stage)) {
+      res.status(400).json({
+        error: `Cannot start an assessment for an application in "${submission.application.stage}" stage`,
+      });
+      return;
+    }
+    if (submission.status === "SUBMITTED" || submission.status === "GRADED") {
+      res.status(400).json({ error: "Assessment has already been submitted" });
+      return;
+    }
+    if (submission.dueAt && submission.dueAt.getTime() < Date.now()) {
+      res.status(400).json({ error: "This assessment deadline has passed" });
+      return;
+    }
+
+    const existingMeta = readSubmissionSnapshotMeta(submission.answersJson);
+    if (existingMeta.revisionHash) {
+      res.status(200).json({
+        ok: true,
+        status: submission.status,
+        revisionHash: existingMeta.revisionHash,
+        startedAt: existingMeta.startedAt,
+      });
+      return;
+    }
+
+    const revisionHash = computeAssessmentRevisionHash(submission.assessment);
+    const startedAt = new Date().toISOString();
+    await prisma.assessmentSubmission.updateMany({
+      where: {
+        id: submission.id,
+        status: { notIn: ["SUBMITTED", "GRADED"] },
+      },
+      data: {
+        status: "IN_PROGRESS",
+        answersJson: {
+          __revisionHash: revisionHash,
+          __startedAt: startedAt,
+          answers: [],
+        },
+      },
+    });
+
+    res.status(200).json({
+      ok: true,
+      status: "IN_PROGRESS",
+      revisionHash,
+      startedAt,
+    });
+  } catch (err) {
+    handleRouteError(res, err, "assessments/start");
   }
 });
 
@@ -242,10 +415,17 @@ router.post("/submissions/:id/submit", requireAuth, requireRole("CANDIDATE"), as
       include: {
         assessment: true,
         candidate: { include: { user: { select: { fullName: true } } } },
+        application: { select: { stage: true } },
       },
     });
     if (!submission || !candidateId || submission.candidateId !== candidateId) {
       res.status(404).json({ error: "Assessment submission not found" });
+      return;
+    }
+    if (["Rejected", "Withdrawn", "Hired", "Joined"].includes(submission.application.stage)) {
+      res.status(400).json({
+        error: `Cannot submit an assessment for an application in "${submission.application.stage}" stage`,
+      });
       return;
     }
     if (submission.status === "SUBMITTED" || submission.status === "GRADED") {
@@ -270,7 +450,15 @@ router.post("/submissions/:id/submit", requireAuth, requireRole("CANDIDATE"), as
     if (gradable.length > 0) {
       let correct = 0;
       questions.forEach((q, idx) => {
-        if (typeof q.correctIndex === "number" && parsed.data.answers[idx] === q.correctIndex) {
+        if (typeof q.correctIndex !== "number") return;
+        const rawAnswer = parsed.data.answers[idx];
+        const numericAnswer =
+          typeof rawAnswer === "number"
+            ? rawAnswer
+            : typeof rawAnswer === "string" && rawAnswer.trim() !== ""
+              ? Number(rawAnswer)
+              : NaN;
+        if (Number.isFinite(numericAnswer) && numericAnswer === q.correctIndex) {
           correct += 1;
         }
       });
@@ -280,6 +468,10 @@ router.post("/submissions/:id/submit", requireAuth, requireRole("CANDIDATE"), as
     const allQuestionsGradable = questions.length > 0 && gradable.length === questions.length;
     const nextStatus = autoScore !== null && allQuestionsGradable ? "GRADED" : "SUBMITTED";
     const now = new Date();
+    const existingMeta = readSubmissionSnapshotMeta(submission.answersJson);
+    const boundRevisionHash =
+      existingMeta.revisionHash ?? computeAssessmentRevisionHash(submission.assessment);
+    const boundStartedAt = existingMeta.startedAt ?? now.toISOString();
     const guard = await prisma.assessmentSubmission.updateMany({
       where: {
         id: submission.id,
@@ -287,7 +479,11 @@ router.post("/submissions/:id/submit", requireAuth, requireRole("CANDIDATE"), as
       },
       data: {
         status: nextStatus,
-        answersJson: JSON.parse(JSON.stringify(parsed.data.answers)),
+        answersJson: {
+          __revisionHash: boundRevisionHash,
+          __startedAt: boundStartedAt,
+          answers: JSON.parse(JSON.stringify(parsed.data.answers)),
+        },
         submissionUrl: parsed.data.submissionUrl || "",
         score: autoScore,
         submittedAt: now,
@@ -305,7 +501,12 @@ router.post("/submissions/:id/submit", requireAuth, requireRole("CANDIDATE"), as
       title: submission.assessment.title,
     });
 
-    res.status(200).json({ ok: true, status: nextStatus, submittedAt: now });
+    res.status(200).json({
+      ok: true,
+      status: nextStatus,
+      submittedAt: now,
+      revisionHash: boundRevisionHash,
+    });
   } catch (err) {
     handleRouteError(res, err, "assessments/submit");
   }
@@ -324,7 +525,10 @@ router.patch("/submissions/:id/review", requireAuth, requireRole(...EMPLOYER_OPS
   try {
     const submission = await prisma.assessmentSubmission.findUnique({
       where: { id: String(req.params.id) },
-      include: { assessment: { select: { organizationId: true } } },
+      include: {
+        assessment: { select: { organizationId: true, title: true } },
+        candidate: { select: { userId: true } },
+      },
     });
     if (!submission) {
       res.status(404).json({ error: "Submission not found" });
@@ -347,6 +551,15 @@ router.patch("/submissions/:id/review", requireAuth, requireRole(...EMPLOYER_OPS
         status: "GRADED",
       },
     });
+    if (parsed.data.sharedResult && !submission.sharedResult && submission.candidate?.userId) {
+      void notifyUser(submission.candidate.userId, {
+        organizationId: submission.assessment.organizationId,
+        category: "ASSESSMENT",
+        title: `Assessment result shared: ${submission.assessment.title}`,
+        detail: `Your submission has been graded (${parsed.data.score}/100).`,
+        to: "/candidate/applications",
+      });
+    }
     res.status(200).json({ submission: updated });
   } catch (err) {
     handleRouteError(res, err, "assessments/review");

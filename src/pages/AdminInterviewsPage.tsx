@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
+import { useLocation } from "react-router"
 import { CalendarDays, CheckCircle2, Plus } from "lucide-react"
 import {
   useInterviewCalendar,
@@ -11,9 +12,15 @@ import { InterviewFeedbackModal } from "../components/interviews/InterviewFeedba
 import { ScheduleInterviewModal } from "../components/interviews/ScheduleInterviewModal"
 
 export function AdminInterviewsPage() {
+  const location = useLocation()
   const { events, availabilities, feedbacks } = useInterviewCalendar()
   const [orgFilter, setOrgFilter] = useState("All")
   const [tab, setTab] = useState<"calendar" | "slots" | "feedback">("calendar")
+  useEffect(() => {
+    if (location.pathname.endsWith("/calendar")) {
+      setTab("calendar")
+    }
+  }, [location.pathname])
   const [scheduleOpen, setScheduleOpen] = useState(false)
   const [scheduleMode, setScheduleMode] = useState<"direct" | "availability">("direct")
   const [feedbackTarget, setFeedbackTarget] = useState<InterviewEvent | null>(null)
@@ -27,8 +34,34 @@ export function AdminInterviewsPage() {
   const pendingScorecards = events.filter(
     (ev) =>
       ev.type === "interview" &&
+      ev.status !== "Cancelled" &&
       !feedbacks.some((f) => f.interviewId === ev.id && f.reviewerRole !== "Candidate"),
   )
+
+  // Aggregate per-tenant SLA summary (no raw candidate names or private panel notes exposed to Platform Admin).
+  const orgSlaRows = Array.from(
+    events.reduce((map, ev) => {
+      const key = ev.company || "Organization"
+      const row = map.get(key) ?? {
+        org: key,
+        scheduled: 0,
+        completed: 0,
+        cancelled: 0,
+        scorecards: 0,
+        pendingScorecards: 0,
+      }
+      row.scheduled += 1
+      if (ev.status === "Completed") row.completed += 1
+      if (ev.status === "Cancelled") row.cancelled += 1
+      const hasScorecard = feedbacks.some(
+        (f) => f.interviewId === ev.id && f.reviewerRole !== "Candidate",
+      )
+      if (hasScorecard) row.scorecards += 1
+      else if (ev.type === "interview" && ev.status !== "Cancelled") row.pendingScorecards += 1
+      map.set(key, row)
+      return map
+    }, new Map<string, { org: string; scheduled: number; completed: number; cancelled: number; scorecards: number; pendingScorecards: number }>()),
+  ).map(([, row]) => row)
 
   return (
     <div className="space-y-6">
@@ -113,7 +146,7 @@ export function AdminInterviewsPage() {
           </Button>
         </div>
         <div className="w-56">
-          <Select value={orgFilter} onChange={(e) => setOrgFilter(e.target.value)}>
+          <Select aria-label="Filter interviews by organization" value={orgFilter} onChange={(e) => setOrgFilter(e.target.value)}>
             {orgs.map((o) => (
               <option key={o} value={o}>
                 {o === "All" ? "All Organizations" : o}
@@ -147,40 +180,52 @@ export function AdminInterviewsPage() {
 
       {tab === "feedback" && (
         <Card className="p-5 space-y-3">
-          <h2 className="text-base font-bold">Cross-Tenant Feedback &amp; Scorecards</h2>
-          {feedbacks.map((fb) => {
-            const ev = events.find((e) => e.id === fb.interviewId)
-            return (
-              <div
-                key={fb.id}
-                className="p-3.5 rounded-xl border border-gray-200 flex flex-wrap items-center justify-between gap-3 text-xs"
-              >
-                <div>
-                  <strong className="text-sm block">
-                    {ev?.company || "Organization"} · {ev?.candidateName || "Candidate"} ({ev?.roundType || "Round"})
-                  </strong>
-                  <span className="text-gray-600">
-                    Reviewer: {fb.reviewerName} ({fb.reviewerRole}) · {fb.submittedAt}
-                  </span>
-                  <p className="text-gray-700 mt-1">{fb.summary}</p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Badge tone="blue">
-                    {fb.sharedWithCandidate ? "Shared w/ Candidate" : "Internal Only"}
-                  </Badge>
-                  <Badge
-                    tone={
-                      fb.recommendation === "Strong Hire" || fb.recommendation === "Hire"
-                        ? "green"
-                        : "amber"
-                    }
-                  >
-                    {fb.recommendation}
-                  </Badge>
-                </div>
-              </div>
-            )
-          })}
+          <div>
+            <h2 className="text-base font-bold">Tenant Interview SLA Summary</h2>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Aggregate cross-tenant completion and scorecard SLA metrics. Candidate names and private panelist notes remain isolated inside each tenant workspace.
+            </p>
+          </div>
+          {orgSlaRows.length === 0 ? (
+            <p className="text-xs text-gray-500 py-4">No cross-tenant interview events recorded yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-gray-200 text-gray-500 uppercase tracking-wider">
+                    <th className="py-2.5 px-3">Organization</th>
+                    <th className="py-2.5 px-3">Scheduled</th>
+                    <th className="py-2.5 px-3">Completed</th>
+                    <th className="py-2.5 px-3">Cancelled</th>
+                    <th className="py-2.5 px-3">Scorecards Submitted</th>
+                    <th className="py-2.5 px-3">Pending Scorecards</th>
+                    <th className="py-2.5 px-3 text-right">SLA Coverage</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {orgSlaRows.map((r) => {
+                    const active = Math.max(0, r.scheduled - r.cancelled)
+                    const coverage = active > 0 ? Math.round((r.scorecards / active) * 100) : 100
+                    return (
+                      <tr key={r.org}>
+                        <td className="py-2.5 px-3 font-semibold text-gray-900">{r.org}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{r.scheduled}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{r.completed}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{r.cancelled}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{r.scorecards}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{r.pendingScorecards}</td>
+                        <td className="py-2.5 px-3 text-right">
+                          <Badge tone={coverage >= 80 ? "green" : coverage >= 50 ? "amber" : "red"}>
+                            {coverage}%
+                          </Badge>
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Card>
       )}
 

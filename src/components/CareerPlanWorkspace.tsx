@@ -15,10 +15,13 @@ export function CareerPlanWorkspace() {
   const [milestones, setMilestones] = useState<Milestone[]>([])
   const [updates, setUpdates] = useState<Update[]>([])
   const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState("")
+  const [reloadTick, setReloadTick] = useState(0)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
   useEffect(() => {
     let active = true
+    setLoadError("")
     void candidateWorkspaceRequest<{ plan: Plan | null }>("career-plan").then(({ plan }) => {
       if (!active) return
       setRole(plan?.targetRole || ""); setDate(plan?.targetDate || "")
@@ -28,9 +31,15 @@ export function CareerPlanWorkspace() {
         newMilestone("Review applications and update the plan"),
       ])
       setUpdates(plan?.updates || []); setLoaded(true)
-    }).catch((err: unknown) => { if (active) setMessage(err instanceof Error ? err.message : "Unable to load plan.") })
+    }).catch((err: unknown) => {
+      if (active) {
+        const msg = err instanceof Error ? err.message : "Unable to load plan."
+        setLoadError(msg)
+        setMessage(msg)
+      }
+    })
     return () => { active = false }
-  }, [])
+  }, [reloadTick])
   function change(id: string, patch: Partial<Milestone>) {
     setMilestones((prev) => prev.map((item) => item.id === id ? { ...item, ...patch } : item))
   }
@@ -69,6 +78,11 @@ export function CareerPlanWorkspace() {
       </div>
     </form>}
     {message && <p role="status" className="text-sm">{message}</p>}
+    {loadError && !loaded && (
+      <Button type="button" variant="secondary" onClick={() => setReloadTick((t) => t + 1)}>
+        Retry loading plan
+      </Button>
+    )}
     {updates.length > 0 && <div className="space-y-2">
       <h3 className="font-semibold">Progress history</h3>
       {updates.map((update) => <div key={update.id} className="border-t border-[var(--border)] pt-2 text-sm">

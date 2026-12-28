@@ -10,6 +10,7 @@ import {
   resolveOrganizationId,
 } from "../lib/routeHelpers";
 import { requireAuth, requireRole } from "../middleware/auth";
+import { createRateLimiter } from "../middleware/rateLimit";
 import { sendDirectEmail } from "../services/emailAutomation";
 import { sendWhatsAppMessage } from "../services/whatsappService";
 import { notifyUser } from "../services/notificationService";
@@ -17,18 +18,26 @@ import { notifyUser } from "../services/notificationService";
 const router = Router();
 const EMPLOYER_OR_ADMIN = [...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[];
 
+// S-010: Dedicated per-user/org rate limiter for direct NVite outreach.
+const nviteRateLimiter = createRateLimiter({
+  windowMs: 60 * 60_000,
+  max: 60,
+  message: "Too many NVite messages sent. Please wait before sending more.",
+  keyGenerator: (req) => `nvite:${req.user?.organizationId || "global"}:${req.user?.id || req.ip}`,
+});
+
 const sendMessageSchema = z.object({
-  candidateId: z.string().min(1, "Candidate ID is required"),
+  candidateId: z.string().min(1, "Candidate ID is required").max(100),
   // Unbounded text used to be storable (#108).
   body: z.string().trim().min(1, "Message body is required").max(4000, "Message cannot exceed 4000 characters"),
   channel: z.enum(["In-App", "Email", "WhatsApp", "In-App + NVite", "Talent Pool"]).optional(),
   deliverVia: z.enum(["IN_APP", "EMAIL", "WHATSAPP"]).optional(),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
 });
 
 const sendNviteSchema = z.object({
-  candidateId: z.string().min(1, "Candidate ID is required"),
-  jobId: z.string().min(1).optional(),
+  candidateId: z.string().min(1, "Candidate ID is required").max(200),
+  jobId: z.string().min(1).max(200).optional(),
   subject: z.string().trim().min(1, "Subject is required").max(200),
   body: z.string().trim().min(1, "Message body is required").max(4000),
   channel: z.enum(["IN_APP", "EMAIL", "WHATSAPP", "ALL"]).default("ALL"),
@@ -114,10 +123,10 @@ router.get("/threads/me", requireAuth, async (req: Request, res: Response) => {
       const jobIds = [...new Set(invites.map((inv) => inv.campaign.jobId).filter((id): id is string => Boolean(id)))];
       const [orgs, jobs] = await Promise.all([
         orgIds.length
-          ? prisma.organization.findMany({ where: { id: { in: orgIds } }, select: { id: true, name: true, industry: true } })
+          ? prisma.organization.findMany({ where: { id: { in: orgIds } }, select: { id: true, name: true, industry: true }, take: orgIds.length })
           : [],
         jobIds.length
-          ? prisma.job.findMany({ where: { id: { in: jobIds } }, select: { id: true, title: true, location: true, workMode: true } })
+          ? prisma.job.findMany({ where: { id: { in: jobIds } }, select: { id: true, title: true, location: true, workMode: true }, take: jobIds.length })
           : [],
       ]);
       const orgMap = new Map(orgs.map((o) => [o.id, o]));
@@ -209,6 +218,7 @@ router.post(
   "/nvite",
   requireAuth,
   requireRole(...EMPLOYER_OR_ADMIN),
+  nviteRateLimiter,
   async (req: Request, res: Response) => {
     const parsed = sendNviteSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -246,13 +256,8 @@ router.post(
         return;
       }
 
-      const existingRelationship = await hasCandidateOrgRelationship(
-        candidate.id,
-        organizationId,
-        candidate.user.email,
-      );
+      // S-004: Always enforce candidate privacy preferences regardless of prior relationship.
       if (
-        !existingRelationship &&
         user.role !== "SUPER_ADMIN" &&
         !isCandidateDiscoverableToOrg(candidate.privacyJson, organization?.name, {
           requireDirectView: true,
@@ -266,9 +271,21 @@ router.post(
 
       const unsubscribed = await prisma.outreachRecipient.findFirst({
         where: {
-          candidateId: candidate.id,
           status: "UNSUBSCRIBED",
           campaign: { organizationId },
+          OR: [
+            { candidateId: candidate.id },
+            ...(candidate.user.email
+              ? [
+                  {
+                    candidateEmail: {
+                      equals: candidate.user.email,
+                      mode: "insensitive" as const,
+                    },
+                  },
+                ]
+              : []),
+          ],
         },
         select: { id: true },
       });
@@ -281,11 +298,38 @@ router.post(
 
       const privacyPrefs =
         candidate.privacyJson && typeof candidate.privacyJson === "object"
-          ? (candidate.privacyJson as { dpdpConsents?: { allowWhatsAppOutreach?: boolean } })
+          ? (candidate.privacyJson as {
+              dpdpConsents?: {
+                allowWhatsAppOutreach?: boolean;
+                allowEmailOutreach?: boolean;
+              };
+            })
           : null;
       const allowWhatsApp = privacyPrefs?.dpdpConsents?.allowWhatsAppOutreach !== false;
+      const allowEmail = privacyPrefs?.dpdpConsents?.allowEmailOutreach !== false;
+      if (data.channel === "EMAIL" && !allowEmail) {
+        res.status(403).json({ error: "Candidate has opted out of email outreach" });
+        return;
+      }
       if (data.channel === "WHATSAPP" && !allowWhatsApp) {
         res.status(403).json({ error: "Candidate has opted out of WhatsApp outreach" });
+        return;
+      }
+
+      const normPhone = (candidate.phone || "").replace(/\D/g, "");
+      const waContactOptedOut =
+        normPhone.length >= 8
+          ? await prisma.whatsAppContact.findFirst({
+              where: {
+                organizationId,
+                phone: normPhone,
+                OR: [{ optedIn: false }, { stage: "Opted Out" }],
+              },
+              select: { id: true },
+            })
+          : null;
+      if (data.channel === "WHATSAPP" && waContactOptedOut) {
+        res.status(403).json({ error: "Contact has opted out of WhatsApp messages" });
         return;
       }
 
@@ -375,26 +419,43 @@ router.post(
         whatsapp: "skipped",
       };
 
-      if (data.channel === "EMAIL" || data.channel === "ALL") {
-        const emailResult = await sendDirectEmail({
-          organizationId,
-          candidateId: candidate.id,
-          toEmail: candidate.user.email,
-          subject: data.subject,
-          body: data.body,
-          templateKey: data.requestType.toLowerCase(),
-        });
-        delivery.email = emailResult.ok ? "sent" : "not_configured_or_failed";
+      if ((data.channel === "EMAIL" || data.channel === "ALL") && allowEmail) {
+        try {
+          const emailResult = await sendDirectEmail({
+            organizationId,
+            candidateId: candidate.id,
+            toEmail: candidate.user.email,
+            subject: data.subject,
+            body: data.body,
+            templateKey: data.requestType.toLowerCase(),
+          });
+          delivery.email = emailResult.ok ? "sent" : "not_configured_or_failed";
+        } catch {
+          delivery.email = "not_configured_or_failed";
+        }
+      } else if (data.channel === "ALL" && !allowEmail) {
+        delivery.email = "opted_out";
       }
 
-      if ((data.channel === "WHATSAPP" || data.channel === "ALL") && candidate.phone && allowWhatsApp) {
-        const waResult = await sendWhatsAppMessage({
-          organizationId,
-          toPhone: candidate.phone,
-          messageType: "TEXT",
-          body: `${data.subject}\n\n${data.body}`,
-        });
-        delivery.whatsapp = waResult.ok ? `sent (${waResult.mode})` : "failed";
+      if (
+        (data.channel === "WHATSAPP" || data.channel === "ALL") &&
+        candidate.phone &&
+        allowWhatsApp &&
+        !waContactOptedOut
+      ) {
+        try {
+          const waResult = await sendWhatsAppMessage({
+            organizationId,
+            toPhone: candidate.phone,
+            messageType: "TEXT",
+            body: `${data.subject}\n\n${data.body}`,
+          });
+          delivery.whatsapp = waResult.ok ? `sent (${waResult.mode})` : "failed";
+        } catch {
+          delivery.whatsapp = "failed";
+        }
+      } else if (data.channel === "ALL" && (!allowWhatsApp || waContactOptedOut)) {
+        delivery.whatsapp = "opted_out";
       }
 
       void notifyUser(candidate.user.id, {
@@ -455,9 +516,17 @@ router.patch("/nvite/:recipientId/respond", requireAuth, async (req: Request, re
         ? `Accepted invite: "${recipient.campaign.subject}"`
         : `Declined invite: "${recipient.campaign.subject}"`);
 
-    const wasAlreadyReplied = Boolean(recipient.repliedAt);
+    // S-011: Lock recipient row inside transaction to make respond idempotent and race-free.
+    const txResult = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT id FROM "OutreachRecipient" WHERE id = ${recipient.id} FOR UPDATE`;
+      const freshRecipient = await tx.outreachRecipient.findUniqueOrThrow({
+        where: { id: recipient.id },
+      });
 
-    const updated = await prisma.$transaction(async (tx) => {
+      if (freshRecipient.repliedAt) {
+        return { alreadyReplied: true as const, recipient: freshRecipient };
+      }
+
       const updatedRecipient = await tx.outreachRecipient.update({
         where: { id: recipient.id },
         data: {
@@ -468,12 +537,16 @@ router.patch("/nvite/:recipientId/respond", requireAuth, async (req: Request, re
         },
       });
 
-      if (!wasAlreadyReplied) {
-        await tx.outreachCampaign.update({
-          where: { id: recipient.campaignId },
-          data: { repliedCount: { increment: 1 } },
-        });
-      }
+      const repliedCount = await tx.outreachRecipient.count({
+        where: {
+          campaignId: recipient.campaignId,
+          status: { in: ["REPLIED", "ACCEPTED", "DECLINED"] },
+        },
+      });
+      await tx.outreachCampaign.update({
+        where: { id: recipient.campaignId },
+        data: { repliedCount },
+      });
 
       const thread = await tx.messageThread.upsert({
         where: {
@@ -499,10 +572,22 @@ router.patch("/nvite/:recipientId/respond", requireAuth, async (req: Request, re
         },
       });
 
-      return { recipient: updatedRecipient, thread, message };
+      return { alreadyReplied: false as const, recipient: updatedRecipient, thread, message };
     });
 
-    res.status(200).json(updated);
+    if (txResult.alreadyReplied) {
+      res.status(409).json({
+        error: "You have already responded to this invite",
+        recipient: txResult.recipient,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      recipient: txResult.recipient,
+      thread: txResult.thread,
+      message: txResult.message,
+    });
   } catch (err) {
     handleRouteError(res, err, "messages/nvite-respond");
   }
@@ -531,17 +616,51 @@ router.get(
         return;
       }
 
+      const pageLimit = Math.min(
+        200,
+        Math.max(1, Number.parseInt(String(req.query.limit ?? "100"), 10) || 100),
+      );
+      const beforeRaw =
+        typeof req.query.before === "string" ? new Date(req.query.before) : null;
+      const before =
+        beforeRaw && !Number.isNaN(beforeRaw.getTime()) ? beforeRaw : null;
+      const beforeId =
+        typeof req.query.beforeId === "string" && req.query.beforeId.trim()
+          ? req.query.beforeId.trim()
+          : null;
+      const messageCursorWhere =
+        before && beforeId
+          ? {
+              OR: [
+                { createdAt: { lt: before } },
+                { createdAt: before, id: { lt: beforeId } },
+              ],
+            }
+          : before
+            ? { createdAt: { lt: before } }
+            : {};
+
       if (isSuperAdmin && !req.query.organizationId && !user.organizationId) {
         const latestThread = await prisma.messageThread.findFirst({
           where: { candidateId },
           orderBy: { updatedAt: "desc" },
           include: {
-            messages: { orderBy: { createdAt: "asc" } },
+            messages: {
+              where: messageCursorWhere,
+              orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+              take: pageLimit + 1,
+            },
           },
         });
+        const rawMessages = latestThread?.messages ?? [];
+        const hasMore = rawMessages.length > pageLimit;
+        const pageMessages = (hasMore ? rawMessages.slice(0, pageLimit) : rawMessages).reverse();
+        const oldest = pageMessages[0];
         res.status(200).json({
           thread: latestThread ?? null,
-          messages: latestThread?.messages ?? [],
+          messages: pageMessages,
+          hasMore,
+          nextCursor: hasMore && oldest ? { createdAt: oldest.createdAt, id: oldest.id } : null,
         });
         return;
       }
@@ -552,14 +671,15 @@ router.get(
           orderBy: { updatedAt: "desc" },
           include: {
             messages: {
+              where: messageCursorWhere,
               orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-              take: 101,
+              take: pageLimit + 1,
             },
           },
         });
         const rawMessages = latestThread?.messages ?? [];
-        const hasMore = rawMessages.length > 100;
-        const pageMessages = (hasMore ? rawMessages.slice(0, 100) : rawMessages).reverse();
+        const hasMore = rawMessages.length > pageLimit;
+        const pageMessages = (hasMore ? rawMessages.slice(0, pageLimit) : rawMessages).reverse();
         const oldest = pageMessages[0];
         res.status(200).json({
           thread: latestThread ?? null,
@@ -594,35 +714,11 @@ router.get(
         },
       });
 
-      // Threads used to be returned in full; page them so a long conversation
-      // cannot blow up the response.
-      const pageLimit = Math.min(
-        200,
-        Math.max(1, Number.parseInt(String(req.query.limit ?? "100"), 10) || 100),
-      );
-      const beforeRaw =
-        typeof req.query.before === "string" ? new Date(req.query.before) : null;
-      const before =
-        beforeRaw && !Number.isNaN(beforeRaw.getTime()) ? beforeRaw : null;
-      const beforeId =
-        typeof req.query.beforeId === "string" && req.query.beforeId.trim()
-          ? req.query.beforeId.trim()
-          : null;
-
       const page = thread
         ? await prisma.message.findMany({
             where: {
               threadId: thread.id,
-              ...(before && beforeId
-                ? {
-                    OR: [
-                      { createdAt: { lt: before } },
-                      { createdAt: before, id: { lt: beforeId } },
-                    ],
-                  }
-                : before
-                  ? { createdAt: { lt: before } }
-                  : {}),
+              ...messageCursorWhere,
             },
             orderBy: [{ createdAt: "desc" }, { id: "desc" }],
             take: pageLimit + 1,
@@ -752,41 +848,103 @@ router.post("/", requireAuth, async (req: Request, res: Response) => {
       status: "SKIPPED",
     };
     if (!isCandidate && data.deliverVia === "EMAIL") {
-      try {
-        const emailRes = await sendDirectEmail({
-          organizationId,
-          candidateId: candidate.id,
-          toEmail: candidate.user.email,
-          subject: "New message from recruiter",
-          body: data.body.trim(),
-        });
-        delivery = emailRes.ok
-          ? { channel: "EMAIL", status: "SENT" }
-          : { channel: "EMAIL", status: "FAILED", error: emailRes.error || "Email delivery failed" };
-      } catch (err) {
+      const unsubscribed = await prisma.outreachRecipient.findFirst({
+        where: {
+          status: "UNSUBSCRIBED",
+          campaign: { organizationId },
+          OR: [
+            { candidateId: candidate.id },
+            ...(candidate.user.email
+              ? [
+                  {
+                    candidateEmail: {
+                      equals: candidate.user.email,
+                      mode: "insensitive" as const,
+                    },
+                  },
+                ]
+              : []),
+          ],
+        },
+        select: { id: true },
+      });
+      const privacyPrefs =
+        candidate.privacyJson && typeof candidate.privacyJson === "object"
+          ? (candidate.privacyJson as { dpdpConsents?: { allowEmailOutreach?: boolean } })
+          : null;
+      const allowEmail = privacyPrefs?.dpdpConsents?.allowEmailOutreach !== false;
+      if (unsubscribed || !allowEmail) {
         delivery = {
           channel: "EMAIL",
-          status: "FAILED",
-          error: err instanceof Error ? err.message : "Email delivery failed",
+          status: "SKIPPED",
+          error: unsubscribed
+            ? "Candidate has unsubscribed from email outreach from your organization"
+            : "Candidate has opted out of email outreach",
         };
+      } else {
+        try {
+          const emailRes = await sendDirectEmail({
+            organizationId,
+            candidateId: candidate.id,
+            toEmail: candidate.user.email,
+            subject: "New message from recruiter",
+            body: data.body.trim(),
+          });
+          delivery = emailRes.ok
+            ? { channel: "EMAIL", status: "SENT" }
+            : { channel: "EMAIL", status: "FAILED", error: emailRes.error || "Email delivery failed" };
+        } catch (err) {
+          delivery = {
+            channel: "EMAIL",
+            status: "FAILED",
+            error: err instanceof Error ? err.message : "Email delivery failed",
+          };
+        }
       }
     } else if (!isCandidate && data.deliverVia === "WHATSAPP" && candidate.phone) {
-      try {
-        const waRes = await sendWhatsAppMessage({
-          organizationId,
-          toPhone: candidate.phone,
-          messageType: "TEXT",
-          body: data.body.trim(),
-        });
-        delivery = waRes.ok
-          ? { channel: "WHATSAPP", status: "SENT" }
-          : { channel: "WHATSAPP", status: "FAILED", error: waRes.error || "WhatsApp delivery failed" };
-      } catch (err) {
+      const privacyPrefs =
+        candidate.privacyJson && typeof candidate.privacyJson === "object"
+          ? (candidate.privacyJson as { dpdpConsents?: { allowWhatsAppOutreach?: boolean } })
+          : null;
+      const allowWhatsApp = privacyPrefs?.dpdpConsents?.allowWhatsAppOutreach !== false;
+      const normPhone = candidate.phone.replace(/\D/g, "");
+      const waContactOptedOut =
+        normPhone.length >= 8
+          ? await prisma.whatsAppContact.findFirst({
+              where: {
+                organizationId,
+                phone: normPhone,
+                OR: [{ optedIn: false }, { stage: "Opted Out" }],
+              },
+              select: { id: true },
+            })
+          : null;
+      if (!allowWhatsApp || waContactOptedOut) {
         delivery = {
           channel: "WHATSAPP",
-          status: "FAILED",
-          error: err instanceof Error ? err.message : "WhatsApp delivery failed",
+          status: "SKIPPED",
+          error: !allowWhatsApp
+            ? "Candidate has opted out of WhatsApp outreach"
+            : "Contact has opted out of WhatsApp messages",
         };
+      } else {
+        try {
+          const waRes = await sendWhatsAppMessage({
+            organizationId,
+            toPhone: candidate.phone,
+            messageType: "TEXT",
+            body: data.body.trim(),
+          });
+          delivery = waRes.ok
+            ? { channel: "WHATSAPP", status: "SENT" }
+            : { channel: "WHATSAPP", status: "FAILED", error: waRes.error || "WhatsApp delivery failed" };
+        } catch (err) {
+          delivery = {
+            channel: "WHATSAPP",
+            status: "FAILED",
+            error: err instanceof Error ? err.message : "WhatsApp delivery failed",
+          };
+        }
       }
     }
 

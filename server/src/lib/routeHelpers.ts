@@ -1,6 +1,7 @@
 import type { Response } from "express";
 import { Prisma } from "@prisma/client";
 import prisma from "./prisma";
+import { UnsafeUrlError } from "./urlSafety";
 import type { AuthUserPayload } from "../middleware/auth";
 
 const DB_CONNECTION_ERROR_CODES = new Set([
@@ -65,6 +66,10 @@ export function handleRouteError(
     res.status(400).json({ error: err.message });
     return;
   }
+  if (err instanceof UnsafeUrlError) {
+    res.status(400).json({ error: err.message });
+    return;
+  }
   if (isPrismaConnectionError(err)) {
     res.status(503).json({
       error: "Database is currently offline. Please try again later.",
@@ -80,6 +85,30 @@ export function handleRouteError(
     }
     if (err.code === "P2002") {
       res.status(409).json({ error: "A conflicting record already exists" });
+      return;
+    }
+    if (err.code === "P2003") {
+      res.status(409).json({ error: "Referenced record does not exist or is still in use" });
+      return;
+    }
+    if (err.code === "P2000") {
+      res.status(400).json({ error: "One or more fields exceed the maximum allowed length" });
+      return;
+    }
+    if (err.code === "P2023") {
+      res.status(400).json({ error: "Invalid identifier or data format" });
+      return;
+    }
+  }
+
+  if (
+    err instanceof Error &&
+    "statusCode" in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    const code = (err as { statusCode: number }).statusCode;
+    if (code >= 400 && code < 500) {
+      res.status(code).json({ error: err.message });
       return;
     }
   }

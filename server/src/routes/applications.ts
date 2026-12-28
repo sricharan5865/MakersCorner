@@ -18,7 +18,6 @@ import {
 } from "../services/intelligenceEngine";
 import { notifyOrgRoles, notifyUser } from "../services/notificationService";
 import { sendDirectEmail } from "../services/emailAutomation";
-import { domainEvents } from "../lib/events";
 import {
   applyApplicationStageTransition,
   NoOpeningsError as SharedNoOpeningsError,
@@ -26,35 +25,77 @@ import {
 
 const router = Router();
 
+const formAnswerScalarSchema = z.union([
+  z.string().max(4000),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+
+const formAnswersSchema = z
+  .record(
+    z.string().max(100),
+    z.union([formAnswerScalarSchema, z.array(formAnswerScalarSchema).max(50)]),
+  )
+  .refine((obj) => Object.keys(obj).length <= 100, {
+    message: "Too many form answer fields (max 100)",
+  });
+
 const createApplicationSchema = z.object({
-  jobId: z.string().optional(),
-  jobTitle: z.string().optional(),
-  resumeId: z.string().optional(),
+  jobId: z.string().max(100).optional(),
+  jobTitle: z.string().max(200).optional(),
+  resumeId: z.string().max(100).optional(),
   coverNote: z.string().max(4000).optional(),
-  formAnswers: z.record(z.string(), z.unknown()).optional(),
-  formAnswersJson: z.record(z.string(), z.unknown()).optional(),
-  screeningAnswers: z.array(z.string()).optional(),
+  formAnswers: formAnswersSchema.optional(),
+  formAnswersJson: formAnswersSchema.optional(),
+  screeningAnswers: z.array(z.string().max(4000)).max(50).optional(),
 });
 
 const updateStageSchema = z.object({
   stage: z.enum(ALLOWED_STAGES),
 });
 
-class NoOpeningsError extends Error {
-  constructor() {
-    super("This requisition has no remaining openings");
-    this.name = "NoOpeningsError";
-  }
+const HIRED_STAGES = new Set(["Hired", "Joined"]);
+
+function encodeApplicationCursor(row: { createdAt: Date; id: string }): string {
+  return Buffer.from(
+    JSON.stringify({ createdAt: row.createdAt.toISOString(), id: row.id }),
+    "utf8",
+  ).toString("base64url");
 }
 
-const HIRED_STAGES = new Set(["Hired", "Joined"]);
+function decodeApplicationCursor(raw: string): { createdAt: Date; id: string } | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as {
+      createdAt?: unknown;
+      id?: unknown;
+    };
+    if (typeof parsed.createdAt !== "string" || typeof parsed.id !== "string" || !parsed.id) {
+      return null;
+    }
+    const createdAt = new Date(parsed.createdAt);
+    if (Number.isNaN(createdAt.getTime())) return null;
+    return { createdAt, id: parsed.id };
+  } catch {
+    return null;
+  }
+}
 
 router.get("/", requireAuth, async (req: Request, res: Response) => {
   try {
     const user = req.user!;
     const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
     const limit = Math.min(100, Math.max(1, Number.parseInt(String(req.query.limit ?? "50"), 10) || 50));
-    const skip = (page - 1) * limit;
+    const cursorParam =
+      typeof req.query.cursor === "string" && req.query.cursor.trim()
+        ? req.query.cursor.trim()
+        : null;
+    const decodedCursor = cursorParam ? decodeApplicationCursor(cursorParam) : null;
+    if (cursorParam && !decodedCursor) {
+      res.status(400).json({ error: "Invalid cursor parameter" });
+      return;
+    }
+    const skip = decodedCursor ? 0 : (page - 1) * limit;
     let whereClause: Record<string, unknown> = {};
 
     if (user.role === "SUPER_ADMIN") {
@@ -77,10 +118,36 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
     if (typeof req.query.applicationId === "string" && req.query.applicationId) {
       whereClause = { ...whereClause, id: req.query.applicationId };
     }
+    // MC-272: Optional stage scoping for on-demand stage pagination.
+    let stageFilter: string | null = null;
+    if (typeof req.query.stage === "string" && req.query.stage.trim() && req.query.stage.trim() !== "ALL") {
+      const requestedStage = req.query.stage.trim();
+      if (!(ALLOWED_STAGES as readonly string[]).includes(requestedStage)) {
+        res.status(400).json({ error: `Invalid stage filter: ${requestedStage}` });
+        return;
+      }
+      stageFilter = requestedStage;
+      whereClause = { ...whereClause, stage: stageFilter };
+    }
 
-    const [applications, total] = await Promise.all([
+    const baseWhereClause = { ...whereClause };
+    const pagedWhereClause = decodedCursor
+      ? {
+          AND: [
+            baseWhereClause,
+            {
+              OR: [
+                { createdAt: { lt: decodedCursor.createdAt } },
+                { createdAt: decodedCursor.createdAt, id: { lt: decodedCursor.id } },
+              ],
+            },
+          ],
+        }
+      : baseWhereClause;
+
+    const [applicationsPage, total] = await Promise.all([
       prisma.application.findMany({
-        where: whereClause,
+        where: pagedWhereClause,
         include: {
           job: {
             include: { organization: { select: { id: true, name: true } } },
@@ -99,12 +166,91 @@ router.get("/", requireAuth, async (req: Request, res: Response) => {
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         skip,
-        take: limit,
+        take: limit + 1,
       }),
-      prisma.application.count({ where: whereClause }),
+      prisma.application.count({ where: baseWhereClause }),
     ]);
 
-    res.status(200).json({ applications, page, limit, total });
+    const hasMore = applicationsPage.length > limit;
+    const applications = hasMore ? applicationsPage.slice(0, limit) : applicationsPage;
+    const lastRow = applications[applications.length - 1];
+    const nextCursor = hasMore && lastRow ? encodeApplicationCursor(lastRow) : null;
+
+    const isInterviewer = req.user!.role === "INTERVIEWER";
+    const safeApplications =
+      req.user!.role === "CANDIDATE"
+        ? applications.map((app) => ({
+            ...app,
+            notesJson: [],
+            rejectionReason: null,
+            aiDecision: "PENDING",
+            scoreBreakdown: {},
+            discrepanciesJson: [],
+            assignedRecruiterId: null,
+            job: app.job
+              ? {
+                  ...app.job,
+                  jobEmbedding: [],
+                  checklistJson: [],
+                  autoShortlistThreshold: undefined,
+                }
+              : app.job,
+            candidate: app.candidate
+              ? {
+                  ...app.candidate,
+                  hrQuestionsJson: [],
+                  technicalQuestionsJson: [],
+                }
+              : app.candidate,
+          }))
+        : isInterviewer
+          ? applications.map((app) => ({
+              ...app,
+              aiDecision: "PENDING",
+              scoreBreakdown: {},
+              discrepanciesJson: [],
+              job: app.job
+                ? {
+                    ...app.job,
+                    jobEmbedding: [],
+                    checklistJson: [],
+                    autoShortlistThreshold: undefined,
+                  }
+                : app.job,
+              candidate: app.candidate
+                ? (() => {
+                    const {
+                      phone: _phone,
+                      currentCtc: _currentCtc,
+                      expectedCtc: _expectedCtc,
+                      resumeText: _resumeText,
+                      privacyJson: _privacyJson,
+                      parsedMetaJson: _parsedMetaJson,
+                      hrQuestionsJson: _hrQ,
+                      technicalQuestionsJson: _techQ,
+                      user: candUser,
+                      ...restCand
+                    } = app.candidate;
+                    return {
+                      ...restCand,
+                      user: candUser
+                        ? { id: candUser.id, fullName: candUser.fullName }
+                        : candUser,
+                    };
+                  })()
+                : app.candidate,
+            }))
+          : applications;
+
+    res.status(200).json({
+      applications: safeApplications,
+      page,
+      limit,
+      total,
+      hasMore,
+      nextCursor,
+      ...(stageFilter ? { stage: stageFilter } : {}),
+    });
   } catch (err) {
     handleRouteError(res, err, "applications/list");
   }
@@ -164,7 +310,12 @@ router.post(
           where: {
             title: { equals: jobTitle.trim(), mode: "insensitive" },
             status: "ACTIVE",
+            openings: { gt: 0 },
             organization: { status: { in: ["ACTIVE", "TRIAL"] } },
+            OR: [
+              { applicationDeadline: null },
+              { applicationDeadline: { gt: new Date() } },
+            ],
           },
           include: { organization: { select: { status: true } } },
           take: 2,
@@ -207,10 +358,12 @@ router.post(
       if (!screening.ok) { res.status(400).json({ error: screening.error }); return; }
 
       let validResumeId: string | null = null;
+      let chosenResumeText = "";
+      let chosenResumeSkills: string[] = [];
       if (resumeId) {
         const resume = await prisma.resumeVersion.findFirst({
           where: { id: resumeId, candidateId },
-          select: { id: true },
+          select: { id: true, extractedText: true, primarySkills: true },
         });
         if (!resume) {
           res.status(403).json({
@@ -219,6 +372,8 @@ router.post(
           return;
         }
         validResumeId = resume.id;
+        chosenResumeText = resume.extractedText ?? "";
+        chosenResumeSkills = resume.primarySkills ?? [];
       }
 
       const [orgConfig, orgHistoryCount] = await Promise.all([
@@ -233,8 +388,22 @@ router.post(
         }),
       ]);
 
+      const candidateForScoring = validResumeId
+        ? {
+            ...candidateProfile,
+            ...(chosenResumeText.trim() ? { resumeText: chosenResumeText } : {}),
+            ...(chosenResumeSkills.length > 0
+              ? {
+                  skills: Array.from(
+                    new Set([...(candidateProfile.skills ?? []), ...chosenResumeSkills]),
+                  ),
+                }
+              : {}),
+          }
+        : candidateProfile;
+
       const breakdown = scoreCandidateForJob(
-        candidateProfile,
+        candidateForScoring,
         job,
         orgConfig,
         [],
@@ -454,13 +623,15 @@ router.patch(
             subject: `Application update: ${application.stage}`,
             body: `Hi ${candUser.user.fullName || "Candidate"},\n\nYour application status has been updated to: ${application.stage}.\n\nLog in to MakersCorner to view details and next steps.`,
             templateKey: `stage_${application.stage.toLowerCase().replace(/\s+/g, "_")}`,
-          }).catch(() => undefined);
+          }).catch((err) => {
+            console.warn("[applications] Failed to send stage update email:", err);
+          });
         }
       }
 
       res.status(200).json({ application });
     } catch (err) {
-      if (err instanceof NoOpeningsError || err instanceof SharedNoOpeningsError) {
+      if (err instanceof SharedNoOpeningsError) {
         res.status(400).json({ error: err.message });
         return;
       }
@@ -518,14 +689,40 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
     }
 
     const actorId = await resolveActorId(req.user);
-    await prisma.$transaction(async (tx) => {
+    const deleteResult = await prisma.$transaction(async (tx) => {
       if (isOwningCandidate) {
         await applyApplicationStageTransition(tx, {
           applicationId, toStage: "Withdrawn", actorId, actorEmail: req.user?.email ?? null,
           note: "Withdrawn by candidate",
         });
       } else {
+        const locked = await tx.$queryRaw<Array<{ id: string; stage: string; jobId: string }>>`
+          SELECT id, stage, "jobId" FROM "Application" WHERE id = ${applicationId} FOR UPDATE
+        `;
+        const row = locked[0];
+        if (!row) return "not_found" as const;
+        if (TERMINAL_RECORDS.has(row.stage) && !isSuperAdmin) {
+          return "terminal" as const;
+        }
         await tx.application.delete({ where: { id: applicationId } });
+        if (TERMINAL_RECORDS.has(row.stage) && isSuperAdmin) {
+          await tx.$queryRaw`SELECT id FROM "Job" WHERE id = ${row.jobId} FOR UPDATE`;
+          const job = await tx.job.findUnique({
+            where: { id: row.jobId },
+            select: { openings: true, autoClosed: true, applicationDeadline: true },
+          });
+          const deadlineValid =
+            !job?.applicationDeadline || job.applicationDeadline.getTime() > Date.now();
+          await tx.job.update({
+            where: { id: row.jobId },
+            data: {
+              openings: { increment: 1 },
+              ...(job && job.openings === 0 && job.autoClosed && deadlineValid
+                ? { status: "ACTIVE", autoClosed: false }
+                : {}),
+            },
+          });
+        }
       }
 
       await tx.auditLog.create({
@@ -537,7 +734,18 @@ router.delete("/:id", requireAuth, async (req: Request, res: Response) => {
           metadata: { actorEmail: req.user?.email ?? null },
         },
       });
+      return "ok" as const;
     });
+    if (deleteResult === "not_found") {
+      res.status(404).json({ error: "Application not found" });
+      return;
+    }
+    if (deleteResult === "terminal") {
+      res.status(400).json({
+        error: "Hired/Joined applications cannot be deleted; the hiring record must be preserved.",
+      });
+      return;
+    }
 
     if (isOwningCandidate) {
       void notifyOrgRoles(existing.job.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
@@ -686,6 +894,10 @@ router.get("/:id/history", requireAuth, async (req: Request, res: Response) => {
     const history = await prisma.applicationStatusHistory.findMany({
       where: { applicationId: app.id },
       orderBy: { createdAt: "desc" },
+      take: 200,
+      ...(req.user!.role === "CANDIDATE"
+        ? { select: { id: true, fromStage: true, toStage: true, createdAt: true } }
+        : {}),
     });
     res.status(200).json({ history });
   } catch (err) {
@@ -700,7 +912,7 @@ router.patch(
   requireRole("RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"),
   async (req: Request, res: Response) => {
     const parsed = z.object({
-      assignedRecruiterId: z.string().nullable().optional(),
+      assignedRecruiterId: z.string().max(100).nullable().optional(),
       rejectionReason: z.string().max(500).nullable().optional(),
     }).safeParse(req.body);
     if (!parsed.success) {
@@ -729,32 +941,36 @@ router.patch(
           !assignee ||
           !assignee.isActive ||
           assignee.role === "CANDIDATE" ||
-          assignee.organizationId !== app.job.organizationId
+          assignee.role === "INTERVIEWER" ||
+          (assignee.role !== "SUPER_ADMIN" && assignee.organizationId !== app.job.organizationId)
         ) {
-          res.status(400).json({ error: "Assigned recruiter must be an active member of this organization" });
+          res.status(400).json({ error: "Assigned recruiter must be an active hiring member of this organization" });
           return;
         }
       }
-      const updated = await prisma.application.update({
-        where: { id: app.id },
-        data: {
-          ...(parsed.data.assignedRecruiterId !== undefined ? { assignedRecruiterId: parsed.data.assignedRecruiterId } : {}),
-          ...(parsed.data.rejectionReason !== undefined ? { rejectionReason: parsed.data.rejectionReason } : {}),
-        },
-        select: { id: true, assignedRecruiterId: true, rejectionReason: true },
-      });
-      await prisma.auditLog.create({
-        data: {
-          actorId: req.user!.id,
-          action: "APPLICATION_ASSIGNED",
-          targetType: "Application",
-          targetId: app.id,
-          metadata: {
-            assignedRecruiterId: updated.assignedRecruiterId,
-            rejectionReason: updated.rejectionReason,
+      const updated = await prisma.$transaction(async (tx) => {
+        const record = await tx.application.update({
+          where: { id: app.id },
+          data: {
+            ...(parsed.data.assignedRecruiterId !== undefined ? { assignedRecruiterId: parsed.data.assignedRecruiterId } : {}),
+            ...(parsed.data.rejectionReason !== undefined ? { rejectionReason: parsed.data.rejectionReason } : {}),
           },
-        },
-      }).catch(() => undefined);
+          select: { id: true, assignedRecruiterId: true, rejectionReason: true },
+        });
+        await tx.auditLog.create({
+          data: {
+            actorId: req.user!.id,
+            action: "APPLICATION_ASSIGNED",
+            targetType: "Application",
+            targetId: app.id,
+            metadata: {
+              assignedRecruiterId: record.assignedRecruiterId,
+              rejectionReason: record.rejectionReason,
+            },
+          },
+        });
+        return record;
+      });
       res.status(200).json({ application: updated });
     } catch (err) {
       handleRouteError(res, err, "applications/assign");

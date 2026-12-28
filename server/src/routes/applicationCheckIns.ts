@@ -23,7 +23,10 @@ async function loadApplication(req: Request, res: Response) {
   if (!application) { res.status(404).json({ error: "Application not found" }); return null; }
   const user = req.user!;
   const candidate = user.role === "CANDIDATE" && application.candidate.userId === user.id;
-  const employer = EMPLOYER_ROLES.has(user.role) && Boolean(user.organizationId) &&
+  const employer =
+    EMPLOYER_ROLES.has(user.role) &&
+    user.role !== "INTERVIEWER" &&
+    Boolean(user.organizationId) &&
     application.job.organizationId === user.organizationId;
   if (!candidate && !employer && user.role !== "SUPER_ADMIN") {
     res.status(403).json({ error: "Application unavailable" }); return null;

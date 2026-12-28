@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { useNavigate, useSearchParams } from "react-router"
+import { Link, useNavigate, useSearchParams } from "react-router"
+import { applicantLabel, matchesExperience, experienceLevels } from "../lib/publicJobLabels"
 import { getDashboardPathForRole, useAuth } from "../context/AuthContext"
+import { fetchWithTimeout } from "../lib/apiClient"
+import { getGoogleClientId, requestGoogleIdToken } from "../lib/googleAuth"
 import { useAppState, type ManagedJob } from "../context/AppStateContext"
 import { matchesSearchQuery, suggestSearchSpelling, matchesSearchLocation } from "../lib/searchTerms"
 import {
@@ -72,6 +75,7 @@ export interface PublicJobItem {
 export interface HiringCompany {
   id: string
   name: string
+  slug?: string
   initials: string
   badgeBg: string
   openRoles: number
@@ -131,6 +135,9 @@ function toHiringCompanies(jobs: ManagedJob[]): HiringCompany[] {
     const existing = byCompany.get(job.company)
     if (existing) {
       existing.openRoles += 1
+      if (!existing.slug && job.organizationSlug) {
+        existing.slug = job.organizationSlug
+      }
       if (job.location && !existing.locations.includes(job.location)) {
         existing.locations = `${existing.locations} · ${job.location}`
       }
@@ -139,6 +146,7 @@ function toHiringCompanies(jobs: ManagedJob[]): HiringCompany[] {
     byCompany.set(job.company, {
       id: job.company.toLowerCase().replace(/\s+/g, "-"),
       name: job.company,
+      slug: job.organizationSlug || undefined,
       initials: initialsOf(job.company),
       badgeBg: paletteFor(job.company),
       openRoles: 1,
@@ -210,7 +218,7 @@ const companiesMegaMenu = {
       { label: "Interview questions", to: "/candidate/interviews" },
       { label: "Company salaries", to: "/candidate/radar" },
       { label: "Company reviews", to: "/candidate/companies" },
-      { label: "Salary Calculator", to: "/candidate/radar" },
+      { label: "Salary Calculator", to: "/candidate/toolkit?tab=salary" },
     ],
   },
 }
@@ -250,8 +258,8 @@ const servicesMegaMenu = {
 export function PublicHomePage() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const { user, isAuthenticated, login, requestLoginOtp, loginWithOtp, logout, authError, clearAuthError } = useAuth()
-  const { jobsList, syncError, clearSyncError } = useAppState()
+  const { user, isAuthenticated, login, requestLoginOtp, loginWithOtp, loginWithGoogle, logout, authError, clearAuthError } = useAuth()
+  const { jobsList, syncError, clearSyncError } = useAppState("jobs")
   const publicJobsList = useMemo(() => jobsList.map(toPublicJob), [jobsList])
   const hiringCompanies = useMemo(() => toHiringCompanies(jobsList), [jobsList])
   const totalApplicants = useMemo(
@@ -267,7 +275,7 @@ export function PublicHomePage() {
     if (!lower || lower === "all locations") return "All Locations"
     if (lower === "bangalore" || lower === "bengaluru") return "Bengaluru"
     if (lower === "bombay" || lower === "mumbai" || lower === "pune" || lower === "mumbai & pune") {
-      return rawLocationParam.trim().toLowerCase() === "mumbai & pune" ? "Mumbai & Pune" : rawLocationParam
+      return "Mumbai & Pune"
     }
     if (lower === "gurgaon" || lower === "gurugram" || lower === "delhi ncr") return "Delhi NCR"
     return rawLocationParam
@@ -298,9 +306,14 @@ export function PublicHomePage() {
   const [loginEmail, setLoginEmail] = useState("")
   const [loginPassword, setLoginPassword] = useState("")
   const [loginError, setLoginError] = useState("")
+  const [mfaStepRequired, setMfaStepRequired] = useState(false)
+  const [mfaUseRecovery, setMfaUseRecovery] = useState(false)
+  const [mfaCode, setMfaCode] = useState("")
+  const [mfaRecoveryCode, setMfaRecoveryCode] = useState("")
   const [pendingEmployerEmail, setPendingEmployerEmail] = useState<string | null>(() => {
     try {
-      return localStorage.getItem("tn-pending-employer-email")
+      localStorage.removeItem("tn-pending-employer-email")
+      return sessionStorage.getItem("tn-pending-employer-email")
     } catch {
       return null
     }
@@ -313,13 +326,20 @@ export function PublicHomePage() {
     setAuthDrawerOpen(false)
     setLoginPassword("")
     setLoginError("")
+    setMfaStepRequired(false)
+    setMfaUseRecovery(false)
+    setMfaCode("")
+    setMfaRecoveryCode("")
     setResetCode("")
     setResetNewPassword("")
     setResetSentMsg("")
     setShowPassword(false)
     clearAuthError()
     if (searchParams.get("login") || searchParams.get("register")) {
-      setSearchParams({}, { replace: true })
+      const next = new URLSearchParams(searchParams)
+      next.delete("login")
+      next.delete("register")
+      setSearchParams(next, { replace: true })
     }
   }, [clearAuthError, searchParams, setSearchParams])
 
@@ -337,6 +357,17 @@ export function PublicHomePage() {
       navigate(`/${regParam}/register`, { replace: true })
     }
   }, [searchParams, navigate])
+
+  useEffect(() => {
+    if (!hoveredNav) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHoveredNav(null)
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [hoveredNav])
 
   useEffect(() => {
     if (!authDrawerOpen) return
@@ -389,17 +420,7 @@ export function PublicHomePage() {
           matchesSearchLocation(tok, job.location, job.workMode),
       )
 
-    const matchesExp = (() => {
-      if (selectedExp === "All Experience Levels") return true
-      const nums = job.exp.match(/\d+/g)?.map(Number) || []
-      const jobMin = nums[0] ?? 0
-      const jobMax = nums[1] ?? jobMin
-      if (selectedExp.startsWith("3-5")) return jobMax >= 3 && jobMin <= 5
-      if (selectedExp.startsWith("5-8")) return jobMax >= 5 && jobMin <= 8
-      if (selectedExp.startsWith("8-12")) return jobMax >= 8 && jobMin <= 12
-      if (selectedExp.startsWith("12+")) return jobMax >= 12
-      return true
-    })()
+    const matchesExp = matchesExperience(job.exp, selectedExp)
 
     return matchesQuery && matchesLocation && matchesExp
   })
@@ -411,7 +432,12 @@ export function PublicHomePage() {
       setToast("No live job postings yet. Check back once employers publish roles.")
       return
     }
-    const luckyJob = publicJobsList[Math.floor(Math.random() * publicJobsList.length)]
+    const pool = filteredJobs.length > 0 ? filteredJobs : publicJobsList
+    if (filteredJobs.length === 0) {
+      setSelectedLocation("All Locations")
+      setSelectedExp("All Experience Levels")
+    }
+    const luckyJob = pool[Math.floor(Math.random() * pool.length)]
     setSearchQuery(luckyJob.title)
     setToast(`I'm Feeling Lucky! Matched with ${luckyJob.title} at ${luckyJob.company}`)
     const el = document.getElementById("jobs-section")
@@ -426,7 +452,11 @@ export function PublicHomePage() {
     navigate(`/apply/${job.id}`)
   }
 
-  const performLogin = async (email: string, password: string) => {
+  const performLogin = async (
+    email: string,
+    password: string,
+    options?: { mfaCode?: string; recoveryCode?: string },
+  ) => {
     setLoginError("")
     clearAuthError()
     const cleanEmail = email.trim()
@@ -436,27 +466,49 @@ export function PublicHomePage() {
     }
     setLoggingIn(true)
     try {
-      const loggedIn = await login(cleanEmail, password)
+      const result = await login(cleanEmail, password, options)
+      if (!result.ok) {
+        if (result.mfaRequired) {
+          setMfaStepRequired(true)
+          setLoginError(
+            options?.mfaCode || options?.recoveryCode
+              ? "Invalid authenticator or recovery code. Please try again."
+              : "",
+          )
+          return
+        }
+        const msg = result.error || "Invalid email or password"
+        setLoginError(msg)
+        if (msg.toLowerCase().includes("pending admin approval")) {
+          setPendingEmployerEmail(cleanEmail)
+          try {
+            sessionStorage.setItem("tn-pending-employer-email", cleanEmail)
+            localStorage.removeItem("tn-pending-employer-email")
+          } catch {
+            // ignore
+          }
+        }
+        return
+      }
+      const loggedIn = result.user!
       try {
+        sessionStorage.removeItem("tn-pending-employer-email")
         localStorage.removeItem("tn-pending-employer-email")
       } catch {
         // ignore
       }
       setPendingEmployerEmail(null)
+      setMfaStepRequired(false)
+      setMfaUseRecovery(false)
+      setMfaCode("")
+      setMfaRecoveryCode("")
       closeAuthDrawer()
-      setToast(`Welcome back, ${loggedIn.fullName}!`)
-      navigate(getDashboardPathForRole(loggedIn.role))
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Invalid email or password"
-      setLoginError(msg)
-      if (msg.toLowerCase().includes("pending admin approval")) {
-        setPendingEmployerEmail(cleanEmail)
-        try {
-          localStorage.setItem("tn-pending-employer-email", cleanEmail)
-        } catch {
-          // ignore
-        }
+      if (result.mfaSetupRequired) {
+        setToast(`Welcome back, ${loggedIn.fullName}! Your organization requires 2FA setup.`)
+      } else {
+        setToast(`Welcome back, ${loggedIn.fullName}!`)
       }
+      navigate(getDashboardPathForRole(loggedIn.role))
     } finally {
       setLoggingIn(false)
     }
@@ -475,7 +527,7 @@ export function PublicHomePage() {
       if (!resetSentMsg) {
         setOtpSending(true)
         try {
-          const res = await fetch("/api/auth/forgot-password", {
+          const res = await fetchWithTimeout("/api/auth/forgot-password", {
             method: "POST",
             credentials: "include",
             headers: { "Content-Type": "application/json" },
@@ -495,7 +547,7 @@ export function PublicHomePage() {
       }
       setLoggingIn(true)
       try {
-        const res = await fetch("/api/auth/reset-password", {
+        const res = await fetchWithTimeout("/api/auth/reset-password", {
           method: "POST",
           credentials: "include",
           headers: { "Content-Type": "application/json" },
@@ -555,6 +607,14 @@ export function PublicHomePage() {
       }
       return
     }
+    if (mfaStepRequired) {
+      await performLogin(loginEmail, loginPassword, {
+        ...(mfaUseRecovery
+          ? { recoveryCode: mfaRecoveryCode.trim() }
+          : { mfaCode: mfaCode.trim() }),
+      })
+      return
+    }
     await performLogin(loginEmail, loginPassword)
   }
 
@@ -572,13 +632,28 @@ export function PublicHomePage() {
           <div className="flex items-center gap-8">
             {/* Logo */}
             <div
-              className="flex items-center gap-2 cursor-pointer"
+              role="button"
+              tabIndex={0}
+              aria-label="MakersCorner Home"
+              className="flex items-center gap-2.5 cursor-pointer"
               onClick={() => navigate("/")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault()
+                  navigate("/")
+                }
+              }}
               title="MakersCorner Home"
             >
-              <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-sm shadow-xs">
-                <Sparkles size={17} className="text-white fill-white" />
-              </div>
+              <img
+                src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+                alt="MakersCorner"
+                width={32}
+                height={32}
+                loading="lazy"
+                decoding="async"
+                className="w-8 h-8 rounded-lg bg-white border border-slate-200/80 p-0.5 object-contain shadow-xs"
+              />
               <span className="font-extrabold text-lg tracking-tight text-slate-900">
                 Makers<span className="text-blue-600">Corner</span>
               </span>
@@ -594,7 +669,9 @@ export function PublicHomePage() {
               >
                 <button
                   type="button"
+                  aria-expanded={hoveredNav === "jobs"}
                   onClick={() => {
+                    setHoveredNav((prev) => (prev === "jobs" ? null : "jobs"))
                     document.getElementById("jobs-section")?.scrollIntoView({ behavior: "smooth" })
                   }}
                   className={`flex items-center h-full transition cursor-pointer font-medium ${
@@ -685,7 +762,13 @@ export function PublicHomePage() {
                                 type="button"
                                 onClick={() => {
                                   const city = item.replace("Jobs in ", "")
-                                  setSelectedLocation(city === "Bangalore" ? "Bengaluru" : city)
+                                  const cityMap: Record<string, string> = {
+                                    Bangalore: "Bengaluru",
+                                    Delhi: "Delhi NCR",
+                                    Mumbai: "Mumbai & Pune",
+                                    Pune: "Mumbai & Pune",
+                                  }
+                                  setSelectedLocation(cityMap[city] ?? city)
                                   setHoveredNav(null)
                                   document.getElementById("jobs-section")?.scrollIntoView({ behavior: "smooth" })
                                   setToast(`Location filtered to ${city}`)
@@ -711,7 +794,9 @@ export function PublicHomePage() {
               >
                 <button
                   type="button"
+                  aria-expanded={hoveredNav === "companies"}
                   onClick={() => {
+                    setHoveredNav((prev) => (prev === "companies" ? null : "companies"))
                     document.getElementById("companies-section")?.scrollIntoView({ behavior: "smooth" })
                   }}
                   className={`flex items-center h-full transition cursor-pointer font-medium ${
@@ -818,7 +903,8 @@ export function PublicHomePage() {
               >
                 <button
                   type="button"
-                  onClick={() => navigate("/candidate/radar")}
+                  aria-expanded={hoveredNav === "services"}
+                  onClick={() => setHoveredNav((prev) => (prev === "services" ? null : "services"))}
                   aria-label="Services (1 new update)"
                   className={`flex items-center gap-1.5 h-full transition cursor-pointer font-medium ${
                     hoveredNav === "services" ? "text-slate-900 font-bold" : "hover:text-slate-900"
@@ -962,7 +1048,8 @@ export function PublicHomePage() {
             >
               <button
                 type="button"
-                onClick={() => navigate("/employer")}
+                aria-expanded={hoveredNav === "employers"}
+                onClick={() => setHoveredNav((prev) => (prev === "employers" ? null : "employers"))}
                 className="text-xs sm:text-sm font-semibold text-slate-700 hover:text-blue-600 flex items-center gap-1 transition px-2 py-1.5 cursor-pointer"
               >
                 <span>For employers</span>
@@ -1078,10 +1165,11 @@ export function PublicHomePage() {
                     list="public-job-suggestions" id="search-role-input"
                     name="searchQuery"
                     type="text"
+                    maxLength={200}
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="e.g. React, Gen AI, Figma"
-                    className="w-full text-sm font-semibold text-slate-800 placeholder:text-slate-400 focus:outline-hidden bg-transparent"
+                    className="w-full text-sm font-semibold text-slate-800 placeholder:text-slate-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 bg-transparent"
                   />
                   <datalist id="public-job-suggestions">{suggestions.map(value => <option key={value} value={value} />)}</datalist>
                   {searchQuery && (
@@ -1114,13 +1202,10 @@ export function PublicHomePage() {
                         setSelectedExp(e.target.value)
                         setToast(`Filter updated: ${e.target.value}`)
                       }}
-                      className="text-xs sm:text-sm font-semibold text-slate-800 bg-transparent focus:outline-hidden cursor-pointer"
+                      className="text-xs sm:text-sm font-semibold text-slate-800 bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 cursor-pointer"
                     >
                       <option>All Experience Levels</option>
-                      <option>5-8 Years (Lead / Staff)</option>
-                      <option>3-5 Years (Senior)</option>
-                      <option>8-12 Years (Principal / Director)</option>
-                      <option>12+ Years (VP / CXO)</option>
+                      {experienceLevels.map(level => <option key={level}>{level}</option>)}
                     </select>
                   </div>
                 </div>
@@ -1143,13 +1228,14 @@ export function PublicHomePage() {
                         setSelectedLocation(e.target.value)
                         setToast(`Location updated: ${e.target.value}`)
                       }}
-                      className="text-xs sm:text-sm font-semibold text-slate-800 bg-transparent focus:outline-hidden cursor-pointer"
+                      className="text-xs sm:text-sm font-semibold text-slate-800 bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 cursor-pointer"
                     >
                       <option value="All Locations">All Locations</option>
                       <option value="Bengaluru">Bengaluru</option>
                       <option value="Mumbai & Pune">Mumbai & Pune</option>
                       <option value="Delhi NCR">Delhi NCR</option>
                       <option value="Hyderabad">Hyderabad</option>
+                      <option value="Chennai">Chennai</option>
                       <option value="Remote">Remote</option>
                     </select>
                   </div>
@@ -1200,7 +1286,7 @@ export function PublicHomePage() {
 
           <div className="bg-gradient-to-b from-amber-50/40 via-white to-white rounded-2xl border border-slate-200/80 border-t-2 border-t-amber-500 p-4 sm:p-5 shadow-2xs hover:shadow-sm hover:-translate-y-0.5 transition-all">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-600 uppercase tracking-wider">Applications received</span>
+              <span className="text-xs font-semibold text-slate-600 uppercase tracking-wider">{totalApplicants === 1 ? "Application received" : "Applications received"}</span>
               <span className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200/80 px-2.5 py-0.5 rounded-full shadow-2xs">Live</span>
             </div>
             <div className="mt-3">
@@ -1255,13 +1341,30 @@ export function PublicHomePage() {
             {hiringCompanies.map((c) => (
               <div
                 key={c.id}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault()
+                    navigate(
+                      `/c/${encodeURIComponent(
+                        c.slug ||
+                          c.name
+                            .toLowerCase()
+                            .replace(/[^a-z0-9]+/g, "-")
+                            .replace(/^-+|-+$/g, ""),
+                      )}`,
+                    )
+                  }
+                }}
                 onClick={() =>
                   navigate(
                     `/c/${encodeURIComponent(
-                      c.name
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, "-")
-                        .replace(/^-+|-+$/g, ""),
+                      c.slug ||
+                        c.name
+                          .toLowerCase()
+                          .replace(/[^a-z0-9]+/g, "-")
+                          .replace(/^-+|-+$/g, ""),
                     )}`,
                   )
                 }
@@ -1375,12 +1478,10 @@ export function PublicHomePage() {
                     </div>
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <h3
-                          className="text-base font-semibold text-slate-900 hover:text-blue-600 transition cursor-pointer"
-                          onClick={() => navigate(`/jobs/${job.id}`)}
-                          title="View job details"
-                        >
-                          {job.title}
+                        <h3 className="text-base font-semibold text-slate-900">
+                          <Link to={`/jobs/${job.id}`} className="hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">
+                            {job.title}
+                          </Link>
                         </h3>
                         <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-600 border border-blue-200/60">
                           {job.department}
@@ -1434,7 +1535,7 @@ export function PublicHomePage() {
                   </div>
                   <div className="flex items-center gap-1.5 truncate">
                     <Users size={13} className="text-indigo-500 shrink-0" />
-                    <span>Applicants: <span className="text-slate-800 font-medium">{job.applicantsCount} Candidates</span></span>
+                    <span className="text-slate-800 font-medium">{applicantLabel(job.applicantsCount)}</span>
                   </div>
                 </div>
 
@@ -1519,14 +1620,21 @@ export function PublicHomePage() {
       <footer className="bg-white border-t border-slate-200/80 py-8 text-xs text-slate-500">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
-            <div className="w-5 h-5 rounded-md bg-blue-600 text-white flex items-center justify-center font-bold text-[10px]">
-              <Sparkles size={11} className="text-white fill-white" />
-            </div>
+            <img
+              src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+              alt="MakersCorner"
+              width={20}
+              height={20}
+              loading="lazy"
+              decoding="async"
+              className="w-5 h-5 rounded-md bg-white border border-slate-200/80 p-0.5 object-contain"
+            />
             <span className="font-semibold text-slate-800">MakersCorner</span>
             <span className="text-slate-400">© 2026 All rights reserved.</span>
           </div>
           <div className="flex items-center gap-6 text-slate-500 text-xs">
             <button
+              type="button"
               onClick={() =>
                 isAuthenticated && user?.role === "CANDIDATE"
                   ? navigate("/candidate/jobs")
@@ -1536,9 +1644,9 @@ export function PublicHomePage() {
             >
               Find Jobs
             </button>
-            <button onClick={() => navigate("/employer")} className="hover:text-blue-600 transition cursor-pointer">For Employers</button>
+            <button type="button" onClick={() => navigate("/employer")} className="hover:text-blue-600 transition cursor-pointer">For Employers</button>
             {user?.role === "SUPER_ADMIN" && (
-              <button onClick={() => navigate("/admin/security")} className="hover:text-blue-600 transition cursor-pointer">Privacy & Security</button>
+              <button type="button" onClick={() => navigate("/admin/security")} className="hover:text-blue-600 transition cursor-pointer">Privacy & Security</button>
             )}
           </div>
         </div>
@@ -1554,8 +1662,17 @@ export function PublicHomePage() {
         >
           {/* Dark Backdrop */}
           <div
+            role="button"
+            tabIndex={0}
+            aria-label="Close sign in drawer"
             className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs transition-opacity"
             onClick={closeAuthDrawer}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" || e.key === "Enter" || e.key === " ") {
+                e.preventDefault()
+                closeAuthDrawer()
+              }
+            }}
           />
 
           {/* Slide-over panel */}
@@ -1654,7 +1771,11 @@ export function PublicHomePage() {
                     </div>
                   )}
 
-                  {pendingEmployerEmail && (
+                  {pendingEmployerEmail &&
+                    loginMode === "password" &&
+                    (!loginEmail.trim() ||
+                      loginEmail.trim().toLowerCase() ===
+                        pendingEmployerEmail.trim().toLowerCase()) && (
                     <div className="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs space-y-1">
                       <strong className="block font-bold">
                         Employer Approval Pending ({pendingEmployerEmail})
@@ -1666,6 +1787,7 @@ export function PublicHomePage() {
                   )}
 
                   {/* Login Mode Toggle: Password vs Candidate Email OTP */}
+                  {!mfaStepRequired && (
                   <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-slate-100 mb-3 text-xs font-semibold">
                     <button
                       type="button"
@@ -1696,9 +1818,91 @@ export function PublicHomePage() {
                       Password
                     </button>
                   </div>
+                  )}
 
                   {/* Login Form */}
                   <form onSubmit={handleManualLogin} className="space-y-3.5">
+                    {mfaStepRequired ? (
+                      <div className="space-y-3">
+                        <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 text-xs space-y-1">
+                          <div className="flex items-center gap-1.5 font-bold">
+                            <ShieldCheck size={14} /> Two-Factor Authentication Required
+                          </div>
+                          <p className="text-blue-800/90 leading-relaxed">
+                            {mfaUseRecovery
+                              ? "Enter one of your one-time recovery codes to finish signing in."
+                              : "Enter the 6-digit code from your authenticator app to finish signing in."}
+                          </p>
+                        </div>
+
+                        {mfaUseRecovery ? (
+                          <div>
+                            <label htmlFor="login-mfa-recovery" className="block text-xs font-bold text-slate-800 mb-1.5">
+                              Recovery Code
+                            </label>
+                            <input
+                              id="login-mfa-recovery"
+                              name="recoveryCode"
+                              type="text"
+                              autoFocus
+                              required
+                              maxLength={64}
+                              value={mfaRecoveryCode}
+                              onChange={(e) => setMfaRecoveryCode(e.target.value)}
+                              placeholder="Enter recovery code"
+                              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                            />
+                          </div>
+                        ) : (
+                          <div>
+                            <label htmlFor="login-mfa-code" className="block text-xs font-bold text-slate-800 mb-1.5">
+                              6-Digit Authenticator Code
+                            </label>
+                            <input
+                              id="login-mfa-code"
+                              name="mfaCode"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              autoFocus
+                              required
+                              maxLength={6}
+                              value={mfaCode}
+                              onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, ""))}
+                              placeholder="000000"
+                              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-xs sm:text-sm tracking-widest font-mono text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between text-xs">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMfaUseRecovery((prev) => !prev)
+                              setLoginError("")
+                            }}
+                            className="font-semibold text-blue-600 hover:underline cursor-pointer"
+                          >
+                            {mfaUseRecovery ? "Use 6-digit authenticator code" : "Use a recovery code instead"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMfaStepRequired(false)
+                              setMfaUseRecovery(false)
+                              setMfaCode("")
+                              setMfaRecoveryCode("")
+                              setLoginError("")
+                            }}
+                            className="font-semibold text-slate-600 hover:text-slate-900 hover:underline cursor-pointer"
+                          >
+                            Back / Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                    <>
                     <div>
                       <label htmlFor="login-email" className="block text-xs font-bold text-slate-800 mb-1.5">
                         Email Address
@@ -1710,6 +1914,7 @@ export function PublicHomePage() {
                         autoComplete="email"
                         autoFocus
                         required
+                        maxLength={200}
                         value={loginEmail}
                         onChange={(e) => {
                           setLoginEmail(e.target.value)
@@ -1757,6 +1962,7 @@ export function PublicHomePage() {
                                 type="password"
                                 autoComplete="new-password"
                                 minLength={8}
+                                maxLength={200}
                                 required
                                 value={resetNewPassword}
                                 onChange={(e) => setResetNewPassword(e.target.value)}
@@ -1842,6 +2048,7 @@ export function PublicHomePage() {
                             type={showPassword ? "text" : "password"}
                             autoComplete="current-password"
                             required
+                            maxLength={200}
                             value={loginPassword}
                             onChange={(e) => setLoginPassword(e.target.value)}
                             placeholder="Enter your password"
@@ -1872,6 +2079,8 @@ export function PublicHomePage() {
                         </div>
                       </div>
                     )}
+                    </>
+                    )}
 
                     {loginError && (
                       <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
@@ -1885,7 +2094,11 @@ export function PublicHomePage() {
                         disabled={loggingIn || otpSending}
                         className="w-full py-3 rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition cursor-pointer"
                       >
-                        {loginMode === "reset"
+                        {mfaStepRequired
+                          ? loggingIn
+                            ? "Verifying..."
+                            : "Verify & Sign In"
+                          : loginMode === "reset"
                           ? resetSentMsg
                             ? loggingIn
                               ? "Resetting password..."
@@ -1906,17 +2119,38 @@ export function PublicHomePage() {
                             : "Login"}
                       </button>
 
+                      {!mfaStepRequired && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setLoginError(
-                            "Google Sign-In is not yet enabled for this deployment. Use Email OTP or Password login.",
-                          )
+                        disabled={loggingIn || otpSending}
+                        onClick={async () => {
+                          setLoginError("")
+                          if (!getGoogleClientId()) {
+                            setLoginError(
+                              "Google Sign-In is not configured on this deployment (set VITE_GOOGLE_CLIENT_ID and GOOGLE_CLIENT_ID). Use Email OTP or Password login.",
+                            )
+                            return
+                          }
+                          setLoggingIn(true)
+                          try {
+                            const idToken = await requestGoogleIdToken()
+                            const googleUser = await loginWithGoogle(idToken)
+                            navigate(getDashboardPathForRole(googleUser.role))
+                          } catch (err) {
+                            setLoginError(
+                              err instanceof Error
+                                ? err.message
+                                : "Google Sign-In failed. Use Email OTP or Password login.",
+                            )
+                          } finally {
+                            setLoggingIn(false)
+                          }
                         }}
-                        className="w-full py-2.5 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+                        className="w-full py-2.5 rounded-full border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60"
                       >
                         <GoogleIcon /> Continue with Google
                       </button>
+                      )}
                     </div>
                   </form>
 

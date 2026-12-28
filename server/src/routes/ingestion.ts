@@ -5,6 +5,7 @@ import { Prisma, type UserRole } from "@prisma/client";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import { handleRouteError, resolveActorId } from "../lib/routeHelpers";
+import { isCandidateDiscoverableToOrg } from "../lib/privacy";
 import { EMPLOYER_ROLES } from "../lib/roles";
 import { requireAuth, requireRole } from "../middleware/auth";
 import { scoreCandidateForJob } from "../services/intelligenceEngine";
@@ -59,7 +60,7 @@ router.get("/logs", async (req: Request, res: Response) => {
       typeof req.query.source === "string" && req.query.source.trim()
         ? req.query.source.trim()
         : undefined;
-    const page = Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1);
+    const page = Math.min(10000, Math.max(1, Number.parseInt(String(req.query.page ?? "1"), 10) || 1));
     const limit = Math.min(
       100,
       Math.max(1, Number.parseInt(String(req.query.limit ?? "50"), 10) || 50),
@@ -121,6 +122,8 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
       return;
     }
 
+    const targetOrgId = log.organizationId ?? scope.organizationId;
+
     const candidate = await prisma.candidateProfile.findUnique({
       where: { id: log.candidateId },
       include: {
@@ -130,8 +133,8 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
           take: 20,
         },
         applications: {
-          where: log.organizationId
-            ? { job: { organizationId: log.organizationId } }
+          where: targetOrgId
+            ? { job: { organizationId: targetOrgId } }
             : undefined,
           include: {
             job: true,
@@ -169,7 +172,6 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
       return;
     }
 
-    const targetOrgId = log.organizationId ?? scope.organizationId;
     const [orgConfig, orgHistoryCount] = await Promise.all([
       prisma.algorithmConfig.findFirst({
         where: targetOrgId ? { organizationId: targetOrgId } : { organizationId: null },
@@ -182,7 +184,12 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
       }),
     ]);
 
-    let rescoredApplications = 0;
+    const appUpdates: Array<{
+      id: string;
+      matchScore: number;
+      aiDecision: string;
+      scoreBreakdown: Prisma.InputJsonValue;
+    }> = [];
     for (const app of candidate.applications) {
       const allFeedbacks = app.interviews.flatMap((iv) => iv.feedbacks);
       const breakdown = scoreCandidateForJob(
@@ -192,16 +199,14 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
         allFeedbacks,
         orgHistoryCount,
       );
-      await prisma.application.update({
-        where: { id: app.id },
-        data: {
-          matchScore: breakdown.score,
-          aiDecision: breakdown.aiDecision,
-          scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
-        },
+      appUpdates.push({
+        id: app.id,
+        matchScore: breakdown.score,
+        aiDecision: breakdown.aiDecision,
+        scoreBreakdown: breakdown as unknown as Prisma.InputJsonValue,
       });
-      rescoredApplications += 1;
     }
+    const rescoredApplications = appUpdates.length;
 
     let bestMatch: {
       jobId: string;
@@ -238,12 +243,24 @@ router.post("/logs/:id/re-evaluate", async (req: Request, res: Response) => {
       ? `Re-evaluated ${candidate.user.fullName}: best match ${bestMatch.jobTitle} (${bestMatch.matchScore}% - ${bestMatch.aiDecision})`
       : `Re-evaluated ${candidate.user.fullName}: ${rescoredApplications} application(s) rescored`;
 
-    const updatedLog = await prisma.ingestionLog.update({
-      where: { id: log.id },
-      data: {
-        status: "PROCESSED",
-        message: summaryMsg.slice(0, 500),
-      },
+    const updatedLog = await prisma.$transaction(async (tx) => {
+      for (const update of appUpdates) {
+        await tx.application.update({
+          where: { id: update.id },
+          data: {
+            matchScore: update.matchScore,
+            aiDecision: update.aiDecision,
+            scoreBreakdown: update.scoreBreakdown,
+          },
+        });
+      }
+      return tx.ingestionLog.update({
+        where: { id: log.id },
+        data: {
+          status: "PROCESSED",
+          message: summaryMsg.slice(0, 500),
+        },
+      });
     });
 
     res.status(200).json({
@@ -268,10 +285,7 @@ router.get("/pending-cvs", async (req: Request, res: Response) => {
       prisma.ingestionLog.findMany({
         where: {
           ...(scope.organizationId ? { organizationId: scope.organizationId } : {}),
-          OR: [
-            { status: { in: ["PENDING", "DUPLICATE", "FAILED"] } },
-            { status: "PROCESSED", createdAt: { lt: sevenDaysAgo } },
-          ],
+          status: { in: ["PENDING", "DUPLICATE", "FAILED"] },
         },
         orderBy: { createdAt: "desc" },
         take: 100,
@@ -312,7 +326,7 @@ router.get("/pending-cvs", async (req: Request, res: Response) => {
 });
 
 const resolveDuplicateSchema = z.object({
-  logId: z.string().min(1, "logId is required"),
+  logId: z.string().min(1, "logId is required").max(120),
   action: z.enum(["update", "skip", "create-new"]),
 });
 
@@ -367,6 +381,40 @@ router.post("/resolve-duplicate", async (req: Request, res: Response) => {
     }
 
     if (action === "update") {
+      if (log.candidateId && !scope.isSuperAdmin && scope.organizationId) {
+        const [cand, org] = await Promise.all([
+          prisma.candidateProfile.findUnique({
+            where: { id: log.candidateId },
+            select: {
+              id: true,
+              privacyJson: true,
+              applications: {
+                where: { job: { organizationId: scope.organizationId } },
+                select: { id: true },
+                take: 1,
+              },
+            },
+          }),
+          prisma.organization.findUnique({
+            where: { id: scope.organizationId },
+            select: { name: true },
+          }),
+        ]);
+        if (!cand) {
+          res.status(404).json({ error: "Linked candidate not found" });
+          return;
+        }
+        const hasOrgLink = cand.applications.length > 0;
+        const discoverable = isCandidateDiscoverableToOrg(cand.privacyJson, org?.name, {
+          requireDirectView: true,
+        });
+        if (!hasOrgLink && !discoverable) {
+          res.status(403).json({
+            error: "You do not have permission to update this candidate profile",
+          });
+          return;
+        }
+      }
       const updatedLog = await prisma.$transaction(async (tx) => {
         if (log.candidateId) {
           await tx.candidateProfile.update({
@@ -398,12 +446,53 @@ router.post("/resolve-duplicate", async (req: Request, res: Response) => {
     }
 
     // action === "create-new"
-    const sourceProfile = log.candidateId
-      ? await prisma.candidateProfile.findUnique({
-          where: { id: log.candidateId },
-          include: { user: { select: { fullName: true } } },
-        })
-      : null;
+    let sourceProfile: {
+      id: string;
+      headline: string;
+      summary: string;
+      skills: string[];
+      resumeText: string;
+      experienceJson: Prisma.JsonValue;
+      privacyJson: Prisma.JsonValue;
+      user: { fullName: string };
+      applications?: Array<{ id: string }>;
+    } | null = null;
+
+    if (log.candidateId) {
+      sourceProfile = await prisma.candidateProfile.findUnique({
+        where: { id: log.candidateId },
+        include: {
+          user: { select: { fullName: true } },
+          ...(scope.organizationId
+            ? {
+                applications: {
+                  where: { job: { organizationId: scope.organizationId } },
+                  select: { id: true },
+                  take: 1,
+                },
+              }
+            : {}),
+        },
+      });
+      if (sourceProfile && !scope.isSuperAdmin && scope.organizationId) {
+        const org = await prisma.organization.findUnique({
+          where: { id: scope.organizationId },
+          select: { name: true },
+        });
+        const hasOrgLink = (sourceProfile.applications?.length ?? 0) > 0;
+        const discoverable = isCandidateDiscoverableToOrg(
+          sourceProfile.privacyJson,
+          org?.name,
+          { requireDirectView: true },
+        );
+        if (!hasOrgLink && !discoverable) {
+          res.status(403).json({
+            error: "You do not have permission to clone this candidate profile",
+          });
+          return;
+        }
+      }
+    }
 
     const result = await prisma.$transaction(async (tx) => {
       const aliasEmail = `sourced+${crypto.randomUUID().slice(0, 8)}@candidate.local`;

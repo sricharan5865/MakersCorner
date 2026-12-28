@@ -1,5 +1,5 @@
 import { matchesSearchLocation, matchesSearchQuery } from "../lib/searchTerms";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   BookmarkCheck,
@@ -49,6 +49,22 @@ export interface ResdexCandidate {
   updatedAt: string;
 }
 
+export interface FilterImpactItem {
+  key: string;
+  label: string;
+  predictedTotal: number;
+  recovered: number;
+}
+
+export interface SavedReviewPosition {
+  jobId: string;
+  jobTitle: string;
+  candidateId: string;
+  candidateName: string;
+  index: number;
+  updatedAt: string;
+}
+
 interface ResdexResultsViewProps {
   queryLabel: string;
   candidates: ResdexCandidate[];
@@ -64,6 +80,10 @@ interface ResdexResultsViewProps {
   queryWarning?: string;
   activeInDays: string;
   onActiveInChange: (days: string) => void;
+  sortBy?: "relevance" | "active" | "modified";
+  onSortChange?: (sort: "relevance" | "active" | "modified") => void;
+  refineKeyword?: string;
+  onRefineKeywordChange?: (value: string) => void;
   onModifySearch: () => void;
   onOpenSaveSearch: () => void;
   onSwitchToNvite: () => void;
@@ -77,7 +97,15 @@ interface ResdexResultsViewProps {
   onDownloadResume?: (candidate: ResdexCandidate) => void;
   downloadingId?: string | null;
   onMessageCandidate?: (candidate: ResdexCandidate) => void;
+  onOpenPipeline?: (candidate: ResdexCandidate) => void;
   onSearchSimilar?: (skills: string[]) => void;
+  activeFilterCount?: number;
+  filterImpacts?: FilterImpactItem[];
+  isCheckingImpacts?: boolean;
+  onCheckFilterImpacts?: () => void;
+  onRemoveFilter?: (key: string) => void;
+  savedReviewPositions?: SavedReviewPosition[];
+  onResumeReviewPosition?: (pos: SavedReviewPosition) => void;
   highlightTerms: string[];
 }
 
@@ -87,25 +115,31 @@ function escapeRegex(str: string): string {
 
 function HighlightText({ text, terms }: { text: string; terms: string[] }) {
   if (!text || terms.length === 0) return <>{text}</>;
-  const cleanTerms = terms.map((t) => t.trim()).filter((t) => t.length >= 2);
+  const cleanTerms = terms
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length);
   if (cleanTerms.length === 0) return <>{text}</>;
 
   const pattern = new RegExp(`(${cleanTerms.map(escapeRegex).join("|")})`, "gi");
   const parts = text.split(pattern);
+  let offset = 0;
 
   return (
     <>
-      {parts.map((part, idx) => {
+      {parts.map((part) => {
+        const key = `${part}-${offset}`;
+        offset += part.length;
         const isMatch = cleanTerms.some((t) => t.toLowerCase() === part.toLowerCase());
         return isMatch ? (
           <mark
-            key={idx}
+            key={key}
             className="rounded bg-amber-200/80 px-0.5 font-semibold text-zinc-900"
           >
             {part}
           </mark>
         ) : (
-          <React.Fragment key={idx}>{part}</React.Fragment>
+          <React.Fragment key={key}>{part}</React.Fragment>
         );
       })}
     </>
@@ -174,6 +208,10 @@ export function ResdexResultsView({
   queryWarning,
   activeInDays,
   onActiveInChange,
+  sortBy: controlledSortBy,
+  onSortChange,
+  refineKeyword: controlledRefineKeyword,
+  onRefineKeywordChange,
   onModifySearch,
   onOpenSaveSearch,
   onSwitchToNvite,
@@ -184,6 +222,14 @@ export function ResdexResultsView({
   onToggleSaveProfile,
   onAddSelectedToSaved,
   onViewProfile,
+  onOpenPipeline,
+  activeFilterCount = 0,
+  filterImpacts = [],
+  isCheckingImpacts = false,
+  onCheckFilterImpacts,
+  onRemoveFilter,
+  savedReviewPositions = [],
+  onResumeReviewPosition,
   highlightTerms,
 }: ResdexResultsViewProps) {
   // Left Filters Sidebar state
@@ -197,17 +243,33 @@ export function ResdexResultsView({
     salary: false,
     designation: false,
   });
-  const [refineKeyword, setRefineKeyword] = useState("");
+  const [localRefineKeyword, setLocalRefineKeyword] = useState("");
+  const refineKeyword = controlledRefineKeyword ?? localRefineKeyword;
+  const setRefineKeyword = (value: string) => {
+    setLocalRefineKeyword(value);
+    onRefineKeywordChange?.(value);
+  };
   const [refineLocation, setRefineLocation] = useState("");
   const [refineDesignation, setRefineDesignation] = useState("");
 
   // Top controls
-  const [sortBy, setSortBy] = useState<"relevance" | "active" | "modified">("relevance");
+  const [localSortBy, setLocalSortBy] = useState<"relevance" | "active" | "modified">("relevance");
+  const sortBy = controlledSortBy ?? localSortBy;
+  const setSortBy = (next: "relevance" | "active" | "modified") => {
+    setLocalSortBy(next);
+    onSortChange?.(next);
+  };
   const [perPage, setPerPage] = useState(40);
   const [page, setPage] = useState(1);
 
   // Per-card feedback state
   const [reminderNotice, setReminderNotice] = useState("");
+  const [pipelineConflict, setPipelineConflict] = useState<{
+    existing: ResdexCandidate[];
+    fresh: ResdexCandidate[];
+  } | null>(null);
+  const [settledAnnouncement, setSettledAnnouncement] = useState("");
+  const wasSearchingRef = useRef(true);
 
   const filteredCandidates = useMemo(() => {
     let list = [...candidates];
@@ -228,7 +290,9 @@ export function ResdexResultsView({
         (c) => (c.skillsCount ?? c.skills.length) >= 3 || (c.atsScore ?? 0) >= 60,
       );
     }
-    if (refineKeyword.trim()) {
+    // When keyword refinement is delegated to the server (MC-003), avoid
+    // filtering out cards whose matched skill was omitted from the 5-skill card summary.
+    if (!onRefineKeywordChange && refineKeyword.trim()) {
       const k = refineKeyword.trim().toLowerCase();
       list = list.filter((c) =>
         matchesSearchQuery(k, [c.fullName, c.headline, c.summary, ...c.skills]),
@@ -243,12 +307,28 @@ export function ResdexResultsView({
       list = list.filter((c) => c.headline.toLowerCase().includes(desig));
     }
 
-    if (sortBy === "relevance") {
-      list.sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0));
-    } else if (sortBy === "active" || sortBy === "modified") {
-      list.sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
-      );
+    // When sorting is delegated to the server (MC-001), preserve server order across the full set.
+    if (!onSortChange) {
+      const toTs = (v?: string) => {
+        if (!v) return 0;
+        const ts = new Date(v).getTime();
+        return Number.isFinite(ts) ? ts : 0;
+      };
+      if (sortBy === "relevance") {
+        list.sort((a, b) => (b.matchScore ?? 0) - (a.matchScore ?? 0));
+      } else if (sortBy === "active") {
+        list.sort((a, b) => {
+          const diff = toTs(b.updatedAt) - toTs(a.updatedAt);
+          if (diff !== 0) return diff;
+          return (b.matchScore ?? 0) - (a.matchScore ?? 0);
+        });
+      } else if (sortBy === "modified") {
+        list.sort((a, b) => {
+          const diff = toTs(b.updatedAt) - toTs(a.updatedAt);
+          if (diff !== 0) return diff;
+          return toTs(b.createdAt) - toTs(a.createdAt);
+        });
+      }
     }
     return list;
   }, [
@@ -258,10 +338,46 @@ export function ResdexResultsView({
     premiumInstituteOnly,
     verifiedSkillsOnly,
     refineKeyword,
+    onRefineKeywordChange,
     refineLocation,
     refineDesignation,
     sortBy,
+    onSortChange,
   ]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [
+    candidates,
+    hideSavedProfiles,
+    premiumInstituteOnly,
+    verifiedSkillsOnly,
+    refineKeyword,
+    refineLocation,
+    refineDesignation,
+    sortBy,
+    perPage,
+  ]);
+
+  const settledCount = typeof totalResults === "number" ? totalResults : filteredCandidates.length;
+
+  useEffect(() => {
+    if (isSearching) {
+      wasSearchingRef.current = true;
+      return;
+    }
+    if (searchError) {
+      wasSearchingRef.current = false;
+      setSettledAnnouncement("");
+      return;
+    }
+    if (wasSearchingRef.current) {
+      wasSearchingRef.current = false;
+      const noun = settledCount === 1 ? "profile" : "profiles";
+      const label = queryLabel || "all candidates";
+      setSettledAnnouncement(`Found ${settledCount} matching ${noun} for ${label}.`);
+    }
+  }, [isSearching, searchError, settledCount, queryLabel]);
 
   const totalPages = Math.max(1, Math.ceil(filteredCandidates.length / perPage));
   const safePage = Math.min(page, totalPages);
@@ -273,6 +389,15 @@ export function ResdexResultsView({
   return (
     <div className="space-y-4">
       {/* Top Resdex Summary Bar: AI found X profiles + Modify + Save Search */}
+      <span
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="sr-only"
+        data-testid="search-results-announcement"
+      >
+        {settledAnnouncement}
+      </span>
       <Card className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm">
           <Sparkles className="h-4 w-4 shrink-0 text-[#0369A1]" />
@@ -287,6 +412,16 @@ export function ResdexResultsView({
           >
             Modify
           </button>
+          <span
+            className="ml-2 inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--muted)]"
+            data-testid="search-result-counts"
+          >
+            <strong className="text-[var(--ink)]">{filteredCandidates.length}</strong> visible
+            <span aria-hidden="true">·</span>
+            <strong className="text-[var(--ink)]">{candidates.length}</strong> loaded
+            <span aria-hidden="true">·</span>
+            <strong className="text-[var(--ink)]">{typeof totalResults === "number" ? totalResults : filteredCandidates.length}</strong> total
+          </span>
         </div>
 
         <Button
@@ -304,6 +439,28 @@ export function ResdexResultsView({
           <button type="button" onClick={() => setReminderNotice("")} className="underline">
             Dismiss
           </button>
+        </div>
+      )}
+
+      {savedReviewPositions.length > 0 && onResumeReviewPosition && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-xs"
+          data-testid="resume-review-bar"
+        >
+          <span className="font-semibold text-[var(--muted)]">Resume review:</span>
+          {savedReviewPositions.map((pos) => (
+            <button
+              key={pos.jobId || "general"}
+              type="button"
+              onClick={() => onResumeReviewPosition(pos)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#0369A1]/30 bg-[#E0F2FE]/50 px-2.5 py-1 font-medium text-[#0369A1] hover:bg-[#E0F2FE]"
+            >
+              <span className="max-w-[140px] truncate font-semibold">{pos.jobTitle}</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">#{pos.index + 1}</span>
+              <span className="max-w-[120px] truncate text-[var(--ink)]">{pos.candidateName}</span>
+            </button>
+          ))}
         </div>
       )}
 
@@ -403,6 +560,50 @@ export function ResdexResultsView({
               </div>
             ))}
           </div>
+
+          {onCheckFilterImpacts && activeFilterCount > 0 && (
+            <div className="space-y-2 border-t border-[var(--border)] pt-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--ink)]">Filter recovery</span>
+                <button
+                  type="button"
+                  disabled={isCheckingImpacts || isSearching}
+                  onClick={onCheckFilterImpacts}
+                  className="text-[11px] font-semibold text-[#0369A1] hover:underline disabled:opacity-50"
+                >
+                  {isCheckingImpacts ? "Checking..." : "Check impact"}
+                </button>
+              </div>
+              {filterImpacts.length > 0 && (
+                <ul className="space-y-1.5" data-testid="filter-impact-list">
+                  {filterImpacts.map((imp) => (
+                    <li
+                      key={imp.key}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--canvas)] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-[var(--ink)]">{imp.label}</p>
+                        <p className="tabular-nums text-[var(--muted)]">
+                          {imp.recovered > 0
+                            ? `+${imp.recovered} matches (${imp.predictedTotal} total)`
+                            : `No extra matches (${imp.predictedTotal} total)`}
+                        </p>
+                      </div>
+                      {onRemoveFilter && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveFilter(imp.key)}
+                          className="shrink-0 font-semibold text-[#0369A1] hover:underline"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </Card>
 
         {/* RIGHT RESULTS AREA */}
@@ -519,11 +720,17 @@ export function ResdexResultsView({
 
               <button
                 type="button"
-                onClick={() =>
-                  onAddSelectedToSaved(
-                    filteredCandidates.filter((c) => selectedIds.has(c.id)),
-                  )
-                }
+                onClick={() => {
+                  const selected = filteredCandidates.filter((c) => selectedIds.has(c.id));
+                  if (selected.length === 0) return;
+                  const existing = selected.filter((c) => c.inOrgPipeline);
+                  const fresh = selected.filter((c) => !c.inOrgPipeline);
+                  if (existing.length > 0) {
+                    setPipelineConflict({ existing, fresh });
+                    return;
+                  }
+                  onAddSelectedToSaved(selected);
+                }}
                 className="font-medium text-[var(--ink)] hover:text-[#0369A1]"
               >
                 + Add to Saved
@@ -555,6 +762,70 @@ export function ResdexResultsView({
               </button>
             </div>
           </Card>
+
+          {pipelineConflict && (
+            <div
+              role="alert"
+              data-testid="pipeline-conflict-banner"
+              className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <p className="font-semibold">
+                  {pipelineConflict.existing.length} selected candidate
+                  {pipelineConflict.existing.length === 1 ? " is" : "s are"} already in your pipeline:
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPipelineConflict(null)}
+                  className="font-semibold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <ul className="flex flex-wrap gap-2">
+                {pipelineConflict.existing.map((c) => (
+                  <li
+                    key={c.id}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-white px-2.5 py-1 text-[11px]"
+                  >
+                    <span className="font-semibold text-[var(--ink)]">{c.fullName}</span>
+                    {c.stage && <Badge tone="neutral">{c.stage}</Badge>}
+                    {onOpenPipeline && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenPipeline(c)}
+                        className="font-semibold text-[#0369A1] hover:underline"
+                      >
+                        Open pipeline
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {pipelineConflict.fresh.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    className="px-3 py-1 text-xs"
+                    onClick={() => {
+                      onAddSelectedToSaved(pipelineConflict.fresh);
+                      setPipelineConflict(null);
+                    }}
+                  >
+                    Add only {pipelineConflict.fresh.length} new candidate
+                    {pipelineConflict.fresh.length === 1 ? "" : "s"}
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPipelineConflict(null)}
+                  className="px-2 py-1 text-xs font-medium text-amber-900 hover:underline"
+                >
+                  Skip adding
+                </button>
+              </div>
+            </div>
+          )}
 
           {queryWarning && !searchError && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
@@ -609,6 +880,7 @@ export function ResdexResultsView({
                 return (
                   <Card
                     key={candidate.id}
+                    data-candidate-card-id={candidate.id}
                     className={`transition-colors hover:border-[#0369A1]/40 ${
                       isSelected ? "border-[#0369A1] bg-[#E0F2FE]/15" : ""
                     }`}
@@ -642,10 +914,24 @@ export function ResdexResultsView({
                               </Badge>
                             )}
                             {candidate.matchScore !== null && (
-                              <Badge tone="green">Match {candidate.matchScore}%</Badge>
+                              <Badge tone="green">
+                                {candidate.scoreBasis?.startsWith("Application match") ? "Match" : "ATS"}{" "}
+                                {candidate.matchScore}%
+                              </Badge>
                             )}
                             {candidate.inOrgPipeline && candidate.stage && (
-                              <Badge tone="neutral">{candidate.stage}</Badge>
+                              onOpenPipeline ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenPipeline(candidate)}
+                                  title="Open candidate in pipeline"
+                                  className="inline-flex items-center hover:opacity-80"
+                                >
+                                  <Badge tone="neutral">{candidate.stage} · In pipeline</Badge>
+                                </button>
+                              ) : (
+                                <Badge tone="neutral">{candidate.stage}</Badge>
+                              )
                             )}
                           </div>
 

@@ -9,10 +9,17 @@ import prisma from "../lib/prisma";
 import { EMPLOYER_ROLES } from "../lib/roles";
 import { handleRouteError, resolveCandidateProfileId, resolveOrganizationId } from "../lib/routeHelpers";
 import { requireAuth, requireRole } from "../middleware/auth";
+import { createRateLimiter, getClientIp } from "../middleware/rateLimit";
 import { domainEvents } from "../lib/events";
 
 const router = Router();
 const EMPLOYER_OPS = ["RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADMIN"] as UserRole[];
+const documentUploadLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: "Too many document uploads. Please try again later.",
+  keyGenerator: (req) => `documents:upload:${req.user?.id ?? getClientIp(req)}`,
+});
 const uploadsDir = path.resolve(__dirname, "../../uploads");
 fs.mkdirSync(uploadsDir, { recursive: true });
 
@@ -44,13 +51,17 @@ const upload = multer({
 
 router.post("/request", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request, res: Response) => {
   const parsed = z.object({
-    applicationId: z.string().min(1),
+    applicationId: z.string().min(1).max(200),
     docType: z.enum(["EDUCATION", "EXPERIENCE", "IDENTITY", "PORTFOLIO", "SUPPORTING"]).default("SUPPORTING"),
     label: z.string().trim().min(2).max(160),
     expiresAt: z.string().datetime().optional(),
   }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid document request" });
+    return;
+  }
+  if (parsed.data.expiresAt && new Date(parsed.data.expiresAt).getTime() <= Date.now()) {
+    res.status(400).json({ error: "Expiration date must be in the future" });
     return;
   }
   try {
@@ -102,6 +113,7 @@ router.get("/me", requireAuth, requireRole("CANDIDATE"), async (req: Request, re
       where: { candidateId },
       include: { organization: { select: { name: true } } },
       orderBy: { createdAt: "desc" },
+      take: 200,
     });
     res.status(200).json({ documents });
   } catch (err) {
@@ -109,10 +121,43 @@ router.get("/me", requireAuth, requireRole("CANDIDATE"), async (req: Request, re
   }
 });
 
-router.get("/org", requireAuth, requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN"] as UserRole[])), async (req: Request, res: Response) => {
+async function hasValidDocumentSignature(filePath: string, ext: string): Promise<boolean> {
+  let handle: fs.promises.FileHandle | null = null;
   try {
-    const orgId = await resolveOrganizationId(req.user!.organizationId);
-    if (!orgId && req.user!.role !== "SUPER_ADMIN") {
+    handle = await fs.promises.open(filePath, "r");
+    const buf = Buffer.alloc(16);
+    const { bytesRead } = await handle.read(buf, 0, 16, 0);
+    if (bytesRead < 4) return false;
+    if (ext === ".pdf") return buf.subarray(0, 5).toString("ascii") === "%PDF-";
+    if (ext === ".png") {
+      return bytesRead >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+        buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+    }
+    if (ext === ".jpg" || ext === ".jpeg") {
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    }
+    if (ext === ".docx") {
+      return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07);
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch((err) => {
+      console.warn("[documents] Failed to close file handle:", err);
+    });
+  }
+}
+
+router.get("/org", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request, res: Response) => {
+  try {
+    const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+    const orgId = req.user!.organizationId
+      ? await resolveOrganizationId(req.user!.organizationId)
+      : isSuperAdmin
+        ? null
+        : await resolveOrganizationId(null);
+    if (!orgId && !isSuperAdmin) {
       res.status(403).json({ error: "Organization membership required" });
       return;
     }
@@ -128,51 +173,98 @@ router.get("/org", requireAuth, requireRole(...([...EMPLOYER_ROLES, "SUPER_ADMIN
   }
 });
 
-router.post("/:id/upload", requireAuth, requireRole("CANDIDATE"), upload.single("file"), async (req: Request, res: Response) => {
+router.post(
+  "/:id/upload",
+  requireAuth,
+  requireRole("CANDIDATE"),
+  documentUploadLimiter,
+  (req: Request, res: Response, next) => {
+    upload.single("file")(req, res, (err: unknown) => {
+      if (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Invalid file upload" });
+        return;
+      }
+      next();
+    });
+  },
+  async (req: Request, res: Response) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: "File is required" });
       return;
     }
+    const uploadExt = path.extname(req.file.filename).toLowerCase();
+    const validSig = await hasValidDocumentSignature(req.file.path, uploadExt);
+    if (!validSig) {
+      await fs.promises.unlink(req.file.path).catch((err) => {
+        console.warn("[documents] Failed to unlink invalid upload:", err);
+      });
+      res.status(400).json({ error: "Uploaded file content does not match its declared file type" });
+      return;
+    }
     const candidateId = await resolveCandidateProfileId(req.user!);
-    const doc = await prisma.documentRequest.findUnique({
-      where: { id: String(req.params.id) },
-      include: { candidate: { include: { user: { select: { fullName: true } } } } },
-    });
-    if (!doc || !candidateId || doc.candidateId !== candidateId) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
+    if (!candidateId) {
+      await fs.promises.unlink(req.file.path).catch((err) => {
+        console.warn("[documents] Failed to unlink orphan upload:", err);
+      });
       res.status(404).json({ error: "Document request not found" });
       return;
     }
-    if (doc.status === "VERIFIED") {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
-      res.status(400).json({ error: "Verified documents cannot be overwritten" });
-      return;
-    }
-    if (doc.expiresAt && doc.expiresAt.getTime() < Date.now()) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
-      res.status(400).json({ error: "This document upload request has expired" });
-      return;
-    }
-    const previousFileUrl = doc.fileUrl;
-    const guard = await prisma.documentRequest.updateMany({
-      where: { id: doc.id, status: { not: "VERIFIED" } },
-      data: {
-        fileName: path.basename(req.file.originalname || req.file.filename),
-        fileUrl: `/uploads/${req.file.filename}`,
-        status: "UPLOADED",
-      },
+
+    const docId = String(req.params.id);
+    const uploadedFile = req.file;
+
+    const txResult = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "DocumentRequest" WHERE id = ${docId} FOR UPDATE`;
+      const doc = await tx.documentRequest.findUnique({
+        where: { id: docId },
+        include: {
+          candidate: { include: { user: { select: { fullName: true } } } },
+          application: { select: { stage: true } },
+        },
+      });
+      if (!doc || doc.candidateId !== candidateId) {
+        return { status: 404 as const, error: "Document request not found" };
+      }
+      if (doc.application && ["Rejected", "Withdrawn"].includes(doc.application.stage)) {
+        return {
+          status: 400 as const,
+          error: `Cannot upload documents for an application in "${doc.application.stage}" stage`,
+        };
+      }
+      if (doc.status === "VERIFIED") {
+        return { status: 409 as const, error: "Verified documents cannot be overwritten" };
+      }
+      if (doc.expiresAt && doc.expiresAt.getTime() < Date.now()) {
+        return { status: 400 as const, error: "This document upload request has expired" };
+      }
+      const previousFileUrl = doc.fileUrl;
+      const updated = await tx.documentRequest.update({
+        where: { id: doc.id },
+        data: {
+          fileName: path.basename(uploadedFile.originalname || uploadedFile.filename),
+          fileUrl: `/uploads/${uploadedFile.filename}`,
+          status: "UPLOADED",
+        },
+      });
+      return { status: 200 as const, doc, updated, previousFileUrl };
     });
-    if (guard.count === 0) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
-      res.status(409).json({ error: "Verified documents cannot be overwritten" });
+
+    if (txResult.status !== 200) {
+      await fs.promises.unlink(uploadedFile.path).catch((err) => {
+        console.warn("[documents] Failed to unlink rejected upload:", err);
+      });
+      res.status(txResult.status).json({ error: txResult.error });
       return;
     }
-    const updated = await prisma.documentRequest.findUniqueOrThrow({ where: { id: doc.id } });
+
+    const { doc, updated, previousFileUrl } = txResult;
     if (previousFileUrl && previousFileUrl.startsWith("/uploads/")) {
       const oldDiskPath = path.resolve(uploadsDir, path.basename(previousFileUrl));
-      if (oldDiskPath.startsWith(uploadsDir + path.sep) && oldDiskPath !== path.resolve(req.file.path)) {
-        await fs.promises.unlink(oldDiskPath).catch(() => undefined);
+      if (oldDiskPath.startsWith(uploadsDir + path.sep) && oldDiskPath !== path.resolve(uploadedFile.path)) {
+        await fs.promises.unlink(oldDiskPath).catch((err) => {
+          console.warn("[documents] Failed to unlink superseded document:", err);
+        });
       }
     }
     domainEvents.emitEvent("document.uploaded", {
@@ -184,7 +276,9 @@ router.post("/:id/upload", requireAuth, requireRole("CANDIDATE"), upload.single(
     res.status(200).json({ document: updated });
   } catch (err) {
     if (req.file?.path) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
+      await fs.promises.unlink(req.file.path).catch((unlinkErr) => {
+        console.warn("[documents] Failed to unlink upload after error:", unlinkErr);
+      });
     }
     handleRouteError(res, err, "documents/upload");
   }
@@ -194,32 +288,84 @@ router.patch("/:id/review", requireAuth, requireRole(...EMPLOYER_OPS), async (re
   const parsed = z.object({
     status: z.enum(["VERIFIED", "REJECTED"]),
     reviewNote: z.string().max(1000).default(""),
+    expectedVersion: z.string().trim().min(1).max(200).optional(),
+    expectedUpdatedAt: z.string().datetime().optional(),
   }).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid review payload" });
     return;
   }
   try {
-    const doc = await prisma.documentRequest.findUnique({
-      where: { id: String(req.params.id) },
-      include: { candidate: { select: { userId: true } } },
+    const docId = String(req.params.id);
+    const txResult = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "DocumentRequest" WHERE id = ${docId} FOR UPDATE`;
+      const doc = await tx.documentRequest.findUnique({
+        where: { id: docId },
+        include: { candidate: { select: { userId: true } } },
+      });
+      if (!doc) {
+        return { status: 404 as const, error: "Document request not found" };
+      }
+      if (req.user!.role !== "SUPER_ADMIN" && doc.organizationId !== req.user!.organizationId) {
+        return { status: 403 as const, error: "Forbidden" };
+      }
+      if (doc.status === "VERIFIED" && parsed.data.status !== "VERIFIED") {
+        return { status: 409 as const, error: "Verified documents cannot be reverted to rejected" };
+      }
+      if (doc.status === "PENDING" || doc.status === "REQUESTED" || !doc.fileUrl) {
+        return { status: 400 as const, error: "Cannot review a document before the candidate uploads a file" };
+      }
+      if (parsed.data.status === "VERIFIED") {
+        const currentUpdatedAtIso = doc.updatedAt.toISOString();
+        const currentEpoch = String(doc.updatedAt.getTime());
+        const { expectedVersion, expectedUpdatedAt } = parsed.data;
+        if (!expectedVersion && !expectedUpdatedAt) {
+          return {
+            status: 409 as const,
+            error: "Document version check required: provide expectedVersion or expectedUpdatedAt to approve.",
+            currentVersion: currentUpdatedAtIso,
+            currentUpdatedAt: currentUpdatedAtIso,
+          };
+        }
+        if (expectedUpdatedAt && new Date(expectedUpdatedAt).getTime() !== doc.updatedAt.getTime()) {
+          return {
+            status: 409 as const,
+            error: "Document was updated after you opened it. Refresh and verify the latest version before approving.",
+            currentVersion: currentUpdatedAtIso,
+            currentUpdatedAt: currentUpdatedAtIso,
+          };
+        }
+        if (
+          expectedVersion &&
+          expectedVersion !== currentUpdatedAtIso &&
+          expectedVersion !== currentEpoch &&
+          expectedVersion !== doc.fileUrl
+        ) {
+          return {
+            status: 409 as const,
+            error: "Document version mismatch. Refresh and verify the latest version before approving.",
+            currentVersion: currentUpdatedAtIso,
+            currentUpdatedAt: currentUpdatedAtIso,
+          };
+        }
+      }
+      const updated = await tx.documentRequest.update({
+        where: { id: doc.id },
+        data: { status: parsed.data.status, reviewNote: parsed.data.reviewNote },
+      });
+      return { status: 200 as const, doc, updated };
     });
-    if (!doc) {
-      res.status(404).json({ error: "Document request not found" });
+
+    if (txResult.status !== 200) {
+      res.status(txResult.status).json({
+        error: txResult.error,
+        ...("currentVersion" in txResult ? { currentVersion: txResult.currentVersion } : {}),
+        ...("currentUpdatedAt" in txResult ? { currentUpdatedAt: txResult.currentUpdatedAt } : {}),
+      });
       return;
     }
-    if (req.user!.role !== "SUPER_ADMIN" && doc.organizationId !== req.user!.organizationId) {
-      res.status(403).json({ error: "Forbidden" });
-      return;
-    }
-    if (doc.status === "REQUESTED" || !doc.fileUrl) {
-      res.status(400).json({ error: "Cannot review a document before the candidate uploads a file" });
-      return;
-    }
-    const updated = await prisma.documentRequest.update({
-      where: { id: doc.id },
-      data: { status: parsed.data.status, reviewNote: parsed.data.reviewNote },
-    });
+
+    const { doc, updated } = txResult;
     domainEvents.emitEvent("document.reviewed", {
       documentId: updated.id,
       candidateUserId: doc.candidate.userId,
@@ -227,7 +373,7 @@ router.patch("/:id/review", requireAuth, requireRole(...EMPLOYER_OPS), async (re
       label: doc.label,
       status: updated.status,
     });
-    res.status(200).json({ document: updated });
+    res.status(200).json({ document: updated, version: updated.updatedAt.toISOString() });
   } catch (err) {
     handleRouteError(res, err, "documents/review");
   }
@@ -244,8 +390,8 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
       return;
     }
     const isOwner = doc.candidate.userId === req.user!.id;
-    const isOrg = req.user!.role !== "CANDIDATE" && doc.organizationId === req.user!.organizationId;
-    if (req.user!.role !== "SUPER_ADMIN" && !isOwner && !isOrg) {
+    const isOrgOps = EMPLOYER_OPS.includes(req.user!.role) && doc.organizationId === req.user!.organizationId;
+    if (req.user!.role !== "SUPER_ADMIN" && !isOwner && !isOrgOps) {
       res.status(403).json({ error: "Forbidden" });
       return;
     }
@@ -257,7 +403,9 @@ router.get("/:id/download", requireAuth, async (req: Request, res: Response) => 
     if (!isOwner) {
       await prisma.auditLog.create({
         data: { actorId: req.user!.id, action: "DOCUMENT_DOWNLOADED", targetType: "DocumentRequest", targetId: doc.id },
-      }).catch(() => undefined);
+      }).catch((err) => {
+        console.warn("[documents] Failed to write download audit log:", err);
+      });
     }
     res.setHeader("Cache-Control", "private, no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");

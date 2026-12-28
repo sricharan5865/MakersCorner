@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useLocation, useNavigate } from "react-router"
 import { ArrowRight, FileText, Sparkles, X } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
@@ -8,7 +8,7 @@ import { Button } from "./ui"
 
 export function ProfileCompletionNudge() {
   const { user } = useAuth()
-  const { candidateProfile, resumeVersions } = useAppState()
+  const { candidateProfile, resumeVersions } = useAppState("resumes", "profile")
   const navigate = useNavigate()
   const location = useLocation()
   const [visible, setVisible] = useState(false)
@@ -17,23 +17,41 @@ export function ProfileCompletionNudge() {
   const storageKey = userId ? `tn-profile-nudge-${userId}` : ""
   const profileLoaded = Boolean(candidateProfile.email || candidateProfile.fullName)
 
-  const missingItems: string[] = []
-  if (!candidateProfile.headline?.trim()) missingItems.push("Role headline")
-  if (!candidateProfile.city?.trim()) missingItems.push("Location")
-  if (candidateProfile.skills.length === 0) missingItems.push("Skills")
-  if (!candidateProfile.summary?.trim()) missingItems.push("Summary")
-  if (candidateProfile.experience.length === 0) missingItems.push("Experience")
-  if (resumeVersions.length === 0) missingItems.push("Resume")
+  const storedExt = useMemo(() => readStoredProfileExt(user?.id), [user?.id])
 
-  const { completionPct: readinessPct } = computeCandidateProfileCompletion({
-    fullName: candidateProfile.fullName || user?.fullName || "",
-    city: candidateProfile.city || "",
-    skills: candidateProfile.skills || [],
-    summary: candidateProfile.summary || "",
-    experience: candidateProfile.experience || [],
-    resumeCount: resumeVersions.length,
-    ext: readStoredProfileExt(user?.id),
-  })
+  const missingItems = useMemo(() => {
+    const items: string[] = []
+    if (!candidateProfile.fullName?.trim() || candidateProfile.fullName.trim() === "Candidate") items.push("Full name")
+    if (!candidateProfile.city?.trim()) items.push("Location")
+    if (!storedExt.gender) items.push("Gender")
+    if (!storedExt.dob) items.push("Date of birth")
+    if (!storedExt.preferredJobType) items.push("Preferred job type")
+    if (!storedExt.preferredLocation) items.push("Preferred location")
+    if (!Array.isArray(storedExt.education) || storedExt.education.length === 0) items.push("Education")
+    if (candidateProfile.skills.length === 0) items.push("Skills")
+    if (!Array.isArray(storedExt.languages) || storedExt.languages.length === 0) items.push("Languages")
+    if (!Array.isArray(storedExt.internships) || storedExt.internships.length === 0) items.push("Internships")
+    if (!Array.isArray(storedExt.projects) || storedExt.projects.length === 0) items.push("Projects")
+    if (!candidateProfile.summary?.trim()) items.push("Summary")
+    if (!Array.isArray(storedExt.competitiveExams) || storedExt.competitiveExams.length === 0) items.push("Competitive exams")
+    if (candidateProfile.experience.length === 0) items.push("Experience")
+    if (resumeVersions.length === 0) items.push("Resume")
+    return items
+  }, [candidateProfile, resumeVersions.length, storedExt])
+
+  const { completionPct: readinessPct } = useMemo(
+    () =>
+      computeCandidateProfileCompletion({
+        fullName: candidateProfile.fullName || user?.fullName || "",
+        city: candidateProfile.city || "",
+        skills: candidateProfile.skills || [],
+        summary: candidateProfile.summary || "",
+        experience: candidateProfile.experience || [],
+        resumeCount: resumeVersions.length,
+        ext: storedExt,
+      }),
+    [candidateProfile, user?.fullName, resumeVersions.length, storedExt],
+  )
 
   useEffect(() => {
     if (!profileLoaded || !user || user.role !== "CANDIDATE" || !storageKey) {

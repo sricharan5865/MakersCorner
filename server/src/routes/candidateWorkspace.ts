@@ -21,7 +21,7 @@ router.get("/saved-searches", async (req, res) => {
     const candidateId = await resolveCandidateProfileId(req.user!);
     if (!candidateId) { res.json({ searches: [] }); return; }
     const searches = await prisma.candidateSavedSearch.findMany({
-      where: { candidateId }, orderBy: { updatedAt: "desc" },
+      where: { candidateId }, orderBy: { updatedAt: "desc" }, take: 200,
     });
     res.json({ searches });
   } catch (err) { handleRouteError(res, err, "saved searches"); }
@@ -53,7 +53,7 @@ router.get("/external-applications", async (req, res) => {
     const candidateId = await resolveCandidateProfileId(req.user!);
     if (!candidateId) { res.json({ applications: [] }); return; }
     const applications = await prisma.externalApplication.findMany({
-      where: { candidateId }, orderBy: { updatedAt: "desc" },
+      where: { candidateId }, orderBy: { updatedAt: "desc" }, take: 500,
     });
     res.json({ applications });
   } catch (err) { handleRouteError(res, err, "external applications"); }
@@ -100,10 +100,12 @@ router.get("/referrals", async (req, res) => {
       where: { referrerEmail: { equals: req.user!.email, mode: "insensitive" } },
       select: { id: true, jobId: true, candidateName: true, referralCode: true, status: true, bonusAmount: true, createdAt: true },
       orderBy: { createdAt: "desc" },
+      take: 200,
     });
     const jobs = await prisma.job.findMany({
       where: { id: { in: referrals.flatMap((item) => item.jobId ? [item.jobId] : []) } },
       select: { id: true, title: true, organization: { select: { name: true } } },
+      take: 200,
     });
     const jobMap = new Map(jobs.map((job) => [job.id, job]));
     res.json({ referrals: referrals.map((item) => ({ ...item, job: item.jobId ? jobMap.get(item.jobId) ?? null : null })) });
@@ -112,7 +114,7 @@ router.get("/referrals", async (req, res) => {
 
 router.post("/referrals", async (req, res) => {
   const parsed = z.object({
-    jobId: z.string().min(1),
+    jobId: z.string().min(1).max(200),
     candidateName: z.string().trim().min(1).max(160),
     candidateEmail: z.string().trim().email().max(254),
   }).safeParse(req.body);
@@ -131,10 +133,14 @@ router.post("/referrals", async (req, res) => {
     const email = parsed.data.candidateEmail.toLowerCase();
     if (email === user.email.toLowerCase()) { res.status(400).json({ error: "Enter another candidate's email." }); return; }
     const existing = await prisma.referral.findFirst({
-      where: { organizationId: job.organizationId, jobId: job.id, referrerEmail: user.email.toLowerCase(), candidateEmail: email },
+      where: {
+        organizationId: job.organizationId,
+        jobId: job.id,
+        candidateEmail: { equals: email, mode: "insensitive" },
+      },
       select: { id: true },
     });
-    if (existing) { res.status(409).json({ error: "You already referred this candidate for this role." }); return; }
+    if (existing) { res.status(409).json({ error: "This candidate has already been referred for this role." }); return; }
     await prisma.referral.create({ data: {
       organizationId: job.organizationId, jobId: job.id, referrerName: user.fullName,
       referrerEmail: user.email.toLowerCase(), candidateName: parsed.data.candidateName, candidateEmail: email,

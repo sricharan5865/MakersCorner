@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
 import { useAuth } from "../context/AuthContext"
+import { fetchWithTimeout } from "../lib/apiClient"
 import { getToken } from "../lib/authToken"
 
 import {
@@ -29,9 +30,13 @@ import {
   Select,
 } from "../components/ui"
 
-// 1. ADMIN USERS PAGE
+// 1. ADMIN USERS PAGE (server-side pagination, search & role tabs)
 export function AdminUsersPage() {
   const [query, setQuery] = useState("")
+  const [roleTab, setRoleTab] = useState<"STAFF" | "CANDIDATE" | "ALL">("STAFF")
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
+  const [busyId, setBusyId] = useState<string | null>(null)
   const [toast, setToast] = useState("")
   const [usersList, setUsersList] = useState<
     { id: string; name: string; email: string; org: string; role: string; status: "Active" | "Suspended" }[]
@@ -40,41 +45,75 @@ export function AdminUsersPage() {
   const [reload, setReload] = useState(0)
   const [loadError, setLoadError] = useState("")
   const [loading, setLoading] = useState(true)
+  const PAGE_SIZE = 50
+
   useEffect(() => {
     const controller = new AbortController()
     const token = getToken()
     setLoading(true)
     setLoadError("")
-    void (async () => {
-      const rows: typeof usersList = []
-      for (let page = 1; ; page++) {
-        const response = await fetch(`/api/admin/users?page=${page}&limit=100`, {
-          credentials: "include", signal: controller.signal,
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        page: String(page),
+        limit: String(PAGE_SIZE),
+      })
+      if (roleTab !== "ALL") params.set("role", roleTab)
+      if (query.trim()) params.set("q", query.trim())
+      void fetchWithTimeout(`/api/admin/users?${params.toString()}`, {
+        credentials: "include",
+        signal: controller.signal,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+        .then(async (response) => {
+          if (!response.ok) throw new Error(`Unable to load accounts (HTTP ${response.status})`)
+          const data: {
+            total: number
+            users: Array<{
+              id: string
+              fullName: string
+              email: string
+              role: string
+              isActive: boolean
+              organization?: { name: string } | null
+            }>
+          } = await response.json()
+          if (controller.signal.aborted) return
+          setTotal(data.total ?? 0)
+          setUsersList(
+            (data.users ?? []).map((user) => ({
+              id: user.id,
+              name: user.fullName,
+              email: user.email,
+              role: user.role.replace(/_/g, " "),
+              org: user.organization?.name || (user.role === "CANDIDATE" ? "Candidate" : "MakersCorner HQ"),
+              status: user.isActive ? "Active" : "Suspended",
+            })),
+          )
         })
-        if (!response.ok) throw new Error(`Unable to load accounts (HTTP ${response.status})`)
-        const data: {total:number; users:Array<{id:string; fullName:string; email:string; role:string; isActive:boolean; organization?:{name:string} | null}>} = await response.json()
-        for (const user of data.users) rows.push({
-          id: user.id, name: user.fullName, email: user.email, role: user.role.replace(/_/g, " "),
-          org: user.organization?.name || (user.role === "CANDIDATE" ? "Candidate" : "MakersCorner HQ"),
-          status: user.isActive ? "Active" : "Suspended",
+        .catch((error) => {
+          if (!controller.signal.aborted) {
+            setLoadError(error instanceof Error ? error.message : "Unable to load accounts")
+          }
         })
-        if (data.users.length < 100 || rows.length >= data.total) break
-      }
-      if (!controller.signal.aborted) setUsersList(rows)
-    })().catch(error => {
-      if (!controller.signal.aborted) setLoadError(error instanceof Error ? error.message : "Unable to load accounts")
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
-  }, [reload])
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false)
+        })
+    }, 200)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [reload, page, roleTab, query])
 
   const toggleStatus = async (id: string) => {
+    if (busyId) return
     const target = usersList.find((u) => u.id === id)
     if (!target) return
     const nextActive = target.status !== "Active"
     const token = getToken()
+    setBusyId(id)
     try {
-      const res = await fetch(`/api/admin/users/${encodeURIComponent(id)}/status`, {
+      const res = await fetchWithTimeout(`/api/admin/users/${encodeURIComponent(id)}/status`, {
         method: "PATCH",
         credentials: "include",
         headers: {
@@ -88,25 +127,20 @@ export function AdminUsersPage() {
         setToast(errBody.error || "Failed to update user status")
         return
       }
+      setUsersList((prev) =>
+        prev.map((u) =>
+          u.id === id ? { ...u, status: nextActive ? "Active" : "Suspended" } : u,
+        ),
+      )
+      setToast(`${nextActive ? "Restored" : "Suspended"} access for ${target.name} (email notice queued)`)
     } catch {
       setToast("Network error updating user status")
-      return
+    } finally {
+      setBusyId(null)
     }
-    setUsersList((prev) =>
-      prev.map((u) =>
-        u.id === id ? { ...u, status: nextActive ? "Active" : "Suspended" } : u,
-      ),
-    )
-    setToast(`${nextActive ? "Restored" : "Suspended"} access for ${target.name}`)
   }
 
-  const normalizedQuery = query.trim().toLowerCase()
-  const filtered = usersList.filter(
-    (u) =>
-      u.name.toLowerCase().includes(normalizedQuery) ||
-      u.email.toLowerCase().includes(normalizedQuery) ||
-      u.org.toLowerCase().includes(normalizedQuery),
-  )
+  const filtered = usersList
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -120,27 +154,63 @@ export function AdminUsersPage() {
             Global User Management
           </h1>
           <p className="text-xs text-gray-600 mt-0.5">
-            Audit and govern user permissions, enterprise tenants, and session authorizations across 10 specialized roles.
+            Audit and govern org staff and candidate accounts with server-side filtering and pagination.
           </p>
         </div>
-        <Button onClick={() => setToast("Dispatched invite token to new administrator")} className="text-xs bg-blue-600 hover:bg-blue-700 text-white">
-          <Plus size={13} /> Invite Administrator
-        </Button>
+        <div className="flex items-center gap-1.5 text-xs">
+          {(["STAFF", "CANDIDATE", "ALL"] as const).map((tab) => (
+            <Button
+              key={tab}
+              variant={roleTab === tab ? "primary" : "secondary"}
+              className="text-xs h-8"
+              onClick={() => {
+                setRoleTab(tab)
+                setPage(1)
+              }}
+            >
+              {tab === "STAFF" ? "Org Staff & Admins" : tab === "CANDIDATE" ? "Candidates" : "All Users"}
+            </Button>
+          ))}
+        </div>
       </div>
 
-      <div className="flex items-center justify-between bg-white p-3 border border-gray-200 rounded-xl">
+      <div className="flex items-center justify-between bg-white p-3 border border-gray-200 rounded-xl gap-3 flex-wrap">
         <div className="search-box max-w-sm flex-1">
           <Search size={14} />
           <Input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search by name, email, or company…"
+            onChange={(e) => {
+              setQuery(e.target.value)
+              setPage(1)
+            }}
+            placeholder="Search by name or email…"
             className="text-xs"
           />
         </div>
-        <div className="text-xs text-gray-500 font-medium">
-          {loadError ? <span role="alert">{loadError} <Button onClick={() => setReload(value => value + 1)}>Retry</Button></span> :
-            loading ? <span role="status">Loading accounts…</span> : `Showing ${filtered.length} of ${usersList.length} accounts`}
+        <div className="text-xs text-gray-500 font-medium flex items-center gap-2">
+          {loadError ? (
+            <span role="alert">{loadError} <Button onClick={() => setReload((v) => v + 1)}>Retry</Button></span>
+          ) : loading ? (
+            <span role="status">Loading accounts…</span>
+          ) : (
+            <span>Page {page} of {Math.max(1, Math.ceil(total / PAGE_SIZE))} ({total} matching)</span>
+          )}
+          <Button
+            variant="secondary"
+            className="h-7 text-xs px-2"
+            disabled={page <= 1 || loading}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+          >
+            Prev
+          </Button>
+          <Button
+            variant="secondary"
+            className="h-7 text-xs px-2"
+            disabled={page * PAGE_SIZE >= total || loading}
+            onClick={() => setPage((p) => p + 1)}
+          >
+            Next
+          </Button>
         </div>
       </div>
 
@@ -176,9 +246,10 @@ export function AdminUsersPage() {
                     <Button
                       variant="secondary"
                       className="h-7 text-xs px-2.5"
-                      onClick={() => toggleStatus(u.id)}
+                      disabled={busyId === u.id}
+                      onClick={() => void toggleStatus(u.id)}
                     >
-                      {u.status === "Active" ? "Suspend Access" : "Activate"}
+                      {busyId === u.id ? "Saving…" : u.status === "Active" ? "Suspend Access" : "Activate"}
                     </Button>
                   </td>
                 </tr>
@@ -198,7 +269,7 @@ export function AdminUsersPage() {
   )
 }
 
-// 2. ADMIN SECURITY & COMPLIANCE PAGE
+// 2. ADMIN SECURITY & COMPLIANCE PAGE (includes live Reported Jobs moderation queue)
 export function AdminSecurityPage() {
   const [liveSec, setLiveSec] = useState<{
     activeUsers: number
@@ -206,24 +277,159 @@ export function AdminSecurityPage() {
     totalOrgs: number
     pendingOrgs: number
     auditLogs24h: number
+    failedOutboxCount?: number
+    failedAgentRuns24h?: number
+    openJobReportsCount?: number
     httpOnlyCookies: boolean
     csrfOriginCheck: boolean
     rateLimitingEnabled: boolean
   } | null>(null)
+  const [reports, setReports] = useState<
+    Array<{
+      id: string
+      jobId: string
+      jobTitle: string
+      orgName: string
+      reason: string
+      details: string
+      createdAt: string
+      status: string
+    }>
+  >([])
+  const [resolvingId, setResolvingId] = useState<string | null>(null)
+  const [secToast, setSecToast] = useState("")
+  const [secError, setSecError] = useState("")
+  const [flags, setFlags] = useState<Array<{ key: string; description?: string; enabled: boolean; rolloutPercent?: number }>>([])
+  const [flagsLoading, setFlagsLoading] = useState(true)
+  const [flagsError, setFlagsError] = useState("")
+  const [togglingFlagKey, setTogglingFlagKey] = useState<string | null>(null)
+
+  const loadFlags = async () => {
+    setFlagsLoading(true)
+    setFlagsError("")
+    const token = getToken()
+    try {
+      const res = await fetchWithTimeout("/api/admin/feature-flags", {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      })
+      if (!res.ok) {
+        setFlagsError(`Unable to load feature flags (HTTP ${res.status}).`)
+        return
+      }
+      const data = (await res.json().catch(() => null)) as
+        | { flags?: Array<{ key: string; description?: string; enabled: boolean; rolloutPercent?: number }> }
+        | Array<{ key: string; description?: string; enabled: boolean; rolloutPercent?: number }>
+        | null
+      const list = Array.isArray(data) ? data : Array.isArray(data?.flags) ? data.flags : []
+      setFlags(list)
+    } catch {
+      setFlagsError("Network error while loading feature flags.")
+    } finally {
+      setFlagsLoading(false)
+    }
+  }
+
+  const toggleFlag = async (key: string, nextEnabled: boolean) => {
+    if (togglingFlagKey) return
+    setTogglingFlagKey(key)
+    setFlagsError("")
+    const prevFlags = flags
+    setFlags((prev) => prev.map((f) => (f.key === key ? { ...f, enabled: nextEnabled } : f)))
+    try {
+      const token = getToken()
+      const res = await fetchWithTimeout(`/api/admin/feature-flags/${encodeURIComponent(key)}`, {
+        method: "PUT",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      })
+      if (!res.ok) {
+        setFlags(prevFlags)
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setFlagsError(body.error || `Failed to update feature flag "${key}" (HTTP ${res.status}).`)
+        return
+      }
+      setSecToast(`Feature flag "${key}" ${nextEnabled ? "enabled" : "disabled"}.`)
+    } catch {
+      setFlags(prevFlags)
+      setFlagsError("Network error while updating feature flag.")
+    } finally {
+      setTogglingFlagKey(null)
+    }
+  }
+
+  const loadReports = async () => {
+    const token = getToken()
+    try {
+      const res = await fetchWithTimeout("/api/admin/job-reports", {
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      })
+      if (!res.ok) return
+      const data = (await res.json().catch(() => ({}))) as { reports?: typeof reports }
+      if (Array.isArray(data.reports)) setReports(data.reports)
+    } catch (err) {
+      console.warn("Failed to load job reports:", err)
+    }
+  }
 
   useEffect(() => {
     let active = true
-    fetch("/api/admin/security", { credentials: "include" })
+    const token = getToken()
+    fetchWithTimeout("/api/admin/security", {
+      credentials: "include",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    })
       .then(async (res) => {
-        if (!res.ok) return
-        const data = (await res.json()) as { security?: typeof liveSec }
+        if (!res.ok) {
+          if (active) setSecError(`Unable to load security status (HTTP ${res.status}).`)
+          return
+        }
+        const data = (await res.json().catch(() => ({}))) as { security?: typeof liveSec }
         if (active && data.security) setLiveSec(data.security)
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (active) setSecError("Network error while loading security status.")
+      })
+    void loadReports()
+    void loadFlags()
     return () => {
       active = false
     }
   }, [])
+
+  const resolveReport = async (id: string, action: "DISMISS" | "PAUSE_JOB") => {
+    if (resolvingId) return
+    setResolvingId(id)
+    try {
+      const token = getToken()
+      const res = await fetchWithTimeout(`/api/admin/job-reports/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ action }),
+      })
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string }
+        setSecToast(body.error || "Failed to update report.")
+        return
+      }
+      const nextStatus = action === "PAUSE_JOB" ? "JOB_PAUSED" : "DISMISSED"
+      setReports((prev) => prev.map((r) => (r.id === id ? { ...r, status: nextStatus } : r)))
+      setSecToast(action === "PAUSE_JOB" ? "Job paused and report resolved." : "Report dismissed.")
+    } catch {
+      setSecToast("Network error while updating report.")
+    } finally {
+      setResolvingId(null)
+    }
+  }
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -236,9 +442,11 @@ export function AdminSecurityPage() {
           Security &amp; Compliance Hub
         </h1>
         <p className="text-xs text-gray-600 mt-0.5">
-          {liveSec
-            ? `Live telemetry: ${liveSec.activeUsers} active users · ${liveSec.totalOrgs} organizations (${liveSec.pendingOrgs} pending) · ${liveSec.auditLogs24h} audit events in last 24h.`
-            : "Loading runtime security telemetry..."}
+          {secError
+            ? secError
+            : liveSec
+              ? `Live telemetry: ${liveSec.activeUsers} active users · ${liveSec.totalOrgs} organizations (${liveSec.pendingOrgs} pending) · ${liveSec.auditLogs24h} audit events in last 24h.`
+              : "Loading runtime security telemetry..."}
         </p>
       </div>
 
@@ -279,28 +487,208 @@ export function AdminSecurityPage() {
           </p>
         </Card>
       </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <Card className="p-4 border-l-4 border-l-amber-500 space-y-1">
+          <div className="flex items-center justify-between">
+            <strong className="text-sm font-bold text-gray-900">Open Job Reports</strong>
+            <Badge tone={(liveSec?.openJobReportsCount ?? 0) > 0 ? "amber" : "green"}>
+              {liveSec?.openJobReportsCount ?? 0} Open
+            </Badge>
+          </div>
+          <p className="text-xs text-gray-600">Candidate-submitted scam, spam, or abusive listing reports awaiting moderation.</p>
+        </Card>
+        <Card className="p-4 border-l-4 border-l-rose-500 space-y-1">
+          <div className="flex items-center justify-between">
+            <strong className="text-sm font-bold text-gray-900">Failed Outbox Events</strong>
+            <Badge tone={(liveSec?.failedOutboxCount ?? 0) > 0 ? "red" : "green"}>
+              {liveSec?.failedOutboxCount ?? 0} Failed
+            </Badge>
+          </div>
+          <p className="text-xs text-gray-600">Dead-letter background sync and onboarding events needing attention.</p>
+        </Card>
+        <Card className="p-4 border-l-4 border-l-purple-500 space-y-1">
+          <div className="flex items-center justify-between">
+            <strong className="text-sm font-bold text-gray-900">AI Errors (24h)</strong>
+            <Badge tone={(liveSec?.failedAgentRuns24h ?? 0) > 0 ? "amber" : "green"}>
+              {liveSec?.failedAgentRuns24h ?? 0} Errors
+            </Badge>
+          </div>
+          <p className="text-xs text-gray-600">Recorded provider or agent failures across the last 24 hours.</p>
+        </Card>
+      </div>
+
+      <Card className="p-4 space-y-3">
+        <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+          <div>
+            <h2 className="text-sm font-bold text-gray-900">Reported Jobs Moderation Queue</h2>
+            <p className="text-xs text-gray-500">Review reports submitted by candidates and pause abusive listings immediately.</p>
+          </div>
+          <Badge tone={reports.some((r) => r.status === "OPEN") ? "amber" : "green"}>
+            {reports.filter((r) => r.status === "OPEN").length} Pending
+          </Badge>
+        </div>
+        {reports.length === 0 ? (
+          <p className="text-xs text-gray-500 py-3">No job reports have been submitted.</p>
+        ) : (
+          <div className="divide-y divide-gray-100 text-xs">
+            {reports.map((r) => (
+              <div key={r.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <strong className="text-gray-900">{r.jobTitle}</strong>
+                    <span className="text-gray-400">·</span>
+                    <span className="text-blue-700 font-medium">{r.orgName}</span>
+                    <Badge tone={r.status === "OPEN" ? "amber" : r.status === "JOB_PAUSED" ? "red" : "neutral"}>
+                      {r.status}
+                    </Badge>
+                  </div>
+                  <p className="text-gray-600 mt-0.5">
+                    <strong>{r.reason.replace(/_/g, " ")}</strong>
+                    {r.details ? ` — ${r.details}` : ""}
+                  </p>
+                  <span className="text-[11px] text-gray-400">
+                    {new Date(r.createdAt).toLocaleString("en-IN")}
+                  </span>
+                </div>
+                {r.status === "OPEN" && (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      className="h-7 text-xs px-2.5"
+                      disabled={resolvingId === r.id}
+                      onClick={() => void resolveReport(r.id, "DISMISS")}
+                    >
+                      Dismiss
+                    </Button>
+                    <Button
+                      variant="danger"
+                      className="h-7 text-xs px-2.5"
+                      disabled={resolvingId === r.id}
+                      onClick={() => void resolveReport(r.id, "PAUSE_JOB")}
+                    >
+                      Pause Job
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      <Card className="p-4 space-y-3">
+        <div className="flex items-center justify-between border-b border-gray-100 pb-2">
+          <div>
+            <h2 className="text-sm font-bold text-gray-900">Feature Flags</h2>
+            <p className="text-xs text-gray-500">Server-persisted runtime flags for controlled platform rollouts.</p>
+          </div>
+          <Button
+            variant="secondary"
+            className="h-7 text-xs px-2.5"
+            aria-label="Refresh feature flags"
+            disabled={flagsLoading}
+            onClick={() => void loadFlags()}
+          >
+            <RefreshCw size={12} /> {flagsLoading ? "Loading…" : "Refresh"}
+          </Button>
+        </div>
+        {flagsError && (
+          <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+            {flagsError}
+          </div>
+        )}
+        {!flagsLoading && flags.length === 0 && !flagsError ? (
+          <p className="text-xs text-gray-500 py-2">No feature flags configured yet.</p>
+        ) : (
+          <div className="divide-y divide-gray-100 text-xs">
+            {flags.map((flag) => (
+              <div key={flag.key} className="py-2.5 flex items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <code className="font-mono font-semibold text-gray-900">{flag.key}</code>
+                    {typeof flag.rolloutPercent === "number" && flag.rolloutPercent < 100 && (
+                      <Badge tone="blue">{flag.rolloutPercent}% rollout</Badge>
+                    )}
+                    <Badge tone={flag.enabled ? "green" : "neutral"}>
+                      {flag.enabled ? "Enabled" : "Off"}
+                    </Badge>
+                  </div>
+                  {flag.description && <p className="text-gray-500 mt-0.5">{flag.description}</p>}
+                </div>
+                <input
+                  type="checkbox"
+                  aria-label={`Toggle feature flag ${flag.key}`}
+                  checked={flag.enabled}
+                  disabled={togglingFlagKey === flag.key}
+                  onChange={(e) => void toggleFlag(flag.key, e.target.checked)}
+                  className="h-4 w-4 accent-blue-600 cursor-pointer"
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
+      {secToast && (
+        <div className="toast">
+          <CheckCircle2 /> {secToast}
+          <Button variant="ghost" onClick={() => setSecToast("")}>×</Button>
+        </div>
+      )}
     </div>
   )
 }
 
-// 3. ADMIN AUDIT LOGS PAGE
+// 3. ADMIN AUDIT LOGS PAGE (server pagination, action filter, delayed revoke)
 export function AdminAuditLogsPage() {
   const [toast, setToast] = useState("")
+  const [loadError, setLoadError] = useState("")
+  const [exporting, setExporting] = useState(false)
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
+  const [actionFilter, setActionFilter] = useState("ALL")
   const [logs, setLogs] = useState<Array<{ id: string; actor: string; action: string; tenant: string; time: string; ip: string }>>([])
+  const PAGE_SIZE = 50
 
   useEffect(() => {
+    let active = true
+    setLoadError("")
     const token = getToken()
-    void fetch("/api/admin/audit-logs", {
+    const params = new URLSearchParams({ page: String(page), limit: String(PAGE_SIZE) })
+    if (actionFilter !== "ALL") params.set("action", actionFilter)
+    void fetchWithTimeout(`/api/admin/audit-logs?${params.toString()}`, {
       credentials: "include",
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: { logs?: Array<{ id: string; action: string; targetType: string; targetId: string; createdAt: string; metadata?: Record<string, unknown> }> } | null) => {
-        if (!Array.isArray(data?.logs)) return
+      .then(async (r) => {
+        if (!r.ok) {
+          if (active) setLoadError(`Unable to load audit logs (HTTP ${r.status}).`)
+          return null
+        }
+        return (await r.json().catch(() => null)) as {
+          total?: number
+          logs?: Array<{
+            id: string
+            actorId?: string | null
+            action: string
+            targetType: string
+            targetId: string
+            createdAt: string
+            metadata?: Record<string, unknown>
+          }>
+        } | null
+      })
+      .then((data) => {
+        if (!active || !Array.isArray(data?.logs)) return
+        setTotal(data.total ?? data.logs.length)
         setLogs(
           data.logs.map((l) => ({
             id: l.id,
-            actor: String(l.metadata?.actorEmail || l.metadata?.email || "System"),
+            actor: String(
+              l.metadata?.actorEmail ||
+                l.metadata?.email ||
+                (l.metadata?.emailHash ? `erased:${String(l.metadata.emailHash)}` : l.actorId || "System"),
+            ),
             action: `${l.action} (${l.targetType})`,
             tenant: String(l.metadata?.orgName || l.targetId),
             time: new Date(l.createdAt).toLocaleString("en-IN"),
@@ -308,8 +696,13 @@ export function AdminAuditLogsPage() {
           })),
         )
       })
-      .catch(() => undefined)
-  }, [])
+      .catch(() => {
+        if (active) setLoadError("Network error while loading audit logs.")
+      })
+    return () => {
+      active = false
+    }
+  }, [page, actionFilter])
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto px-4 py-2">
@@ -317,7 +710,7 @@ export function AdminAuditLogsPage() {
         <div>
           <div className="flex items-center gap-2">
             <span className="eyebrow text-blue-700">Governance & Compliance</span>
-            <Badge tone="purple">Database Audit Trail</Badge>
+            <Badge tone="purple">Hash-Chained JSONL Export</Badge>
           </div>
           <h1 className="text-2xl font-extrabold text-gray-900 mt-1">
             System &amp; Agentic Audit Logs
@@ -327,30 +720,89 @@ export function AdminAuditLogsPage() {
           </p>
         </div>
         <Button
-          disabled={logs.length === 0}
-          onClick={() => {
-            const jsonl = logs.map((l) => JSON.stringify(l)).join("\n")
-            const blob = new Blob([jsonl], { type: "application/x-ndjson;charset=utf-8" })
-            const url = URL.createObjectURL(blob)
-            const a = document.createElement("a")
-            a.href = url
-            a.download = `audit-logs-${new Date().toISOString().slice(0, 10)}.jsonl`
-            a.click()
-            URL.revokeObjectURL(url)
-            setToast(`Exported ${logs.length} audit log records as JSON-L`)
+          disabled={exporting}
+          aria-label="Export audit ledger as hash-chained JSONL"
+          onClick={async () => {
+            if (exporting) return
+            setExporting(true)
+            setLoadError("")
+            try {
+              const token = getToken()
+              const res = await fetchWithTimeout("/api/admin/audit-logs/export", {
+                credentials: "include",
+                headers: token ? { Authorization: `Bearer ${token}` } : {},
+              })
+              if (!res.ok) {
+                const body = (await res.json().catch(() => ({}))) as { error?: string }
+                setLoadError(body.error || `Failed to export audit ledger (HTTP ${res.status}).`)
+                return
+              }
+              const blob = await res.blob()
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement("a")
+              a.href = url
+              a.download = "audit-ledger.jsonl"
+              a.click()
+              setTimeout(() => URL.revokeObjectURL(url), 1000)
+              setToast("Exported audit-ledger.jsonl (hash-chained JSONL export).")
+            } catch (err) {
+              setLoadError(err instanceof Error ? err.message : "Network error exporting audit ledger.")
+            } finally {
+              setExporting(false)
+            }
           }}
           className="text-xs bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
         >
-          <Download size={13} /> Export JSON-L
+          <Download size={13} /> {exporting ? "Exporting…" : "Export Ledger"}
         </Button>
       </div>
 
       <Card className="p-0 overflow-hidden">
-        <div className="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center text-xs">
-          <span className="font-bold text-gray-800">Recorded Audit Events ({logs.length})</span>
-          <span className="text-emerald-700 font-semibold flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-emerald-500" /> Loaded from database
+        <div className="p-4 bg-gray-50 border-b border-gray-200 flex flex-wrap justify-between items-center gap-3 text-xs">
+          <span className="font-bold text-gray-800">
+            {loadError ? (
+              <span className="text-rose-700">{loadError}</span>
+            ) : (
+              `Recorded Audit Events (Page ${page} of ${Math.max(1, Math.ceil(total / PAGE_SIZE))} · ${total} total)`
+            )}
           </span>
+          <div className="flex items-center gap-2">
+            <Select
+              aria-label="Filter audit logs by action"
+              className="h-7 text-xs w-48"
+              value={actionFilter}
+              onChange={(e) => {
+                setActionFilter(e.target.value)
+                setPage(1)
+              }}
+            >
+              <option value="ALL">All Actions</option>
+              <option value="ACCOUNT_DELETED">Account Deleted (DPDP)</option>
+              <option value="JOB_REPORTED">Job Reported</option>
+              <option value="JOB_REPORT_RESOLVED">Job Report Resolved</option>
+              <option value="USER_ACCESS_SUSPENDED">User Suspended</option>
+              <option value="EMPLOYER_APPROVED">Employer Approved</option>
+              <option value="ORGANIZATION_DELETED">Org Suspended</option>
+              <option value="PLATFORM_POLICY_UPDATED">Policy Updated</option>
+              <option value="AI_AGENT_RUN">AI Agent Run</option>
+            </Select>
+            <Button
+              variant="secondary"
+              className="h-7 text-xs px-2"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              Prev
+            </Button>
+            <Button
+              variant="secondary"
+              className="h-7 text-xs px-2"
+              disabled={page * PAGE_SIZE >= total}
+              onClick={() => setPage((p) => p + 1)}
+            >
+              Next
+            </Button>
+          </div>
         </div>
 
         <div className="divide-y divide-gray-100 text-xs">
@@ -414,6 +866,8 @@ export function AdminIntegrationsPage() {
   const [category, setCategory] = useState("all")
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [syncingAll, setSyncingAll] = useState(false)
+  const [disconnectingId, setDisconnectingId] = useState<string | null>(null)
   const [modalError, setModalError] = useState("")
   const [configureModal, setConfigureModal] = useState<PlatformIntegrationItem | null>(null)
   const [webhookUrl, setWebhookUrl] = useState("")
@@ -421,26 +875,35 @@ export function AdminIntegrationsPage() {
   const [syncCadence, setSyncCadence] = useState("Realtime Event Streaming (Webhook Push)")
   const [integrationsList, setIntegrationsList] = useState<PlatformIntegrationItem[]>([])
 
-  const loadIntegrations = async () => {
+  const loadIntegrations = async (signal?: AbortSignal) => {
     setLoading(true)
     try {
-      const res = await fetch("/api/admin/integrations", {
+      const res = await fetchWithTimeout("/api/admin/integrations", {
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal,
       })
-      const data = await res.json()
+      if (signal?.aborted) return
+      const data = await res.json().catch(() => ({}))
+      if (signal?.aborted) return
       if (res.ok && Array.isArray(data.integrations)) {
         setIntegrationsList(data.integrations)
+      } else if (!res.ok) {
+        setToast(data.error || `Failed to load integrations (HTTP ${res.status})`)
       }
     } catch {
-      setToast("Failed to load integrations from server")
+      if (!signal?.aborted) setToast("Failed to load integrations from server")
     } finally {
-      setLoading(false)
+      if (!signal?.aborted) setLoading(false)
     }
   }
 
   useEffect(() => {
-    void loadIntegrations()
+    const controller = new AbortController()
+    void loadIntegrations(controller.signal)
+    return () => {
+      controller.abort()
+    }
   }, [token])
 
   const openConfigModal = (item: PlatformIntegrationItem) => {
@@ -460,7 +923,7 @@ export function AdminIntegrationsPage() {
     setSaving(true)
     setModalError("")
     try {
-      const res = await fetch(`/api/admin/integrations/${configureModal.id}`, {
+      const res = await fetchWithTimeout(`/api/admin/integrations/${configureModal.id}`, {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -474,7 +937,7 @@ export function AdminIntegrationsPage() {
           connect: true,
         }),
       })
-      const data = await res.json()
+      const data = await res.json().catch(() => ({}))
       if (!res.ok) {
         setModalError(data.error || "Failed to save integration credentials")
         return
@@ -492,8 +955,10 @@ export function AdminIntegrationsPage() {
   }
 
   const handleDisconnect = async (item: PlatformIntegrationItem) => {
+    if (disconnectingId) return
+    setDisconnectingId(item.id)
     try {
-      const res = await fetch(`/api/admin/integrations/${item.id}/disconnect`, {
+      const res = await fetchWithTimeout(`/api/admin/integrations/${item.id}/disconnect`, {
         method: "POST",
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -512,12 +977,16 @@ export function AdminIntegrationsPage() {
       }
     } catch {
       setToast(`Failed to disconnect ${item.name}`)
+    } finally {
+      setDisconnectingId(null)
     }
   }
 
   const handleGlobalSync = async () => {
+    if (syncingAll) return
+    setSyncingAll(true)
     try {
-      const res = await fetch("/api/admin/integrations/sync", {
+      const res = await fetchWithTimeout("/api/admin/integrations/sync", {
         method: "POST",
         credentials: "include",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -537,6 +1006,8 @@ export function AdminIntegrationsPage() {
       }
     } catch {
       setToast("Failed to trigger ecosystem sync")
+    } finally {
+      setSyncingAll(false)
     }
   }
 
@@ -569,9 +1040,10 @@ export function AdminIntegrationsPage() {
         </div>
         <Button
           onClick={handleGlobalSync}
+          disabled={syncingAll}
           className="text-xs bg-blue-600 hover:bg-blue-700 text-white"
         >
-          <RefreshCw size={13} /> Trigger Global Sync
+          <RefreshCw size={13} className={syncingAll ? "animate-spin" : ""} /> {syncingAll ? "Syncing…" : "Trigger Global Sync"}
         </Button>
       </div>
 
@@ -654,10 +1126,11 @@ export function AdminIntegrationsPage() {
                   </Button>
                   {item.status === "Connected" ? (
                     <Button
+                      disabled={disconnectingId === item.id}
                       className="h-7 text-xs px-2.5 bg-gray-100 text-rose-600 hover:bg-rose-50"
                       onClick={() => handleDisconnect(item)}
                     >
-                      Disconnect
+                      {disconnectingId === item.id ? "Disconnecting…" : "Disconnect"}
                     </Button>
                   ) : (
                     <Button
@@ -795,7 +1268,7 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
 
     void (async () => {
       try {
-        const res = await fetch(`/api/admin/analytics?timeframe=${tfParam}`, {
+        const res = await fetchWithTimeout(`/api/admin/analytics?timeframe=${tfParam}`, {
           credentials: "include",
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
@@ -849,6 +1322,7 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
 
         <div className="flex items-center gap-2">
           <Select
+            aria-label="Select analytics timeframe"
             value={timeframe}
             onChange={(e) => setTimeframe(e.target.value)}
             className="text-xs h-8 bg-white"
@@ -865,14 +1339,21 @@ export function AnalyticsPage({ portal }: { portal?: "employer" | "admin" }) {
                 ["Stage", "Count"],
                 ...funnelData.map((f) => [f.stage, String(f.count)]),
               ]
-              const csv = rows.map((r) => r.join(",")).join("\n")
+              const csvCell = (val: unknown) => {
+                const raw = String(val ?? "")
+                const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+                return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+              }
+              const csv = rows.map((r) => r.map(csvCell).join(",")).join("\n")
               const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
               const url = URL.createObjectURL(blob)
               const a = document.createElement("a")
               a.href = url
               a.download = "recruitment-analytics.csv"
+              document.body.appendChild(a)
               a.click()
-              URL.revokeObjectURL(url)
+              a.remove()
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000)
               setToast("Exported live analytics summary to CSV")
             }}
           >

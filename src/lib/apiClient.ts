@@ -6,6 +6,35 @@ export interface ApiClientResult<T> {
   error: string | null
   status: number
   aborted?: boolean
+  timedOut?: boolean
+}
+
+/**
+ * Drop-in wrapper around `fetch` that enforces a timeout via AbortController
+ * while still honoring any caller-provided `init.signal`.
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 20_000,
+): Promise<Response> {
+  const controller = new AbortController()
+  const callerSignal = init.signal
+  const onCallerAbort = () => controller.abort(callerSignal?.reason)
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason)
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(input, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener("abort", onCallerAbort)
+  }
 }
 
 export interface ApiClientOptions extends Omit<RequestInit, "body"> {
@@ -16,6 +45,25 @@ export interface ApiClientOptions extends Omit<RequestInit, "body"> {
 }
 
 const TRANSIENT_STATUSES = new Set([502, 503, 504])
+const JSON_CONTENT_TYPE_RE = /\b(?:application\/(?:[\w.+-]+\+)?json|text\/json)\b/i
+
+function delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(t)
+      resolve()
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
 
 /**
  * Centralized typed API client for MakersCorner.
@@ -88,19 +136,26 @@ export async function apiClient<T>(
       })
 
       if (TRANSIENT_STATUSES.has(res.status) && attempt < maxRetries) {
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 250 * (attempt + 1))
-          callerSignal?.addEventListener("abort", () => {
-            clearTimeout(t)
-            resolve()
-          }, { once: true })
-        })
+        void res.body?.cancel()
+        await delayWithAbort(250 * (attempt + 1), callerSignal ?? undefined)
         continue
       }
 
       const contentType = res.headers.get("content-type") || ""
-      const isJson = contentType.includes("application/json")
-      const payload = isJson ? ((await res.json().catch(() => null)) as unknown) : null
+      const isJson = JSON_CONTENT_TYPE_RE.test(contentType)
+      let payload: unknown = null
+      if (isJson) {
+        try {
+          payload = await res.json()
+        } catch {
+          return {
+            ok: false,
+            data: null,
+            error: "Invalid JSON response",
+            status: res.status,
+          }
+        }
+      }
 
       if (!res.ok) {
         const message =
@@ -113,16 +168,18 @@ export async function apiClient<T>(
       return { ok: true, data: payload as T, error: null, status: res.status }
     } catch (err) {
       if ((err instanceof DOMException || err instanceof Error) && err.name === "AbortError") {
+        const callerAborted = Boolean(callerSignal?.aborted)
         return {
           ok: false,
           data: null,
-          error: callerSignal?.aborted ? "Request cancelled" : "Request timed out",
+          error: callerAborted ? "Request cancelled" : "Request timed out",
           status: 0,
-          aborted: true,
+          aborted: callerAborted,
+          timedOut: !callerAborted,
         }
       }
       if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)))
+        await delayWithAbort(250 * (attempt + 1), callerSignal ?? undefined)
         continue
       }
       return {

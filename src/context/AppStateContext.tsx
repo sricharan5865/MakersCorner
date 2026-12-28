@@ -1,6 +1,9 @@
+import { salaryLabel, type PayPeriod } from "../../server/src/lib/jobCompensation"
+import { affectsResource, notifyPortalChange, usePortalResource, type ListResource } from "./portalResources"
 import {
   createContext,
   useContext,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -8,7 +11,13 @@ import {
 } from "react"
 import { useAuth } from "./AuthContext"
 import { apiClient } from "../lib/apiClient"
-import { getToken as getAuthToken } from "../lib/authToken"
+import type { ResdexCandidate } from "../components/ResdexResultsView"
+
+export interface ResumeTruncationWarning {
+  truncated: boolean
+  reason: string
+  finalSentence: string
+}
 
 export interface ResumeVersion {
   id: string
@@ -24,6 +33,7 @@ export interface ResumeVersion {
   primarySkills: string[]
   summary: string
   tailoredCompany?: string
+  truncationWarning?: ResumeTruncationWarning | null
 }
 
 const initialResumeVersions: ResumeVersion[] = []
@@ -43,12 +53,16 @@ export interface ManagedJob {
   workMode?: string
   employmentType?: string
   salaryMin?: number
+  salaryMax?: number
+  payPeriod?: PayPeriod
   createdAt?: string
   experience?: string
   openings?: number
   skills?: string[]
   description?: string
   hiringManager?: string
+  createdById?: string | null
+  organizationSlug?: string
   screeningQuestions?: string[]
   autoShortlistThreshold?: number
 }
@@ -114,6 +128,7 @@ export interface CandidateApplication {
   appliedDate: string
   updatedText: string
   updatedAgo: string
+  resumeId?: string
   resumeUsed: string
   coverNote?: string
 }
@@ -180,8 +195,11 @@ interface ApiJobRecord {
   department?: string | null
   location?: string | null
   workMode?: string | null
+  hiringManager?: string | null
   salaryDisplay?: string | null
   salaryMin?: number | null
+  salaryMax?: number | null
+  payPeriod?: PayPeriod | null
   experience?: string | null
   openings?: number | null
   type?: string | null
@@ -190,8 +208,9 @@ interface ApiJobRecord {
   skills?: string[] | null
   screeningQuestions?: string[] | null
   autoShortlistThreshold?: number | null
+  createdById?: string | null
   createdAt?: string | null
-  organization?: { id: string; name: string } | null
+  organization?: { id: string; name: string; slug?: string | null } | null
   _count?: { applications: number } | null
   shortlistedCount?: number | null
 }
@@ -224,6 +243,7 @@ interface ApiApplicationRecord {
   notesJson?: unknown[] | null
   statusHistory?: Array<{ toStage: string; createdAt: string }> | null
   candidateId?: string | null
+  resumeId?: string | null
   matchScore?: number | null
   candidate?: {
     id?: string
@@ -246,7 +266,7 @@ interface ApiApplicationRecord {
     salaryDisplay?: string | null
     organization?: { id?: string | null; name?: string | null } | null
   } | null
-  resume?: { title?: string | null; fileName?: string | null } | null
+  resume?: { id?: string | null; title?: string | null; fileName?: string | null } | null
 }
 
 interface ApiResumeRecord {
@@ -263,6 +283,7 @@ interface ApiResumeRecord {
   primarySkills?: string[] | null
   summary?: string | null
   tailoredCompany?: string | null
+  truncationWarning?: ResumeTruncationWarning | null
 }
 
 function mapJobStatus(status?: string | null): ManagedJob["status"] {
@@ -316,14 +337,19 @@ function mapApiJob(j: ApiJobRecord): ManagedJob {
     shortlisted: j.shortlistedCount ?? 0,
     status: mapJobStatus(j.status),
     age: ageDays === 0 ? "Today" : `${ageDays}d`,
-    salary: j.salaryDisplay || "",
+    salary: salaryLabel(j),
+    hiringManager: j.hiringManager || undefined,
     type: mapJobType(j.type),
     workMode,
     employmentType: employmentType || undefined,
     salaryMin: j.salaryMin ?? undefined,
+    salaryMax: j.salaryMax ?? undefined,
+    payPeriod: j.payPeriod ?? undefined,
     experience: j.experience || undefined,
     openings: j.openings ?? undefined,
     createdAt: j.createdAt || undefined,
+    createdById: j.createdById ?? null,
+    organizationSlug: j.organization?.slug || undefined,
     skills: j.skills || [],
     description: j.description || "",
     screeningQuestions: j.screeningQuestions || [],
@@ -441,6 +467,7 @@ function mapApiApplication(a: ApiApplicationRecord): CandidateApplication {
     appliedDate,
     updatedText: `Stage: ${mapApplicationStage(a.stage)}`,
     updatedAgo: recency,
+    resumeId: a.resumeId || a.resume?.id || undefined,
     resumeUsed: a.resume?.title || a.resume?.fileName || "",
     coverNote: a.coverNote || undefined,
   }
@@ -468,15 +495,29 @@ function mapApiResume(r: ApiResumeRecord): ResumeVersion {
     primarySkills: r.primarySkills || [],
     summary: r.summary || "",
     tailoredCompany: r.tailoredCompany || undefined,
+    truncationWarning: r.truncationWarning ?? null,
   }
 }
 
+interface SearchPage {
+  candidates: ResdexCandidate[]
+  offset?: number
+  nextOffset?: number
+  total?: number
+  hasMore?: boolean
+  engine?: string
+  queryWarning?: string
+}
 interface AppStateContextValue {
+  subscribe: (keys: string) => () => void
+  searchPages: Map<string, { expires: number; data: SearchPage }>
+
   jobsList: ManagedJob[]
   syncError: string | null
   clearSyncError: () => void
   addJob: (
     job: Omit<ManagedJob, "id" | "applicants" | "shortlisted" | "age">,
+    editId?: string,
   ) => Promise<ManagedJob | null>
   updateJobStatus: (id: string, status: ManagedJob["status"]) => void
   candidatesList: ManagedCandidate[]
@@ -496,9 +537,10 @@ interface AppStateContextValue {
     resumeId?: string
     resumeUsed: string
     coverNote?: string
+    shareCareerPassport?: boolean
     screeningAnswers?: string[]
   }) => Promise<CandidateApplication | null>
-  withdrawApplication: (id: string) => void
+  withdrawApplication: (id: string) => Promise<boolean>
   resumeVersions: ResumeVersion[]
   setResumeVersions: (versions: ResumeVersion[]) => void
   candidateProfile: CandidateSelfProfile
@@ -510,55 +552,74 @@ interface AppStateContextValue {
 
 const AppStateContext = createContext<AppStateContextValue | null>(null)
 
-function readScopedJson<T>(key: string, fallback: T): T {
+function clearLegacyAppStateCache() {
   try {
-    const raw = localStorage.getItem(key)
-    if (!raw) return fallback
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(fallback)) {
-      return Array.isArray(parsed) ? (parsed as T) : fallback
+    for (const key of Object.keys(localStorage)) {
+      if (key === STORAGE_KEY || key.startsWith(`${STORAGE_KEY}-`)) {
+        localStorage.removeItem(key)
+      }
     }
-    return parsed && typeof parsed === "object" ? ({ ...fallback, ...parsed } as T) : fallback
   } catch {
-    return fallback
+    // Ignore storage errors
   }
 }
 
 export function AppStateProvider({ children }: { children: ReactNode }) {
-  const { user, token, logout } = useAuth()
-  const prevUserIdRef = useRef<string | null | undefined>(user?.id)
+  const { user, logout } = useAuth()
 
-  const [jobsList, setJobsList] = useState<ManagedJob[]>(() =>
-    user?.id ? readScopedJson(`${STORAGE_KEY}-${user.id}-jobs`, defaultJobs) : defaultJobs,
-  )
-  const [candidatesList, setCandidatesList] = useState<ManagedCandidate[]>(() =>
-    user?.id ? readScopedJson(`${STORAGE_KEY}-${user.id}-candidates`, defaultCandidates) : defaultCandidates,
-  )
-  const [applicationsList, setApplicationsList] = useState<CandidateApplication[]>(() =>
-    user?.id ? readScopedJson(`${STORAGE_KEY}-${user.id}-apps`, defaultApplications) : defaultApplications,
-  )
-  const [resumeVersions, setResumeVersions] = useState<ResumeVersion[]>(() =>
-    user?.id ? readScopedJson(`${STORAGE_KEY}-${user.id}-resumes`, initialResumeVersions) : initialResumeVersions,
-  )
+  const [jobsList, setJobsList] = useState<ManagedJob[]>(defaultJobs)
+  const [candidatesList, setCandidatesList] = useState<ManagedCandidate[]>(defaultCandidates)
+  const [applicationsList, setApplicationsList] = useState<CandidateApplication[]>(defaultApplications)
+  const [resumeVersions, setResumeVersions] = useState<ResumeVersion[]>(initialResumeVersions)
   const [syncError, setSyncError] = useState<string | null>(null)
-  const [refreshVersion, setRefreshVersion] = useState(0)
+  const [demand, setDemand] = useState<Record<string, number>>({})
+  const searchPagesRef = useRef(new Map<string, { expires: number; data: SearchPage }>())
+  const subscribe = useCallback((keys: string) => {
+    if (!keys) return () => {}
+    const adjust = (by: number) => setDemand(prev => {
+      const next = { ...prev }
+      for (const key of keys.split(",")) next[key] = (next[key] || 0) + by
+      return next
+    })
+    adjust(1)
+    return () => adjust(-1)
+  }, [])
   const updateChannel = useRef<BroadcastChannel | null>(null)
   useEffect(() => {
     if (!user?.id) return
-    const refresh = () => setRefreshVersion(value => value + 1)
-    const onVisible = () => { if (document.visibilityState === "visible") refresh() }
-    const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("talent-workflow-updates") : null
+    const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(`talent-workflow-updates-${user.id}`) : null
     updateChannel.current = channel
-    const stream = new EventSource("/api/notifications/changes")
-    stream.onmessage = () => {
-      refresh()
-      window.dispatchEvent(new Event("portal-data-changed"))
+    let stream: EventSource | null = null
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let retryDelayMs = 1500
+    let disposed = false
+
+    const connectStream = () => {
+      if (disposed) return
+      stream = new EventSource("/api/notifications/changes", { withCredentials: true })
+      stream.onopen = () => {
+        retryDelayMs = 1500
+      }
+      stream.onmessage = event => notifyPortalChange(event.data)
+      stream.onerror = () => {
+        stream?.close()
+        stream = null
+        if (disposed) return
+        reconnectTimer = setTimeout(connectStream, retryDelayMs)
+        retryDelayMs = Math.min(retryDelayMs * 2, 30_000)
+      }
     }
-    if (channel) channel.onmessage = refresh
-    document.addEventListener("visibilitychange", onVisible)
+    connectStream()
+    if (channel) channel.onmessage = event => notifyPortalChange(event.data)
+    const invalidateSearch = (event: Event) => {
+      if (affectsResource(event, "search")) searchPagesRef.current.clear()
+    }
+    window.addEventListener("portal-data-changed", invalidateSearch)
     return () => {
-      document.removeEventListener("visibilitychange", onVisible)
-      stream.close()
+      disposed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      window.removeEventListener("portal-data-changed", invalidateSearch)
+      stream?.close()
       channel?.close()
       updateChannel.current = null
     }
@@ -566,11 +627,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const clearSyncError = () => setSyncError(null)
   const [candidateProfile, setCandidateProfile] = useState<CandidateSelfProfile>(() =>
     user?.id
-      ? readScopedJson(`${STORAGE_KEY}-${user.id}-profile`, {
+      ? {
           ...defaultCandidateProfile,
           fullName: user.fullName || "",
           email: user.email || "",
-        })
+        }
       : defaultCandidateProfile,
   )
 
@@ -589,262 +650,99 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   // code sent only the latest patch, silently dropping earlier edits.
   const pendingProfilePatch = useRef<Record<string, unknown>>({})
   const pendingProfileRollback = useRef<Record<string, unknown>>({})
+  const pendingProfileWaiters = useRef<Array<(result: { ok: boolean; error?: string }) => void>>([])
+  const profileFieldSeq = useRef<Record<string, number>>({})
+  const profileSaveSeq = useRef(0)
+  const withdrawingAppIds = useRef<Set<string>>(new Set())
 
   useEffect(() => {
+    clearLegacyAppStateCache()
     return () => {
       if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current)
     }
   }, [])
 
-  useEffect(() => {
-    if (!user?.id) return
-    try {
-      localStorage.setItem(`${STORAGE_KEY}-${user.id}-jobs`, JSON.stringify(jobsList))
-    } catch { /* ignore */ }
-  }, [jobsList, user?.id])
+  // App.tsx keys this provider by account and role, including anonymous sessions.
+  async function read<T>(url: string, signal: AbortSignal) {
+    const res = await apiRequest<T>(url, { signal })
+    if (signal.aborted) return null
+    if (res.status === 401 && user) logout()
+    else if (res.error && res.status !== 403) setSyncError(res.error)
+    return res.data
+  }
 
-  useEffect(() => {
-    if (!user?.id) return
-    try {
-      localStorage.setItem(`${STORAGE_KEY}-${user.id}-candidates`, JSON.stringify(candidatesList))
-    } catch { /* ignore */ }
-  }, [candidatesList, user?.id])
-
-  useEffect(() => {
-    if (!user?.id) return
-    try {
-      localStorage.setItem(`${STORAGE_KEY}-${user.id}-apps`, JSON.stringify(applicationsList))
-    } catch { /* ignore */ }
-  }, [applicationsList, user?.id])
-
-  useEffect(() => {
-    if (!user?.id) return
-    try {
-      localStorage.setItem(`${STORAGE_KEY}-${user.id}-resumes`, JSON.stringify(resumeVersions))
-    } catch { /* ignore */ }
-  }, [resumeVersions, user?.id])
-
-  useEffect(() => {
-    if (!user?.id) return
-    try {
-      localStorage.setItem(`${STORAGE_KEY}-${user.id}-profile`, JSON.stringify(candidateProfile))
-    } catch { /* ignore */ }
-  }, [candidateProfile, user?.id])
-
-  useEffect(() => {
-    let active = true
-    const switchedUser = prevUserIdRef.current !== user?.id
-    prevUserIdRef.current = user?.id
-
-    if (switchedUser) {
-      // Cancel any pending debounced profile save from the previous user session.
-      if (profileSaveTimer.current) {
-        clearTimeout(profileSaveTimer.current)
-        profileSaveTimer.current = null
-      }
-      pendingProfilePatch.current = {}
-      pendingProfileRollback.current = {}
-      if (user?.id) {
-        setJobsList(readScopedJson(`${STORAGE_KEY}-${user.id}-jobs`, defaultJobs))
-        setCandidatesList(readScopedJson(`${STORAGE_KEY}-${user.id}-candidates`, defaultCandidates))
-        setApplicationsList(readScopedJson(`${STORAGE_KEY}-${user.id}-apps`, defaultApplications))
-        setResumeVersions(readScopedJson(`${STORAGE_KEY}-${user.id}-resumes`, initialResumeVersions))
-        setCandidateProfile(
-          readScopedJson(`${STORAGE_KEY}-${user.id}-profile`, {
-            ...defaultCandidateProfile,
-            fullName: user.fullName || "",
-            email: user.email || "",
-          }),
-        )
-      } else {
-        setJobsList(defaultJobs)
-        setCandidatesList(defaultCandidates)
-        setApplicationsList(defaultApplications)
-        setResumeVersions(initialResumeVersions)
-        setCandidateProfile(defaultCandidateProfile)
-      }
-    } else if (user) {
-      setCandidateProfile((prev) => ({
-        ...prev,
-        fullName: prev.fullName || user.fullName,
-        email: prev.email || user.email,
-      }))
+  async function pages<T>(key: "jobs" | "candidates" | "applications", signal: AbortSignal) {
+    const items: T[] = []
+    for (let page = 1; !signal.aborted; page++) {
+      const data = await read<{ [key: string]: unknown; total?: number }>(`/api/${key}?page=${page}&limit=100`, signal)
+      const batch = data?.[key]
+      if (!Array.isArray(batch)) return null
+      items.push(...batch)
+      if (batch.length < 100 || items.length >= (data?.total ?? Infinity)) return items
     }
+    return null
+  }
 
-    void (async () => {
-      try {
-        const headers: Record<string, string> = token
-          ? { Authorization: `Bearer ${token}` }
-          : {}
-        const allJobs: ApiJobRecord[] = []
-        let gotJobsResponse = false
-        let jobsPageFailed = false
-        const pageSize = 100
-        for (let page = 1; active; page += 1) {
-          const res = await fetch(`/api/jobs?page=${page}&limit=${pageSize}`, {
-            credentials: "include",
-            headers,
-          })
-          if (!res.ok) {
-            jobsPageFailed = true
-            break
-          }
-          const data = (await res.json()) as {
-            jobs?: ApiJobRecord[]
-            total?: number
-          }
-          if (!Array.isArray(data.jobs)) {
-            jobsPageFailed = true
-            break
-          }
-          gotJobsResponse = true
-          allJobs.push(...data.jobs)
-          if (
-            data.jobs.length < pageSize ||
-            (typeof data.total === "number" && allJobs.length >= data.total)
-          ) {
-            break
-          }
-        }
-        // Keep the previous complete jobs list if any page failed mid-pagination (F21).
-        if (active && gotJobsResponse && !jobsPageFailed) {
-          setJobsList(allJobs.map(mapApiJob))
-        }
-      } catch {
-        // API or PostgreSQL offline
-      }
+  usePortalResource("jobs", !!demand.jobs, async signal => {
+    const items = await pages<ApiJobRecord>("jobs", signal)
+    if (!items || signal.aborted) return false
+    setJobsList(items.map(mapApiJob))
+    return true
+  })
+  usePortalResource("candidates", !!demand.candidates && !!user && user.role !== "CANDIDATE", async signal => {
+    const items = await pages<ApiCandidateRecord>("candidates", signal)
+    if (!items || signal.aborted) return false
+    setCandidatesList(prev => {
+      const folders = new Map(prev.map(c => [c.id, c.folders]))
+      return items.map(c => ({ ...mapApiCandidate(c), folders: folders.get(c.id) ?? [] }))
+    })
+    return true
+  })
+  usePortalResource("applications", !!demand.applications && !!user, async signal => {
+    const items = await pages<ApiApplicationRecord>("applications", signal)
+    if (!items || signal.aborted) return false
+    setApplicationsList(items.map(mapApiApplication))
+    return true
+  })
+  usePortalResource("resumes", !!demand.resumes && !!user, async signal => {
+    const data = await read<{ resumes: ApiResumeRecord[] }>("/api/resumes", signal)
+    if (!Array.isArray(data?.resumes) || signal.aborted) return false
+    setResumeVersions(data.resumes.map(mapApiResume))
+    return true
+  })
+  usePortalResource("profile", !!demand.profile && user?.role === "CANDIDATE", async signal => {
+    const data = await read<{ profile: Partial<CandidateSelfProfile> }>("/api/candidates/me", signal)
+    if (!data?.profile || signal.aborted) return false
+    const p = data.profile
+    setCandidateProfile(prev => ({
+      ...prev, ...p,
+      skills: Array.isArray(p.skills) ? p.skills : prev.skills,
+      experience: Array.isArray(p.experience) ? p.experience : prev.experience,
+      certifications: Array.isArray(p.certifications) ? p.certifications : prev.certifications,
+    }))
+    return true
+  })
 
-      if (!user) return
+  const changed = (category: string) => {
+    updateChannel.current?.postMessage(category)
+    notifyPortalChange(category)
+  }
 
-      if (user.role === "CANDIDATE") {
-        void apiRequest<{ profile?: Partial<CandidateSelfProfile> }>("/api/candidates/me", {
-          method: "GET",
-        }).then((meRes) => {
-          if (active && meRes.data?.profile) {
-            const p = meRes.data.profile
-            setCandidateProfile((prev) => ({
-              ...prev,
-              ...p,
-              skills: Array.isArray(p.skills) ? p.skills : prev.skills,
-              experience: Array.isArray(p.experience) ? p.experience : prev.experience,
-              certifications: Array.isArray(p.certifications) ? p.certifications : prev.certifications,
-            }))
-          }
-        })
-      }
-
-      const fetchAllApplications = async () => {
-        const collected: ApiApplicationRecord[] = []
-        const pageSize = 100
-        let lastRes: {
-          data: { applications?: ApiApplicationRecord[]; total?: number } | null
-          error: string | null
-          status?: number
-        } = { data: null, error: null, status: 200 }
-        for (let page = 1; active; page += 1) {
-          lastRes = await apiRequest<{
-            applications?: ApiApplicationRecord[]
-            total?: number
-          }>(`/api/applications?page=${page}&limit=${pageSize}`, {
-            method: "GET",
-          })
-          if (lastRes.error || lastRes.status === 401 || lastRes.status === 403) {
-            break
-          }
-          const batch = lastRes.data?.applications
-          if (!Array.isArray(batch)) break
-          collected.push(...batch)
-          if (
-            batch.length < pageSize ||
-            (typeof lastRes.data?.total === "number" &&
-              collected.length >= lastRes.data.total)
-          ) {
-            break
-          }
-        }
-        return {
-          ...lastRes,
-          data: lastRes.error ? null : { applications: collected },
-        }
-      }
-
-      const fetchAllCandidates = async () => {
-        const candidates: ApiCandidateRecord[] = []
-        const pageSize = 100
-        let lastRes: { data: { candidates?: ApiCandidateRecord[]; total?: number } | null; error: string | null; status?: number } =
-          { data: null, error: null, status: 200 }
-        for (let page = 1; active; page += 1) {
-          lastRes = await apiRequest(`/api/candidates?page=${page}&limit=${pageSize}`, { method: "GET" })
-          if (lastRes.error || !Array.isArray(lastRes.data?.candidates)) break
-          candidates.push(...lastRes.data.candidates)
-          if (lastRes.data.candidates.length < pageSize || candidates.length >= (lastRes.data.total ?? Infinity)) break
-        }
-        return { ...lastRes, data: lastRes.error ? null : { candidates } }
-      }
-
-      const [candsRes, appsRes, resumesRes] = await Promise.all([
-        user.role === "CANDIDATE"
-          ? Promise.resolve({ data: null, error: null, status: 200 })
-          : fetchAllCandidates(),
-        fetchAllApplications(),
-        apiRequest<{ resumes?: ApiResumeRecord[] }>("/api/resumes", { method: "GET" }),
-      ])
-
-      if (!active) return
-      if (
-        candsRes.status === 401 ||
-        appsRes.status === 401 ||
-        resumesRes.status === 401
-      ) {
-        logout()
-        return
-      }
-      if (candsRes.error && candsRes.status !== 403) {
-        setSyncError(candsRes.error)
-      } else if (appsRes.error && appsRes.status !== 403) {
-        setSyncError(appsRes.error)
-      } else if (resumesRes.error && resumesRes.status !== 403) {
-        setSyncError(resumesRes.error)
-      }
-
-      if (Array.isArray(candsRes.data?.candidates)) {
-        // Folders are client-side only, so keep them when server data replaces
-        // the list instead of dropping them on every sync (#79).
-        const existingFolders = new Map(
-          candidatesRef.current.map((c) => [c.id, c.folders]),
-        )
-        setCandidatesList(
-          candsRes.data.candidates.map((record) => {
-            const mapped = mapApiCandidate(record)
-            const folders = existingFolders.get(mapped.id)
-            return folders ? { ...mapped, folders } : mapped
-          }),
-        )
-      }
-      if (Array.isArray(appsRes.data?.applications)) {
-        setApplicationsList(appsRes.data.applications.map(mapApiApplication))
-      }
-      if (Array.isArray(resumesRes.data?.resumes)) {
-        setResumeVersions(resumesRes.data.resumes.map(mapApiResume))
-      }
-    })()
-
-    return () => {
-      active = false
-    }
-  }, [user?.id, token, logout, refreshVersion])
-
-  const addJob: AppStateContextValue["addJob"] = async (job) => {
+  const addJob: AppStateContextValue["addJob"] = async (job, editId) => {
     // Await the server before reporting success: the caller used to show a
     // success toast and navigate to a temporary id that then 404'd (#86/#87).
-    const res = await apiRequest<{ job?: { id: string } }>("/api/jobs", {
-      method: "POST",
+    const path = editId ? "/api/jobs/" + encodeURIComponent(editId) : "/api/jobs"
+    const res = await apiRequest<{ job?: ApiJobRecord }>(path, {
+      method: editId ? "PATCH" : "POST",
       body: JSON.stringify({
         title: job.title,
         department: job.department,
         location: job.location,
         workMode: job.employmentType ? `${job.workMode || ""} · ${job.employmentType}` : job.workMode,
         salaryDisplay: job.salary,
+        salaryMin: job.salaryMin,
+        salaryMax: job.salaryMax,
+        payPeriod: job.payPeriod,
         experience: job.experience,
         openings: job.openings,
         hiringManager: job.hiringManager,
@@ -864,6 +762,15 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       return null
     }
 
+    if (editId) {
+      const updated = mapApiJob(res.data.job)
+      setJobsList((prev) => prev.map(item =>
+        item.id === editId ? { ...updated, shortlisted: item.shortlisted } : item
+      ))
+      changed("JOB")
+      return updated
+    }
+
     const created: ManagedJob = {
       ...job,
       id: res.data.job.id,
@@ -872,6 +779,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       age: "Just now",
     }
     setJobsList((prev) => [created, ...prev])
+    changed("JOB")
     return created
   }
 
@@ -886,6 +794,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         method: "PATCH",
         body: JSON.stringify({ status }),
       }).then((res) => {
+        if (!res.error) changed("JOB")
         if (res.error && previous) {
           setSyncError(`Failed to update job status: ${res.error}`)
           setJobsList((prev) =>
@@ -902,7 +811,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setSyncError("Candidate name and a valid email address are required.")
       return null
     }
-    if (candidatesList.some((c) => c.email.trim().toLowerCase() === email)) {
+    if (candidatesRef.current.some((c) => c.email.trim().toLowerCase() === email)) {
       setSyncError(`A candidate with email ${email} already exists in your pipeline.`)
       return null
     }
@@ -945,23 +854,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         )
         // Re-read the server rows: the match score is computed there, and the
         // optimistically shown value used to vanish on reload (#76).
-        void apiRequest<{ candidates?: ApiCandidateRecord[] }>(
-          "/api/candidates",
-          { method: "GET" },
-        ).then((sync) => {
-          if (Array.isArray(sync.data?.candidates)) {
-            const folders = new Map(
-              candidatesRef.current.map((c) => [c.id, c.folders]),
-            )
-            setCandidatesList(
-              sync.data.candidates.map((record) => {
-                const mapped = mapApiCandidate(record)
-                const existing = folders.get(mapped.id)
-                return existing ? { ...mapped, folders: existing } : mapped
-              }),
-            )
-          }
-        })
+        changed("PROFILE")
       } else if (res.error) {
         setSyncError(`Failed to add candidate "${cand.name}": ${res.error}`)
         setCandidatesList((prev) => prev.filter((c) => c.id !== tempId))
@@ -998,7 +891,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       setSyncError(`Failed to update application: ${res.error || "Unknown error"}`)
       return false
     }
-    updateChannel.current?.postMessage("refresh")
+    changed("APPLICATION")
     const savedStage = res.data.application.stage
     setApplicationsList((prev) => prev.map((app) => app.id === applicationId
       ? { ...app, rawStage: savedStage, stageChangedAt: new Date().toISOString(), stage: mapApplicationStage(savedStage), updatedText: `Stage: ${savedStage}`, updatedAgo: "Updated just now" }
@@ -1062,7 +955,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     )
 
     if (!id.startsWith("cand-")) {
-      void apiRequest(`/api/candidates/${encodeURIComponent(id)}/notes`, {
+      void apiRequest<{ notes?: unknown[] }>(`/api/candidates/${encodeURIComponent(id)}/notes`, {
         method: "POST",
         body: JSON.stringify({ note: trimmed, applicationId }),
       }).then((res) => {
@@ -1083,9 +976,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
               return { ...c, notes: c.notes.slice(1) }
             }),
           )
-        } else if (applicationId) {
-          setApplicationsList((prev) => prev.map((app) => app.id === applicationId
-            ? { ...app, notes: [trimmed, ...(app.notes || [])] } : app))
+        } else {
+          const serverNotes = Array.isArray(res.data?.notes)
+            ? normalizeNotesList(res.data.notes)
+            : null
+          if (serverNotes) {
+            setCandidatesList((prev) =>
+              prev.map((c) => (c.id === id ? { ...c, notes: serverNotes } : c)),
+            )
+          }
+          if (applicationId) {
+            setApplicationsList((prev) => prev.map((app) => app.id === applicationId
+              ? { ...app, notes: serverNotes ?? [trimmed, ...(app.notes || [])] } : app))
+          }
         }
       })
     }
@@ -1115,6 +1018,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     resumeId,
     resumeUsed,
     coverNote,
+    shareCareerPassport,
     screeningAnswers,
   }) => {
     const initials = company
@@ -1166,6 +1070,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         jobTitle,
         resumeId: resumeId && !resumeId.startsWith("cv-ver-") ? resumeId : undefined,
         coverNote,
+        shareCareerPassport,
         screeningAnswers,
       }),
     })
@@ -1175,7 +1080,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             a.id === tempId ? { ...a, id: res.data!.application!.id } : a,
           ),
         )
-        updateChannel.current?.postMessage("refresh")
+        changed("APPLICATION")
         return { ...created, id: res.data.application.id, jobId: targetJobId }
       } else {
         setSyncError(`Application failed: ${res.error || "Unknown error"}`)
@@ -1193,21 +1098,30 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return null
   }
 
-  const withdrawApplication = (id: string) => {
+  const withdrawApplication = async (id: string): Promise<boolean> => {
     if (id.startsWith("app-")) {
       setSyncError("Wait for this application to finish saving before withdrawing it.")
-      return
+      return false
     }
-    void apiRequest(`/api/applications/${encodeURIComponent(id)}`, { method: "DELETE" }).then((res) => {
+    if (withdrawingAppIds.current.has(id)) return false
+    withdrawingAppIds.current.add(id)
+    try {
+      const res = await apiRequest(`/api/applications/${encodeURIComponent(id)}`, { method: "DELETE" })
       if (res.error) {
         setSyncError(`Failed to withdraw application: ${res.error}`)
-        return
+        return false
       }
-      updateChannel.current?.postMessage("refresh")
+      changed("APPLICATION")
       setApplicationsList((prev) => prev.map((app) => app.id === id
         ? { ...app, rawStage: "Withdrawn", stage: "Withdrawn", stageChangedAt: new Date().toISOString(), updatedText: "Application withdrawn", updatedAgo: "Updated just now" }
         : app))
-    })
+      return true
+    } catch {
+      setSyncError("Failed to withdraw application.")
+      return false
+    } finally {
+      withdrawingAppIds.current.delete(id)
+    }
   }
 
   const updateCandidateProfile = async (
@@ -1240,12 +1154,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     }
     if (Object.keys(payload).length === 0) return { ok: true }
 
+    const flushSeq = ++profileSaveSeq.current
     const previous = profileRef.current
     for (const key of Object.keys(payload)) {
       // Preserve the first pre-edit value for each key during the debounce window
       if (!(key in pendingProfileRollback.current)) {
         pendingProfileRollback.current[key] = previous[key as keyof CandidateSelfProfile]
       }
+      profileFieldSeq.current[key] = flushSeq
     }
     setCandidateProfile((prev) => ({ ...prev, ...patch }))
 
@@ -1254,29 +1170,58 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const flush = async (): Promise<{ ok: boolean; error?: string }> => {
       const merged = pendingProfilePatch.current
       const rollbackSnapshot = pendingProfileRollback.current
+      const waiters = pendingProfileWaiters.current
       pendingProfilePatch.current = {}
       pendingProfileRollback.current = {}
-      if (Object.keys(merged).length === 0) return { ok: true }
+      pendingProfileWaiters.current = []
+      if (Object.keys(merged).length === 0) {
+        for (const resolve of waiters) resolve({ ok: true })
+        return { ok: true }
+      }
+      const batchSeq = ++profileSaveSeq.current
+      const batchFieldSeq: Record<string, number> = {}
+      for (const key of Object.keys(merged)) {
+        batchFieldSeq[key] = batchSeq
+        profileFieldSeq.current[key] = batchSeq
+      }
       const res = await apiRequest<{ profile?: Partial<CandidateSelfProfile> }>("/api/candidates/me", {
         method: "PATCH",
         body: JSON.stringify(merged),
       })
       if (res.error) {
-        // Restore each failed field to its original pre-debounce value (#81).
+        // Restore each failed field to its original pre-debounce value if no
+        // newer edit superseded that field (#81/#190).
         setSyncError(`Failed to save profile: ${res.error}`)
-        setCandidateProfile((current) => ({
-          ...current,
-          ...Object.fromEntries(
-            Object.keys(merged).map((key) => [key, rollbackSnapshot[key]]),
-          ),
-        }))
-        return { ok: false, error: res.error }
+        const rollbackEntries = Object.keys(merged)
+          .filter((key) => profileFieldSeq.current[key] === batchFieldSeq[key])
+          .map((key) => [key, rollbackSnapshot[key]])
+        if (rollbackEntries.length > 0) {
+          setCandidateProfile((current) => ({
+            ...current,
+            ...Object.fromEntries(rollbackEntries),
+          }))
+        }
+        const failure = { ok: false, error: res.error }
+        for (const resolve of waiters) resolve(failure)
+        return failure
       }
-      updateChannel.current?.postMessage("refresh")
+      changed("PROFILE")
       if (res.data?.profile) {
-        setCandidateProfile((current) => ({ ...current, ...res.data!.profile }))
+        const appliedKeys = Object.keys(res.data.profile).filter(
+          (key) => (profileFieldSeq.current[key] ?? 0) <= batchSeq,
+        )
+        if (appliedKeys.length > 0) {
+          setCandidateProfile((current) => ({
+            ...current,
+            ...Object.fromEntries(
+              appliedKeys.map((key) => [key, res.data!.profile![key as keyof CandidateSelfProfile]]),
+            ),
+          }))
+        }
       }
-      return { ok: true }
+      const success = { ok: true }
+      for (const resolve of waiters) resolve(success)
+      return success
     }
 
     if (options?.immediate) {
@@ -1287,17 +1232,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       return flush()
     }
 
-    // Debounce keystroke-level saves so a typing burst is one request.
+    // Debounce keystroke-level saves so a typing burst is one request,
+    // and settle the caller's promise when the flush finishes (#190).
     if (profileSaveTimer.current) clearTimeout(profileSaveTimer.current)
-    profileSaveTimer.current = setTimeout(() => {
-      void flush()
-    }, 500)
-    return { ok: true }
+    return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      pendingProfileWaiters.current.push(resolve)
+      profileSaveTimer.current = setTimeout(() => {
+        profileSaveTimer.current = null
+        void flush()
+      }, 500)
+    })
   }
 
   return (
     <AppStateContext.Provider
       value={{
+        subscribe, searchPages: searchPagesRef.current,
         jobsList,
         syncError,
         clearSyncError,
@@ -1324,10 +1274,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   )
 }
 
-export function useAppState() {
+export function useAppState(...resources: ListResource[]) {
   const ctx = useContext(AppStateContext)
   if (!ctx) {
     throw new Error("useAppState must be used inside AppStateProvider")
   }
+  const keys = resources.join(",")
+  useEffect(() => ctx.subscribe(keys), [ctx.subscribe, keys])
   return ctx
 }

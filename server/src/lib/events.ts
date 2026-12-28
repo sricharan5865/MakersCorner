@@ -1,7 +1,11 @@
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
+import type { Prisma } from "@prisma/client";
 import prisma from "./prisma";
+import { decryptSecret } from "./secrets";
+import { assertSafeServiceUrlResolved, pinnedRequest } from "./urlSafety";
 import { notifyOrgRoles, notifySuperAdmins, notifyUser } from "../services/notificationService";
+import { runAutomationRulesForEvent } from "../services/automationRunner";
 
 export type DomainEventMap = {
   "application.status_changed": {
@@ -12,6 +16,8 @@ export type DomainEventMap = {
     note?: string;
     candidateUserId?: string | null;
     organizationId?: string | null;
+    /** When true, caller already wrote ApplicationStatusHistory inside its transaction. */
+    historyRecorded?: boolean;
   };
   "offer.accepted": {
     offerId: string;
@@ -75,6 +81,7 @@ export interface RetryOptions {
   maxAttempts?: number;
   baseDelayMs?: number;
   dedupeWindowMs?: number;
+  recordDeadLetter?: boolean;
 }
 
 const MAX_DEAD_LETTER = 200;
@@ -117,7 +124,7 @@ export function buildEventIdempotencyKey<K extends DomainEventName>(
     }
     case "document.uploaded": {
       const p = payload as DomainEventMap["document.uploaded"];
-      return `${event}:${p.documentId}:${Date.now()}`;
+      return `${event}:${p.documentId}`;
     }
     case "document.reviewed": {
       const p = payload as DomainEventMap["document.reviewed"];
@@ -125,7 +132,7 @@ export function buildEventIdempotencyKey<K extends DomainEventName>(
     }
     case "candidate.indexed": {
       const p = payload as DomainEventMap["candidate.indexed"];
-      return `${event}:${p.candidateId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+      return `${event}:${p.candidateId}:${p.reason ?? "update"}`;
     }
     case "candidate.deleted": {
       const p = payload as DomainEventMap["candidate.deleted"];
@@ -186,19 +193,21 @@ export async function runWithRetry(
 
   // Allow future re-dispatch after failure by clearing the dedupe entry.
   recentIdempotencyKeys.delete(idempotencyKey);
-  metrics.failed += 1;
-  const record: FailedDomainEventRecord = {
-    event,
-    idempotencyKey,
-    attempts: maxAttempts,
-    error: lastError.slice(0, 500),
-    failedAt: new Date().toISOString(),
-  };
-  deadLetterQueue.unshift(record);
-  if (deadLetterQueue.length > MAX_DEAD_LETTER) {
-    deadLetterQueue.length = MAX_DEAD_LETTER;
+  if (opts.recordDeadLetter !== false) {
+    metrics.failed += 1;
+    const record: FailedDomainEventRecord = {
+      event,
+      idempotencyKey,
+      attempts: maxAttempts,
+      error: lastError.slice(0, 500),
+      failedAt: new Date().toISOString(),
+    };
+    deadLetterQueue.unshift(record);
+    if (deadLetterQueue.length > MAX_DEAD_LETTER) {
+      deadLetterQueue.length = MAX_DEAD_LETTER;
+    }
+    console.error(`[domain-events] failed ${event} (${idempotencyKey}) after ${maxAttempts} attempts: ${lastError}`);
   }
-  console.error(`[domain-events] failed ${event} (${idempotencyKey}) after ${maxAttempts} attempts: ${lastError}`);
   return { ok: false, attempts: maxAttempts, error: lastError };
 }
 
@@ -220,25 +229,136 @@ export function resetDomainEventStateForTests(): void {
   recentIdempotencyKeys.clear();
 }
 
+export async function dispatchOrgWebhooks(
+  organizationId: string,
+  event: string,
+  payload: unknown,
+): Promise<void> {
+  try {
+    const subs = await prisma.webhookSubscription.findMany({
+      where: { organizationId, isActive: true },
+      select: {
+        id: true,
+        url: true,
+        events: true,
+        secretEncrypted: true,
+      },
+    });
+    const matching = subs.filter(
+      (sub) => Array.isArray(sub.events) && (sub.events.includes(event) || sub.events.includes("*")),
+    );
+    if (matching.length === 0) return;
+
+    const body = JSON.stringify({
+      event,
+      timestamp: new Date().toISOString(),
+      data: payload,
+    });
+
+    for (const sub of matching) {
+      let responseCode: number | null = null;
+      let delivered = false;
+      let lastError = "";
+      try {
+        const secret = decryptSecret(sub.secretEncrypted);
+        const signature = secret
+          ? `sha256=${crypto.createHmac("sha256", secret).update(body).digest("hex")}`
+          : "";
+        const target = await assertSafeServiceUrlResolved(sub.url, {
+          label: "Webhook URL",
+          env: "WEBHOOK_ALLOW_PRIVATE",
+        });
+        const res = await pinnedRequest(target, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-MakersCorner-Event": event,
+            ...(signature ? { "X-MakersCorner-Signature": signature } : {}),
+          },
+          body,
+          timeoutMs: 5_000,
+        });
+        responseCode = res.status;
+        delivered = res.ok;
+        if (!res.ok) {
+          lastError = `HTTP ${res.status}`.slice(0, 500);
+        }
+      } catch (err) {
+        lastError = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+      }
+
+      const status = delivered ? "DELIVERED" : "FAILED";
+      try {
+        await prisma.$transaction([
+          prisma.webhookDelivery.create({
+            data: {
+              subscriptionId: sub.id,
+              event,
+              payloadJson: payload as Prisma.InputJsonValue,
+              status,
+              attempts: 1,
+              responseCode,
+              lastError,
+            },
+          }),
+          prisma.webhookSubscription.update({
+            where: { id: sub.id },
+            data: {
+              lastStatus: status,
+              ...(delivered ? { lastDeliveredAt: new Date() } : {}),
+            },
+          }),
+        ]);
+      } catch (recordErr) {
+        console.warn(
+          `[webhooks] Failed to record delivery for subscription ${sub.id}:`,
+          recordErr instanceof Error ? recordErr.message : recordErr,
+        );
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[webhooks] dispatchOrgWebhooks failed:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
 export async function dispatchDomainEvent<K extends DomainEventName>(
   event: K,
   payload: DomainEventMap[K],
   opts: RetryOptions = {},
 ): Promise<{ ok: boolean; attempts: number; deduplicated?: boolean; error?: string }> {
   const key = buildEventIdempotencyKey(event, payload);
-  return runWithRetry(event, key, async () => {
+  const result = await runWithRetry(event, key, async () => {
     switch (event) {
       case "application.status_changed": {
         const p = payload as DomainEventMap["application.status_changed"];
-        await prisma.applicationStatusHistory.create({
-          data: {
-            applicationId: p.applicationId,
-            fromStage: p.fromStage,
-            toStage: p.toStage,
-            actorId: p.actorId ?? null,
-            note: (p.note ?? "").slice(0, 500),
-          },
-        });
+        if (!p.historyRecorded) {
+          await prisma.applicationStatusHistory.create({
+            data: {
+              applicationId: p.applicationId,
+              fromStage: p.fromStage,
+              toStage: p.toStage,
+              actorId: p.actorId ?? null,
+              note: (p.note ?? "").slice(0, 500),
+            },
+          });
+        }
+        if (p.organizationId) {
+          void runAutomationRulesForEvent({
+            organizationId: p.organizationId,
+            event,
+            targetId: p.applicationId,
+            summary: `Application moved from ${p.fromStage ?? "New"} to ${p.toStage}${p.note ? ` — ${p.note}` : ""}`,
+            dryRun: false,
+          }).catch((err) => {
+            console.warn(
+              "[automationRunner] application.status_changed failed:",
+              err instanceof Error ? err.message : err,
+            );
+          });
+        }
         return;
       }
       case "offer.accepted": {
@@ -249,80 +369,120 @@ export async function dispatchDomainEvent<K extends DomainEventName>(
           "Upload education & relieving documents",
           "Review and acknowledge employment agreement",
         ];
-        const existing = await prisma.onboardingTask.count({
-          where: { applicationId: p.applicationId },
-        });
-        if (existing === 0) {
-          await prisma.onboardingTask.createMany({
-            data: defaultTasks.map((title) => ({
-              applicationId: p.applicationId,
-              candidateId: p.candidateId,
-              organizationId: p.organizationId,
-              title,
-              ownerRole: "CANDIDATE",
-              status: "PENDING",
-            })),
+        await prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM "Application" WHERE id = ${p.applicationId} FOR UPDATE`;
+          const existing = await tx.onboardingTask.count({
+            where: { applicationId: p.applicationId },
           });
-        }
-        await notifySuperAdmins({
-          category: "ONBOARDING",
-          title: `Onboarding started: ${p.candidateName}`,
-          detail: `Accepted offer for ${p.roleTitle}.`,
-          to: "/admin/analytics",
+          if (existing === 0) {
+            await tx.onboardingTask.createMany({
+              data: defaultTasks.map((title) => ({
+                applicationId: p.applicationId,
+                candidateId: p.candidateId,
+                organizationId: p.organizationId,
+                title,
+                ownerRole: "CANDIDATE",
+                status: "PENDING",
+              })),
+            });
+          }
+        });
+        await notifySuperAdmins(
+          {
+            category: "ONBOARDING",
+            title: `Onboarding started: ${p.candidateName}`,
+            detail: `Accepted offer for ${p.roleTitle}.`,
+            to: "/admin/analytics",
+          },
+          { throwOnError: true },
+        );
+        void runAutomationRulesForEvent({
+          organizationId: p.organizationId,
+          event,
+          targetId: p.offerId,
+          summary: `Offer accepted by ${p.candidateName} for ${p.roleTitle}`,
+          dryRun: false,
+        }).catch((err) => {
+          console.warn(
+            "[automationRunner] offer.accepted failed:",
+            err instanceof Error ? err.message : err,
+          );
         });
         return;
       }
       case "assessment.assigned": {
         const p = payload as DomainEventMap["assessment.assigned"];
-        await notifyUser(p.candidateUserId, {
-          organizationId: p.organizationId,
-          category: "ASSESSMENT",
-          title: `New assessment assigned: ${p.title}`,
-          detail: "Complete your assessment from the Assessments page.",
-          to: "/candidate/assessments",
-        });
+        await notifyUser(
+          p.candidateUserId,
+          {
+            organizationId: p.organizationId,
+            category: "ASSESSMENT",
+            title: `New assessment assigned: ${p.title}`,
+            detail: "Complete your assessment from the Assessments page.",
+            to: "/candidate/assessments",
+          },
+          { throwOnError: true },
+        );
         return;
       }
       case "assessment.submitted": {
         const p = payload as DomainEventMap["assessment.submitted"];
-        await notifyOrgRoles(p.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
-          category: "ASSESSMENT",
-          title: `Assessment submitted: ${p.candidateName}`,
-          detail: `Submitted "${p.title}" — ready for review.`,
-          to: "/employer/assessments",
-        });
+        await notifyOrgRoles(
+          p.organizationId,
+          ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"],
+          {
+            category: "ASSESSMENT",
+            title: `Assessment submitted: ${p.candidateName}`,
+            detail: `Submitted "${p.title}" — ready for review.`,
+            to: "/employer/assessments",
+          },
+          { throwOnError: true },
+        );
         return;
       }
       case "document.requested": {
         const p = payload as DomainEventMap["document.requested"];
-        await notifyUser(p.candidateUserId, {
-          organizationId: p.organizationId,
-          category: "DOCUMENT",
-          title: `Document requested: ${p.label}`,
-          detail: "Please upload the requested document in your Onboarding portal.",
-          to: "/candidate/onboarding",
-        });
+        await notifyUser(
+          p.candidateUserId,
+          {
+            organizationId: p.organizationId,
+            category: "DOCUMENT",
+            title: `Document requested: ${p.label}`,
+            detail: "Please upload the requested document in your Onboarding portal.",
+            to: "/candidate/onboarding",
+          },
+          { throwOnError: true },
+        );
         return;
       }
       case "document.uploaded": {
         const p = payload as DomainEventMap["document.uploaded"];
-        await notifyOrgRoles(p.organizationId, ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"], {
-          category: "DOCUMENT",
-          title: `Document uploaded: ${p.candidateName}`,
-          detail: `Uploaded "${p.label}" — ready for verification.`,
-          to: "/employer/onboarding",
-        });
+        await notifyOrgRoles(
+          p.organizationId,
+          ["COMPANY_ADMIN", "RECRUITER", "HIRING_MANAGER"],
+          {
+            category: "DOCUMENT",
+            title: `Document uploaded: ${p.candidateName}`,
+            detail: `Uploaded "${p.label}" — ready for verification.`,
+            to: "/employer/onboarding",
+          },
+          { throwOnError: true },
+        );
         return;
       }
       case "document.reviewed": {
         const p = payload as DomainEventMap["document.reviewed"];
-        await notifyUser(p.candidateUserId, {
-          organizationId: p.organizationId,
-          category: "DOCUMENT",
-          title: `Document ${p.status.toLowerCase()}: ${p.label}`,
-          detail: "Check your Onboarding portal for details.",
-          to: "/candidate/onboarding",
-        });
+        await notifyUser(
+          p.candidateUserId,
+          {
+            organizationId: p.organizationId,
+            category: "DOCUMENT",
+            title: `Document ${p.status.toLowerCase()}: ${p.label}`,
+            detail: "Check your Onboarding portal for details.",
+            to: "/candidate/onboarding",
+          },
+          { throwOnError: true },
+        );
         return;
       }
       case "candidate.indexed": {
@@ -339,6 +499,15 @@ export async function dispatchDomainEvent<K extends DomainEventName>(
       }
     }
   }, opts);
+
+  const orgId =
+    payload && typeof payload === "object" && "organizationId" in payload
+      ? (payload as { organizationId?: unknown }).organizationId
+      : undefined;
+  if (result.ok && !result.deduplicated && typeof orgId === "string" && orgId.trim()) {
+    void dispatchOrgWebhooks(orgId, event, payload);
+  }
+  return result;
 }
 
 class DomainEventBus extends EventEmitter {

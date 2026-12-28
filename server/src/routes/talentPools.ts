@@ -13,8 +13,13 @@ const EMPLOYER_OPS = ["RECRUITER", "HIRING_MANAGER", "COMPANY_ADMIN", "SUPER_ADM
 
 router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Request, res: Response) => {
   try {
-    const orgId = await resolveOrganizationId(req.user!.organizationId);
-    if (!orgId && req.user!.role !== "SUPER_ADMIN") {
+    const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+    const orgId = req.user!.organizationId
+      ? await resolveOrganizationId(req.user!.organizationId)
+      : isSuperAdmin
+        ? null
+        : await resolveOrganizationId(null);
+    if (!orgId && !isSuperAdmin) {
       res.status(403).json({ error: "Organization membership required" });
       return;
     }
@@ -35,7 +40,17 @@ router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Requ
                 skills: true,
                 noticePeriod: true,
                 privacyJson: true,
-                user: { select: { fullName: true, email: true } },
+                applications: {
+                  where: orgId ? { job: { organizationId: orgId } } : undefined,
+                  select: { id: true },
+                  take: 1,
+                },
+                messageThreads: {
+                  where: orgId ? { organizationId: orgId } : undefined,
+                  select: { id: true },
+                  take: 1,
+                },
+                user: { select: { fullName: true, email: req.user!.role !== "INTERVIEWER" } },
               },
             },
           },
@@ -50,15 +65,28 @@ router.get("/", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Requ
         : pools.map((pool) => ({
             ...pool,
             members: pool.members
-              .filter((m) =>
-                isCandidateDiscoverableToOrg(m.candidate.privacyJson, org?.name, {
-                  requireDirectView: true,
-                }),
+              .filter(
+                (m) =>
+                  (m.candidate.applications?.length ?? 0) > 0 ||
+                  (m.candidate.messageThreads?.length ?? 0) > 0 ||
+                  isCandidateDiscoverableToOrg(m.candidate.privacyJson, org?.name, {
+                    requireDirectView: true,
+                  }),
               )
-              .map(({ candidate: { privacyJson: _p, ...cand }, ...rest }) => ({
-                ...rest,
-                candidate: cand,
-              })),
+              .map(
+                ({
+                  candidate: {
+                    privacyJson: _p,
+                    applications: _a,
+                    messageThreads: _t,
+                    ...cand
+                  },
+                  ...rest
+                }) => ({
+                  ...rest,
+                  candidate: cand,
+                }),
+              ),
           }));
     res.status(200).json({ pools: sanitizedPools });
   } catch (err) {
@@ -98,7 +126,7 @@ router.post("/", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request,
 
 router.post("/:id/members", requireAuth, requireRole(...EMPLOYER_OPS), async (req: Request, res: Response) => {
   const parsed = z.object({
-    candidateId: z.string().min(1),
+    candidateId: z.string().min(1).max(200),
     tags: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
     note: z.string().max(1000).default(""),
   }).safeParse(req.body);
@@ -120,15 +148,32 @@ router.post("/:id/members", requireAuth, requireRole(...EMPLOYER_OPS), async (re
       prisma.organization.findUnique({ where: { id: pool.organizationId }, select: { name: true } }),
       prisma.candidateProfile.findUnique({
         where: { id: parsed.data.candidateId },
-        select: { id: true, privacyJson: true },
+        select: {
+          id: true,
+          privacyJson: true,
+          applications: {
+            where: { job: { organizationId: pool.organizationId } },
+            select: { id: true },
+            take: 1,
+          },
+          messageThreads: {
+            where: { organizationId: pool.organizationId },
+            select: { id: true },
+            take: 1,
+          },
+        },
       }),
     ]);
     if (!candidate) {
       res.status(404).json({ error: "Candidate not found" });
       return;
     }
+    const hasOrgLink =
+      (candidate.applications?.length ?? 0) > 0 ||
+      (candidate.messageThreads?.length ?? 0) > 0;
     if (
       req.user!.role !== "SUPER_ADMIN" &&
+      !hasOrgLink &&
       !isCandidateDiscoverableToOrg(candidate.privacyJson, org?.name, { requireDirectView: true })
     ) {
       res.status(403).json({ error: "Candidate privacy settings restrict adding this profile" });

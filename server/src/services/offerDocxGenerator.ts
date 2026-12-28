@@ -4,7 +4,7 @@ import PizZip from "pizzip";
 import Docxtemplater from "docxtemplater";
 
 function numberToWords(num: number): string {
-  if (!num || Number.isNaN(num)) return "Zero";
+  if (!num || !Number.isFinite(num) || num <= 0) return "Zero";
   const a = [
     "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten",
     "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen",
@@ -32,22 +32,37 @@ function formatIndianCurrency(amount: number): string {
 export function parseCompensationAmount(raw: string): number {
   const input = String(raw || "").trim();
   if (!input) return 0;
-  // Extract the first numeric value so ranges like "18-24 LPA" never concatenate to 1824.
+  // Pair the first numeric value with its immediately following unit so ranges like "18L - 1.2 Cr"
+  // do not inherit the later unit and mis-scale 18L as 18 Crore. Only inherit a trailing unit when
+  // the first number itself has no unit (e.g. "18 - 22 LPA").
   const cleaned = input.replace(/,/g, "");
-  const match = cleaned.match(/(\d+(?:\.\d+)?)/);
+  const match = cleaned.match(/(\d+(?:\.\d+)?)\s*(cr|crore|crores|lpa|lakh|lakhs|lac|lacs|l|k)?\b/i);
   if (!match) return 0;
   const num = Number.parseFloat(match[1]);
   if (!Number.isFinite(num) || num <= 0) return 0;
-  if (/\b(?:cr|crore|crores)\b/i.test(cleaned)) {
-    return Math.round(num * 10_000_000);
+  let unit = (match[2] || "").toLowerCase();
+  if (!unit) {
+    const trailingRange = cleaned.match(/^\D*\d+(?:\.\d+)?\s*(?:-|–|—|to)\s*\d+(?:\.\d+)?\s*(cr|crore|crores|lpa|lakh|lakhs|lac|lacs|l|k)\b/i);
+    if (trailingRange) unit = trailingRange[1].toLowerCase();
   }
-  if (/\b(?:lpa|lakh|lakhs|lac|lacs)\b/i.test(cleaned) || (/\d\s*l\b/i.test(cleaned) && num < 500)) {
-    return Math.round(num * 100_000);
+  if (unit === "cr" || unit === "crore" || unit === "crores") {
+    const annual = Math.round(num * 10_000_000);
+    return isMonthlyUnit(cleaned) ? annual * 12 : annual;
   }
-  if (/\d\s*k\b/i.test(cleaned) && num < 10_000) {
-    return Math.round(num * 1_000);
+  if (unit === "lpa" || unit === "lakh" || unit === "lakhs" || unit === "lac" || unit === "lacs" || (unit === "l" && num < 500)) {
+    const base = Math.round(num * 100_000);
+    return unit !== "lpa" && isMonthlyUnit(cleaned) ? base * 12 : base;
   }
-  return Math.round(num);
+  if (unit === "k" && num < 10_000) {
+    const base = Math.round(num * 1_000);
+    return isMonthlyUnit(cleaned) ? base * 12 : base;
+  }
+  const base = Math.round(num);
+  return isMonthlyUnit(cleaned) ? base * 12 : base;
+}
+
+function isMonthlyUnit(cleaned: string): boolean {
+  return /(?:\bper\s+month\b|\bmonthly\b|\/\s*mo(?:nth)?\b|\bp\.?\s*m\.?\b)/i.test(cleaned);
 }
 
 export async function generateOfferLetterBuffer(offer: {
@@ -67,6 +82,7 @@ export async function generateOfferLetterBuffer(offer: {
   const doc = new Docxtemplater(zip, {
     paragraphLoop: true,
     linebreaks: true,
+    nullGetter: () => "",
   });
 
   const ctcNum = parseCompensationAmount(offer.compensation);

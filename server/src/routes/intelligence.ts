@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import { z } from "zod";
 import prisma from "../lib/prisma";
 import { requireAuth, requireRole } from "../middleware/auth";
@@ -52,10 +52,26 @@ async function getOrgHistoryCount(organizationId: string | null): Promise<number
   });
 }
 
+function resolveRequestedOrgId(req: Request): string | null {
+  if (req.user!.role === "SUPER_ADMIN") {
+    const queryOrg =
+      typeof req.query.organizationId === "string" && req.query.organizationId.trim()
+        ? req.query.organizationId.trim()
+        : null;
+    const bodyOrg =
+      typeof (req.body as { organizationId?: unknown } | undefined)?.organizationId === "string" &&
+      (req.body as { organizationId: string }).organizationId.trim()
+        ? (req.body as { organizationId: string }).organizationId.trim()
+        : null;
+    return queryOrg || bodyOrg || null;
+  }
+  return resolveOrgId(req);
+}
+
 // GET /api/intelligence/config
 router.get("/config", async (req, res) => {
   try {
-    const orgId = req.user!.role === "SUPER_ADMIN" ? null : resolveOrgId(req);
+    const orgId = resolveRequestedOrgId(req);
     const config = await getOrgConfig(orgId);
     res.json({ config });
   } catch (err) {
@@ -96,7 +112,7 @@ const updateConfigSchema = z
     },
   );
 
-router.put("/config", async (req, res) => {
+router.put("/config", requireRole("COMPANY_ADMIN", "SUPER_ADMIN"), async (req, res) => {
   const parsed = updateConfigSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -107,34 +123,43 @@ router.put("/config", async (req, res) => {
   }
 
   try {
-    const orgId = req.user!.role === "SUPER_ADMIN" ? null : resolveOrgId(req);
-    const existing = orgId
-      ? await prisma.algorithmConfig.findFirst({ where: { organizationId: orgId } })
-      : await prisma.algorithmConfig.findFirst({ where: { organizationId: null } });
+    const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
+    const orgId = resolveRequestedOrgId(req);
+    if (!isSuperAdmin && !orgId) {
+      res.status(403).json({ error: "Organization membership is required to update algorithm configuration." });
+      return;
+    }
+    const saved = await prisma.$transaction(async (tx) => {
+      const existing = orgId
+        ? await tx.algorithmConfig.findFirst({ where: { organizationId: orgId } })
+        : await tx.algorithmConfig.findFirst({ where: { organizationId: null } });
 
-    const saved = existing
-      ? await prisma.algorithmConfig.update({
-          where: { id: existing.id },
-          data: parsed.data,
-        })
-      : await prisma.algorithmConfig.create({
-          data: {
+      const config = existing
+        ? await tx.algorithmConfig.update({
+            where: { id: existing.id },
+            data: parsed.data,
+          })
+        : await tx.algorithmConfig.create({
+            data: {
+              organizationId: orgId,
+              ...parsed.data,
+            },
+          });
+
+      await tx.auditLog.create({
+        data: {
+          actorId: req.user!.id,
+          action: "ALGORITHM_CONFIG_UPDATED",
+          targetType: "AlgorithmConfig",
+          targetId: config.id,
+          metadata: {
             organizationId: orgId,
             ...parsed.data,
           },
-        });
-
-    await prisma.auditLog.create({
-      data: {
-        actorId: req.user!.id,
-        action: "ALGORITHM_CONFIG_UPDATED",
-        targetType: "AlgorithmConfig",
-        targetId: saved.id,
-        metadata: {
-          organizationId: orgId,
-          ...parsed.data,
         },
-      },
+      });
+
+      return config;
     });
 
     res.json({ config: saved });
@@ -146,8 +171,8 @@ router.put("/config", async (req, res) => {
 
 // POST /api/intelligence/score-preview
 const scorePreviewSchema = z.object({
-  candidateId: z.string().min(1),
-  jobId: z.string().min(1),
+  candidateId: z.string().min(1).max(120),
+  jobId: z.string().min(1).max(120),
 });
 
 router.post("/score-preview", async (req, res) => {
@@ -209,6 +234,7 @@ router.post("/score-preview", async (req, res) => {
           cultureScore: true,
           recommendation: true,
         },
+        take: 200,
       }),
       getOrgHistoryCount(job.organizationId),
     ]);
@@ -237,8 +263,14 @@ router.get("/rank-candidates/:jobId", async (req, res) => {
   try {
     const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
     const orgId = resolveOrgId(req);
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+    const rawPage = req.query.page !== undefined && req.query.page !== "" ? Number(req.query.page) : 1;
+    const rawLimit = req.query.limit !== undefined && req.query.limit !== "" ? Number(req.query.limit) : 20;
+    if (!Number.isFinite(rawPage) || rawPage < 1 || !Number.isFinite(rawLimit) || rawLimit < 1) {
+      res.status(400).json({ error: "page and limit must be positive numbers" });
+      return;
+    }
+    const page = Math.floor(rawPage);
+    const limit = Math.min(50, Math.floor(rawLimit));
 
     const job = await prisma.job.findFirst({
       where: {
@@ -258,6 +290,16 @@ router.get("/rank-candidates/:jobId", async (req, res) => {
       const settings = await getEffectiveAISettings(job.organizationId);
       const jobText = `${job.title} ${job.skills.join(" ")} ${job.description}`.trim();
       jobEmbedding = await embedText(jobText, settings);
+      if (jobEmbedding.length > 0) {
+        void prisma.job
+          .update({
+            where: { id: job.id },
+            data: { jobEmbedding },
+          })
+          .catch((persistErr) => {
+            console.warn("[intelligence] Failed to persist jobEmbedding:", persistErr);
+          });
+      }
     }
     const jobWithVec = { ...job, jobEmbedding };
 
@@ -266,6 +308,7 @@ router.get("/rank-candidates/:jobId", async (req, res) => {
       getOrgHistoryCount(job.organizationId),
       prisma.application.findMany({
         where: { jobId: job.id },
+        orderBy: { createdAt: "desc" },
         // Ranking loads resumes and embeddings per candidate in memory.
         // Unbounded, one popular job is enough to exhaust the process.
         take: 500,
@@ -341,15 +384,15 @@ router.get("/rank-candidates/:jobId", async (req, res) => {
 router.get("/predictions", async (req, res) => {
   try {
     const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
-    const orgId = resolveOrgId(req);
+    const orgId = resolveRequestedOrgId(req);
 
     const [config, orgHistoryCount, applications] = await Promise.all([
-      getOrgConfig(isSuperAdmin ? null : orgId),
-      getOrgHistoryCount(isSuperAdmin ? null : orgId),
+      getOrgConfig(orgId),
+      getOrgHistoryCount(orgId),
       prisma.application.findMany({
         where: {
           stage: { notIn: ["Rejected", "Withdrawn", "Hired", "Joined"] },
-          ...(isSuperAdmin ? {} : orgId ? { job: { organizationId: orgId } } : { id: "__none__" }),
+          ...(orgId ? { job: { organizationId: orgId } } : isSuperAdmin ? {} : { id: "__none__" }),
         },
         include: {
           job: true,
@@ -436,7 +479,7 @@ router.get("/predictions", async (req, res) => {
 
 // POST /api/intelligence/rag-ask
 const ragAskSchema = z.object({
-  query: z.string().trim().min(2, "Query must be at least 2 characters"),
+  query: z.string().trim().min(2, "Query must be at least 2 characters").max(2000),
 });
 
 router.post("/rag-ask", async (req, res) => {
@@ -449,7 +492,7 @@ router.post("/rag-ask", async (req, res) => {
   try {
     const result = await ragAnswer(
       parsed.data.query,
-      resolveOrgId(req),
+      resolveRequestedOrgId(req),
       req.user!.role === "SUPER_ADMIN",
     );
     res.json(result);
@@ -463,15 +506,16 @@ router.post("/rag-ask", async (req, res) => {
 router.get("/tags", async (req, res) => {
   try {
     const isSuperAdmin = req.user!.role === "SUPER_ADMIN";
-    const orgId = resolveOrgId(req);
+    const orgId = resolveRequestedOrgId(req);
 
     const profiles = await prisma.candidateProfile.findMany({
-      where: isSuperAdmin
-        ? undefined
-        : orgId
-          ? { applications: { some: { job: { organizationId: orgId } } } }
+      where: orgId
+        ? { applications: { some: { job: { organizationId: orgId } } } }
+        : isSuperAdmin
+          ? undefined
           : { id: "__none__" },
       select: { skills: true },
+      orderBy: { updatedAt: "desc" },
       take: 1000,
     });
 

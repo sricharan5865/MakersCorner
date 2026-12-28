@@ -25,18 +25,28 @@ const updateTemplateSchema = z.object({
   subject: z.string().min(1).max(300).optional(),
   body: z.string().min(1).max(10000).optional(),
   isActive: z.boolean().optional(),
-  organizationId: z.string().optional(),
+  organizationId: z.string().max(100).optional(),
 });
 
-const sendEmailSchema = z.object({
-  candidateId: z.string().optional(),
-  toEmail: z.string().email("Valid recipient email is required"),
-  subject: z.string().max(300).optional(),
-  body: z.string().max(15000).optional(),
-  templateKey: z.string().max(100).optional(),
-  variables: z.record(z.string(), z.string()).optional(),
-  organizationId: z.string().optional(),
-});
+// S-002: toEmail is optional when candidateId is provided (candidate lookup is authoritative).
+const sendEmailSchema = z
+  .object({
+    candidateId: z.string().max(100).optional(),
+    toEmail: z.string().email("Valid recipient email is required").max(254).optional(),
+    subject: z.string().max(300).optional(),
+    body: z.string().max(15000).optional(),
+    templateKey: z.string().max(100).optional(),
+    variables: z
+      .record(z.string().max(64), z.string().max(2000))
+      .refine((obj) => Object.keys(obj).length <= 50, {
+        message: "Too many template variables (max 50)",
+      })
+      .optional(),
+    organizationId: z.string().max(100).optional(),
+  })
+  .refine((d) => Boolean(d.candidateId?.trim() || d.toEmail?.trim()), {
+    message: "Either candidateId or toEmail is required",
+  });
 
 const sendOfferEmailSchema = z.object({
   toEmail: z.string().email().optional(),
@@ -137,8 +147,8 @@ router.put(
 
     try {
       const key = String(req.params.key || "").trim();
-      if (!key) {
-        res.status(400).json({ error: "Template key is required" });
+      if (!key || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(key)) {
+        res.status(400).json({ error: "Invalid template key format" });
         return;
       }
 
@@ -151,37 +161,43 @@ router.put(
 
       await getOrgEmailTemplates(orgId);
 
-      const existing = await prisma.emailTemplate.findUnique({
-        where: { organizationId_key: { organizationId: orgId, key } },
+      const template = await prisma.$transaction(async (tx) => {
+        const existing = await tx.emailTemplate.findUnique({
+          where: { organizationId_key: { organizationId: orgId, key } },
+        });
+
+        if (!existing && (!data.subject || !data.body)) {
+          return null;
+        }
+
+        return existing
+          ? tx.emailTemplate.update({
+              where: { id: existing.id },
+              data: {
+                ...(data.name !== undefined ? { name: data.name } : {}),
+                ...(data.subject !== undefined ? { subject: data.subject } : {}),
+                ...(data.body !== undefined ? { body: data.body } : {}),
+                ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
+              },
+            })
+          : tx.emailTemplate.create({
+              data: {
+                organizationId: orgId,
+                key,
+                name: data.name || key,
+                subject: data.subject!,
+                body: data.body!,
+                isActive: data.isActive ?? true,
+              },
+            });
       });
 
-      if (!existing && (!data.subject || !data.body)) {
+      if (!template) {
         res.status(400).json({
           error: "Subject and body are required when creating a new email template",
         });
         return;
       }
-
-      const template = existing
-        ? await prisma.emailTemplate.update({
-            where: { id: existing.id },
-            data: {
-              ...(data.name !== undefined ? { name: data.name } : {}),
-              ...(data.subject !== undefined ? { subject: data.subject } : {}),
-              ...(data.body !== undefined ? { body: data.body } : {}),
-              ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
-            },
-          })
-        : await prisma.emailTemplate.create({
-            data: {
-              organizationId: orgId,
-              key,
-              name: data.name || key,
-              subject: data.subject!,
-              body: data.body!,
-              isActive: data.isActive ?? true,
-            },
-          });
 
       res.status(200).json({ template });
     } catch (err) {
@@ -226,7 +242,7 @@ router.post(
       // Resolve the real recipient. A candidateId is authoritative, so a
       // caller cannot pair someone else's profile with an arbitrary address.
       let candidateName: string | undefined;
-      let toEmail = data.toEmail.trim();
+      let toEmail = data.toEmail?.trim() || "";
 
       if (data.candidateId) {
         const candidate = await prisma.candidateProfile.findUnique({
@@ -254,6 +270,75 @@ router.post(
         return;
       }
 
+      // S-003: Only treat as transactional when backed by a stored system template
+      // key in the allowlist AND the caller has not overridden subject/body content.
+      const TRANSACTIONAL_KEYS = new Set([
+        "offer",
+        "interview",
+        "interview_scheduled",
+        "interview_rescheduled",
+        "interview_cancelled",
+        "assessment",
+        "document_request",
+        "application_confirmation",
+        "application_received",
+        "applicationreceived",
+        "status_update",
+        "reject",
+        "rejection",
+      ]);
+      const normalizedTemplateKey = data.templateKey?.trim().toLowerCase() || "";
+      const hasContentOverride = Boolean(data.subject?.trim() || data.body?.trim());
+      let isTransactional = false;
+      if (normalizedTemplateKey && TRANSACTIONAL_KEYS.has(normalizedTemplateKey) && !hasContentOverride) {
+        const storedTemplate = await prisma.emailTemplate.findFirst({
+          where: {
+            organizationId: orgId,
+            key: { equals: normalizedTemplateKey, mode: "insensitive" },
+          },
+          select: { id: true },
+        });
+        isTransactional = Boolean(storedTemplate);
+      }
+      if (!isTransactional) {
+        const unsubscribed = await prisma.outreachRecipient.findFirst({
+          where: {
+            status: "UNSUBSCRIBED",
+            campaign: { organizationId: orgId },
+            OR: [
+              ...(data.candidateId ? [{ candidateId: data.candidateId }] : []),
+              { candidateEmail: { equals: toEmail, mode: "insensitive" } },
+            ],
+          },
+          select: { id: true },
+        });
+        if (unsubscribed) {
+          res.status(403).json({
+            ok: false,
+            error: "Recipient has unsubscribed from non-transactional emails from your organization",
+          });
+          return;
+        }
+        const candProfile = await prisma.candidateProfile.findFirst({
+          where: data.candidateId
+            ? { id: data.candidateId }
+            : { user: { email: { equals: toEmail, mode: "insensitive" } } },
+          select: { privacyJson: true },
+        });
+        if (candProfile?.privacyJson && typeof candProfile.privacyJson === "object") {
+          const prefs = candProfile.privacyJson as {
+            dpdpConsents?: { allowEmailOutreach?: boolean };
+          };
+          if (prefs.dpdpConsents?.allowEmailOutreach === false) {
+            res.status(403).json({
+              ok: false,
+              error: "Candidate has opted out of email outreach in their privacy settings",
+            });
+            return;
+          }
+        }
+      }
+
       const result = data.templateKey
         ? await sendTemplatedEmail({
             organizationId: orgId,
@@ -263,9 +348,9 @@ router.post(
             subjectOverride: data.subject,
             bodyOverride: data.body,
             variables: {
+              ...data.variables,
               candidateName,
               companyName: org?.name,
-              ...data.variables,
             },
           })
         : await sendDirectEmail({
@@ -330,6 +415,14 @@ router.post(
         return;
       }
 
+      // S-001: Only allow emailing offers that are in "Offer Released" status.
+      if (offer.status !== "Offer Released") {
+        res.status(409).json({
+          error: `Offer letter can only be emailed when status is "Offer Released" (current status: ${offer.status})`,
+        });
+        return;
+      }
+
       const candidateEmail = offer.candidate?.user?.email?.trim() || "";
       const requestedTo = parsed.data.toEmail?.trim().toLowerCase() || "";
       if (requestedTo && requestedTo !== candidateEmail.toLowerCase()) {
@@ -369,7 +462,11 @@ router.post(
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         });
       } catch (docErr) {
-        console.warn("[email/send-offer] Offer DOCX generation skipped:", docErr);
+        console.error("[email/send-offer] Offer DOCX generation failed:", docErr);
+        res.status(500).json({
+          error: "Could not generate offer letter DOCX attachment. Email was not sent.",
+        });
+        return;
       }
 
       const result = await sendTemplatedEmail({
@@ -419,10 +516,22 @@ router.get(
         200,
         Math.max(1, Number.parseInt(String(req.query.limit ?? "50"), 10) || 50),
       );
-      const statusFilter =
+      const rawStatusFilter =
         typeof req.query.status === "string" && req.query.status.trim()
           ? req.query.status.trim().toUpperCase()
           : undefined;
+      const ALLOWED_EMAIL_LOG_STATUSES = new Set([
+        "SENT",
+        "FAILED",
+        "QUEUED",
+        "SKIPPED",
+        "SIMULATED",
+      ]);
+      if (rawStatusFilter && !ALLOWED_EMAIL_LOG_STATUSES.has(rawStatusFilter)) {
+        res.status(400).json({ error: "Invalid email log status filter" });
+        return;
+      }
+      const statusFilter = rawStatusFilter;
 
       const logs = await prisma.emailLog.findMany({
         where: {

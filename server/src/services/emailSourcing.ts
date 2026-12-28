@@ -5,6 +5,7 @@ import path from "node:path";
 import { ImapFlow } from "imapflow";
 import { simpleParser, type Attachment } from "mailparser";
 import prisma from "../lib/prisma";
+import { assertSafeHostnameResolved } from "../lib/urlSafety";
 import {
   callAIProvider,
   getEffectiveAISettings,
@@ -16,6 +17,114 @@ import { indexCandidateResume } from "./ragSearch";
 import { extractTextFromFile } from "./resumeParser";
 
 const RESUME_EXTENSIONS = new Set([".pdf", ".doc", ".docx", ".txt", ".rtf", ".md"]);
+
+function normalizeMessageIdToken(value: string): string {
+  return value.trim().replace(/^<+|>+$/g, "").trim().toLowerCase();
+}
+
+export function extractReferenceIds(headers: {
+  inReplyTo?: string | string[] | null;
+  references?: string | string[] | null;
+}): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const pushFrom = (raw?: string | string[] | null) => {
+    if (!raw) return;
+    const parts = Array.isArray(raw) ? raw : [raw];
+    for (const part of parts) {
+      const tokens = String(part).match(/<[^>]+>|[^\s,]+/g) ?? [];
+      for (const token of tokens) {
+        const norm = normalizeMessageIdToken(token);
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          ordered.push(norm);
+        }
+      }
+    }
+  };
+  // Prioritize direct In-Reply-To header ahead of the broader References chain.
+  pushFrom(headers.inReplyTo);
+  pushFrom(headers.references);
+  return ordered;
+}
+
+export function normalizeSubjectForThreading(subject: string): string {
+  return subject
+    .replace(/^\s*((re|fwd|fw)\s*:\s*)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Matches an inbound email reply to an existing thread by In-Reply-To / References
+ * message headers first, falling back to normalized subject only when no header matches.
+ */
+export function matchInboundEmailThread<
+  T extends {
+    messageId: string;
+    subject: string;
+    candidateId?: string | null;
+    fromEmail?: string | null;
+  },
+>(
+  inbound: {
+    inReplyTo?: string | string[] | null;
+    references?: string | string[] | null;
+    subject: string;
+    fromEmail?: string | null;
+  },
+  existingMessages: T[],
+): { matched: T | null; matchedBy: "header" | "subject" | "none" } {
+  const refIds = extractReferenceIds({
+    inReplyTo: inbound.inReplyTo,
+    references: inbound.references,
+  });
+
+  if (refIds.length > 0) {
+    const byMsgId = new Map<string, T>();
+    for (const msg of existingMessages) {
+      const norm = normalizeMessageIdToken(msg.messageId);
+      if (norm && !byMsgId.has(norm)) {
+        byMsgId.set(norm, msg);
+      }
+    }
+    for (const refId of refIds) {
+      const hit = byMsgId.get(refId);
+      if (hit) {
+        return { matched: hit, matchedBy: "header" };
+      }
+    }
+  }
+
+  const normalizedSubject = normalizeSubjectForThreading(inbound.subject);
+  if (!normalizedSubject) {
+    return { matched: null, matchedBy: "none" };
+  }
+
+  const subjectMatches = existingMessages.filter(
+    (msg) => normalizeSubjectForThreading(msg.subject) === normalizedSubject,
+  );
+  if (subjectMatches.length === 0) {
+    return { matched: null, matchedBy: "none" };
+  }
+
+  const sender = inbound.fromEmail?.trim().toLowerCase() || "";
+  if (sender) {
+    const sameSender = subjectMatches.find(
+      (msg) => (msg.fromEmail || "").trim().toLowerCase() === sender,
+    );
+    if (sameSender) {
+      return { matched: sameSender, matchedBy: "subject" };
+    }
+    // Avoid falsely merging two different senders who happen to share an identical subject.
+    return { matched: null, matchedBy: "none" };
+  }
+
+  return subjectMatches.length === 1
+    ? { matched: subjectMatches[0], matchedBy: "subject" }
+    : { matched: null, matchedBy: "none" };
+}
 
 function isResumeAttachment(att: Attachment): boolean {
   const name = (att.filename || "").toLowerCase();
@@ -50,7 +159,9 @@ async function processResumeAttachment(params: {
     await fs.promises.writeFile(tmpPath, attachment.content);
     extractedText = await extractTextFromFile(tmpPath, fileName);
   } finally {
-    await fs.promises.unlink(tmpPath).catch(() => undefined);
+    await fs.promises.unlink(tmpPath).catch((err) => {
+      console.warn("[emailSourcing] Failed to remove temp attachment:", err instanceof Error ? err.message : err);
+    });
   }
 
   const cleanText = extractedText.trim();
@@ -125,7 +236,9 @@ async function processResumeAttachment(params: {
     skills: parsedResume.skills,
     headline: parsedResume.headline,
     organizationId,
-  }).catch(() => undefined);
+  }).catch((err) => {
+    console.warn("[emailSourcing] Failed to index sourced resume:", err instanceof Error ? err.message : err);
+  });
 
   return { candidateId: profile.id, fileName, isExistingCandidate: false };
 }
@@ -136,11 +249,11 @@ export async function categorizeEmail(
   organizationId?: string | null,
 ): Promise<"Candidate Application" | "Interview Follow-up" | "Other"> {
   const combined = `${subject} ${bodyText}`.toLowerCase();
-  if (/resume|cv|applying|application|job|position|role|candidate/.test(combined)) {
-    return "Candidate Application";
-  }
-  if (/interview|schedule|slot|reschedule|availability|offer/.test(combined)) {
+  if (/\b(interview|schedule|slot|reschedule|availability|offer)\b/.test(combined)) {
     return "Interview Follow-up";
+  }
+  if (/\b(resume|cv|applying|application|job|position|role|candidate)\b/.test(combined)) {
+    return "Candidate Application";
   }
 
   const settings = await getEffectiveAISettings(organizationId);
@@ -180,12 +293,32 @@ async function runImapSync(
     };
   }
 
+  let safeHost: string;
+  try {
+    safeHost = await assertSafeHostnameResolved(settings.imapHost, "IMAP host");
+  } catch (err) {
+    return {
+      syncedCount: 0,
+      skippedCount: 0,
+      processedCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      error: err instanceof Error ? err.message : "IMAP host failed safety validation.",
+    };
+  }
+
   const client = new ImapFlow({
-    host: settings.imapHost,
+    host: safeHost,
     port: settings.imapPort || 993,
     secure: settings.imapPort === 993,
     auth: { user: settings.imapUser, pass: settings.imapPass },
+    connectionTimeout: 15_000,
+    greetingTimeout: 15_000,
+    socketTimeout: 30_000,
     logger: false,
+  });
+  client.on("error", (err) => {
+    console.error("[emailSourcing] IMAP client error:", err);
   });
 
   let syncedCount = 0;
@@ -202,6 +335,15 @@ async function runImapSync(
       const recent = Array.isArray(uids) ? uids.slice(-15) : [];
       for (const uid of recent) {
         try {
+          const meta = await client.fetchOne(uid, { size: true }, { uid: true });
+          const MAX_IMAP_MSG_BYTES = 10 * 1024 * 1024;
+          if (!meta || typeof meta === "boolean" || (typeof meta.size === "number" && meta.size > MAX_IMAP_MSG_BYTES)) {
+            skippedCount += 1;
+            await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true }).catch((err) => {
+              console.warn("[emailSourcing] Failed to mark email as seen:", err instanceof Error ? err.message : err);
+            });
+            continue;
+          }
           const msg = await client.fetchOne(uid, { source: true }, { uid: true });
           if (!msg || typeof msg === "boolean" || !msg.source) continue;
           const parsed = await simpleParser(msg.source);
@@ -210,7 +352,12 @@ async function runImapSync(
           const fromEmail = parsed.from?.value?.[0]?.address || "unknown@sender";
           const fromName = parsed.from?.value?.[0]?.name || "";
 
-          const exists = await prisma.sourcedEmail.findUnique({ where: { messageId } });
+          const exists = await prisma.sourcedEmail.findFirst({
+            where: {
+              messageId,
+              organizationId: organizationId ?? null,
+            },
+          });
           if (exists) {
             skippedCount += 1;
             duplicateCount += 1;
@@ -226,6 +373,9 @@ async function runImapSync(
                 },
               });
             }
+            await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true }).catch((err) => {
+              console.warn("[emailSourcing] Failed to mark email as seen:", err instanceof Error ? err.message : err);
+            });
             continue;
           }
 
@@ -268,17 +418,48 @@ async function runImapSync(
             processedCount += 1;
           }
 
+          const bodySnippet = bodyText.replace(/\r\n/g, "\n").trim().slice(0, 2000);
+          if (!candidateId) {
+            const recentThreads = await prisma.sourcedEmail.findMany({
+              where: { organizationId: organizationId ?? null },
+              orderBy: { receivedAt: "desc" },
+              take: 200,
+              select: {
+                messageId: true,
+                subject: true,
+                candidateId: true,
+                fromEmail: true,
+              },
+            });
+            const threadMatch = matchInboundEmailThread(
+              {
+                inReplyTo: parsed.inReplyTo,
+                references: parsed.references,
+                subject,
+                fromEmail,
+              },
+              recentThreads,
+            );
+            if (threadMatch.matched?.candidateId) {
+              candidateId = threadMatch.matched.candidateId;
+              logMessage = `${logMessage} (threaded via ${threadMatch.matchedBy})`;
+            }
+          }
           await prisma.sourcedEmail.create({
             data: {
               organizationId: organizationId ?? null,
               messageId,
               fromEmail,
               subject: subject.slice(0, 240),
+              bodySnippet,
               category,
               candidateId,
               receivedAt: parsed.date || new Date(),
             },
           });
+          await client.messageFlagsAdd(uid, ["\\Seen"], { uid: true }).catch((err) => {
+              console.warn("[emailSourcing] Failed to mark email as seen:", err instanceof Error ? err.message : err);
+            });
 
           if (options.logIngestion) {
             await prisma.ingestionLog.create({
@@ -310,14 +491,15 @@ async function runImapSync(
                       : "Failed to process IMAP message",
                 },
               })
-              .catch(() => undefined);
+              .catch((logErr) => {
+                console.warn("[emailSourcing] Failed to record IMAP failure log:", logErr instanceof Error ? logErr.message : logErr);
+              });
           }
         }
       }
     } finally {
       lock.release();
     }
-    await client.logout();
     return {
       syncedCount,
       skippedCount,
@@ -337,7 +519,9 @@ async function runImapSync(
             message: errorMessage.slice(0, 500),
           },
         })
-        .catch(() => undefined);
+        .catch((logErr) => {
+          console.warn("[emailSourcing] Failed to record IMAP connection failure log:", logErr instanceof Error ? logErr.message : logErr);
+        });
     }
     return {
       syncedCount,
@@ -347,6 +531,10 @@ async function runImapSync(
       failedCount: failedCount + 1,
       error: errorMessage,
     };
+  } finally {
+    await client.logout().catch((err) => {
+      console.warn("[emailSourcing] IMAP logout failed:", err instanceof Error ? err.message : err);
+    });
   }
 }
 

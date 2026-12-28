@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { getToken } from "../lib/authToken"
 import {
   Brain,
@@ -107,11 +107,11 @@ function parseScoreBreakdown(
     jobSkills.filter((skill) => !lowerCand.has(skill.toLowerCase()))
 
   return {
-    skills: parsed.skills ?? parsed.skillScore ?? fallbackScore,
-    semantic: parsed.semantic ?? parsed.semanticScore ?? Math.max(0, fallbackScore - 4),
-    experience: parsed.experience ?? parsed.experienceScore ?? Math.max(0, fallbackScore - 6),
-    location: parsed.location ?? parsed.locationScore ?? 78,
-    salary: parsed.salary ?? parsed.salaryScore ?? 74,
+    skills: parsed.skills ?? parsed.skillScore,
+    semantic: parsed.semantic ?? parsed.semanticScore,
+    experience: parsed.experience ?? parsed.experienceScore,
+    location: parsed.location ?? parsed.locationScore,
+    salary: parsed.salary ?? parsed.salaryScore,
     matchedSkills: computedMatched,
     missingSkills: computedMissing,
     confidence:
@@ -158,17 +158,25 @@ export function EmployerComparePage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [xaiModalCandidate, setXaiModalCandidate] = useState<CompareRow | null>(null)
   const [notice, setNotice] = useState("")
+  const abortRef = useRef<AbortController | null>(null)
 
   const fetchComparisonData = async () => {
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const { signal } = controller
+
     const token = getToken()
     setLoading(true)
     setError("")
     try {
       const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
       const [jobsRes, appsRes] = await Promise.all([
-        fetch("/api/jobs", { credentials: "include", headers }),
-        fetch("/api/applications?limit=100", { credentials: "include", headers }),
+        fetch("/api/jobs", { credentials: "include", headers, signal }),
+        fetch("/api/applications?limit=100", { credentials: "include", headers, signal }),
       ])
+
+      if (signal.aborted) return
 
       if (!jobsRes.ok || !appsRes.ok) {
         throw new Error(
@@ -178,6 +186,7 @@ export function EmployerComparePage() {
 
       const jobsJson = (await jobsRes.json()) as { jobs?: ApiJob[] }
       const appsJson = (await appsRes.json()) as { applications?: ApiApplication[] }
+      if (signal.aborted) return
 
       const loadedJobs = jobsJson.jobs ?? []
       setJobs(loadedJobs)
@@ -230,14 +239,21 @@ export function EmployerComparePage() {
         return mappedApps.slice(0, Math.min(3, mappedApps.length)).map((a) => a.applicationId)
       })
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return
+      if (signal.aborted) return
       setError(err instanceof Error ? err.message : "Failed to load candidates")
     } finally {
-      setLoading(false)
+      if (!signal.aborted) {
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => {
     void fetchComparisonData()
+    return () => {
+      abortRef.current?.abort()
+    }
   }, [])
 
   const filteredApplications = useMemo(() => {
@@ -274,17 +290,17 @@ export function EmployerComparePage() {
   }, [selectedCandidates])
 
   const toggleCandidate = (applicationId: string) => {
+    if (selectedIds.includes(applicationId)) {
+      setNotice("")
+      setSelectedIds((prev) => prev.filter((id) => id !== applicationId))
+      return
+    }
+    if (selectedIds.length >= 4) {
+      setNotice("You can compare up to 4 candidates side-by-side at once.")
+      return
+    }
     setNotice("")
-    setSelectedIds((prev) => {
-      if (prev.includes(applicationId)) {
-        return prev.filter((id) => id !== applicationId)
-      }
-      if (prev.length >= 4) {
-        setNotice("You can compare up to 4 candidates side-by-side at once.")
-        return prev
-      }
-      return [...prev, applicationId]
-    })
+    setSelectedIds((prev) => (prev.includes(applicationId) || prev.length >= 4 ? prev : [...prev, applicationId]))
   }
 
   const bestScore = (getter: (c: CompareRow) => number): number => {
@@ -336,6 +352,7 @@ export function EmployerComparePage() {
           <span>{notice}</span>
           <button
             type="button"
+            aria-label="Dismiss notice"
             onClick={() => setNotice("")}
             className="text-amber-700 hover:text-amber-900 cursor-pointer"
           >
@@ -514,31 +531,41 @@ export function EmployerComparePage() {
 
                 {/* 5 Sub-scores */}
                 {subScoreRows.map((sub) => {
-                  const topVal = bestScore((c) => c.scoreBreakdown[sub.key] ?? 0)
+                  const numericVals = selectedCandidates
+                    .map((c) => c.scoreBreakdown[sub.key])
+                    .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+                  const topVal = numericVals.length > 0 ? Math.max(...numericVals) : -1
                   return (
                     <tr key={sub.key}>
                       <td className="p-4 font-semibold text-gray-700">{sub.label}</td>
                       {selectedCandidates.map((cand) => {
-                        const val = cand.scoreBreakdown[sub.key] ?? 0
-                        const isBest = val === topVal && topVal > 0
+                        const rawVal = cand.scoreBreakdown[sub.key]
+                        const hasVal = typeof rawVal === "number" && Number.isFinite(rawVal)
+                        const isBest = hasVal && rawVal === topVal && topVal > 0
                         return (
                           <td
                             key={cand.applicationId}
                             className="p-4 border-l border-gray-200 space-y-1.5"
                           >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className={`font-bold tabular-nums ${
-                                  isBest ? "text-blue-700" : "text-gray-800"
-                                }`}
-                              >
-                                {val}%
-                              </span>
-                            </div>
-                            <Progress
-                              value={val}
-                              tone={val >= 75 ? "green" : val >= 50 ? "blue" : "purple"}
-                            />
+                            {hasVal ? (
+                              <>
+                                <div className="flex items-center justify-between">
+                                  <span
+                                    className={`font-bold tabular-nums ${
+                                      isBest ? "text-blue-700" : "text-gray-800"
+                                    }`}
+                                  >
+                                    {rawVal}%
+                                  </span>
+                                </div>
+                                <Progress
+                                  value={rawVal}
+                                  tone={rawVal >= 75 ? "green" : rawVal >= 50 ? "blue" : "purple"}
+                                />
+                              </>
+                            ) : (
+                              <span className="text-gray-400 font-semibold">—</span>
+                            )}
                           </td>
                         )
                       })}

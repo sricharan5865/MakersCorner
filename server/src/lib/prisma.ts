@@ -39,8 +39,15 @@ export async function getReadReplicaStatus(): Promise<{
   error?: string;
 }> {
   const start = Date.now();
+  let timer: NodeJS.Timeout | null = null;
   try {
-    await prismaRead.$queryRaw`SELECT 1`;
+    await Promise.race([
+      prismaRead.$queryRaw`SELECT 1`,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Read replica health probe timed out")), 3000);
+        timer.unref?.();
+      }),
+    ]);
     return {
       configured: isReadReplicaConfigured,
       healthy: true,
@@ -55,6 +62,8 @@ export async function getReadReplicaStatus(): Promise<{
       mode: isReadReplicaConfigured ? "dedicated-replica" : "primary-fallback",
       error: err instanceof Error ? err.message : String(err),
     };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

@@ -1,7 +1,9 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react"
@@ -10,12 +12,10 @@ import {
   ArrowRight,
   Bell,
   BriefcaseBusiness,
-  Check,
   CheckCheck,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Command,
   Compass,
   CornerDownLeft,
   Home,
@@ -41,9 +41,7 @@ import {
   Input,
 } from "../ui"
 import { adminNav, candidateNav, employerNav } from "./nav"
-import { useAppState } from "../../context/AppStateContext"
 import { useAuth } from "../../context/AuthContext"
-import { matchesSearchQuery } from "../../lib/searchTerms"
 
 export type NavItem = {
   label: string
@@ -57,39 +55,26 @@ export type NavItem = {
 
 type NavLayout = "topnav" | "dock" | "sidebar"
 
-const layoutOptions: {
-  id: NavLayout
-  label: string
-  inspiration: string
-  description: string
-}[] = [
-  {
-    id: "topnav",
-    label: "Top navigation",
-    inspiration: "Apple.com · Stripe",
-    description: "Mega-menus plus section tabs. Full-width content.",
-  },
-  {
-    id: "dock",
-    label: "Floating dock",
-    inspiration: "macOS Dock · visionOS",
-    description: "App-icon dock with magnification. Distraction-free.",
-  },
-  {
-    id: "sidebar",
-    label: "Sidebar",
-    inspiration: "Linear · Notion",
-    description: "Persistent grouped sidebar with collapsible rail.",
-  },
-]
-
 const LAYOUT_KEY = "tn-nav-layout"
+const SIDEBAR_COLLAPSED_KEY = "tn-sidebar-collapsed"
+const readCollapsed = (): boolean => {
+  if (typeof localStorage === "undefined") return false
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
+  } catch {
+    return false
+  }
+}
 const readLayout = (): NavLayout => {
   if (typeof localStorage === "undefined") return "topnav"
-  const stored = localStorage.getItem(LAYOUT_KEY)
-  return stored === "dock" || stored === "sidebar" || stored === "topnav"
-    ? stored
-    : "topnav"
+  try {
+    const stored = localStorage.getItem(LAYOUT_KEY)
+    return stored === "dock" || stored === "sidebar" || stored === "topnav"
+      ? stored
+      : "topnav"
+  } catch {
+    return "topnav"
+  }
 }
 
 type ShellNotification = {
@@ -99,6 +84,15 @@ type ShellNotification = {
   time: string
   to: string
   createdAt?: string
+  isPersisted?: boolean
+}
+
+type QuickSuggestion = {
+  id: string
+  title: string
+  subtitle: string
+  type: "job" | "candidate"
+  href: string
 }
 
 const nextStepGuide: Record<
@@ -207,6 +201,30 @@ const readInitialDark = (): boolean => {
     : false
 }
 
+const FETCH_TIMEOUT_MS = 15_000
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController()
+  const externalSignal = init.signal
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal?.aborted) {
+    controller.abort()
+  } else {
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true })
+  }
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    window.clearTimeout(timeoutId)
+    externalSignal?.removeEventListener("abort", onExternalAbort)
+  }
+}
+
 export function AppShell({
   portal,
   nav,
@@ -218,9 +236,10 @@ export function AppShell({
 }) {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [switchOpen, setSwitchOpen] = useState(false)
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState<boolean>(readCollapsed)
   const [commandOpen, setCommandOpen] = useState(false)
   const [commandQuery, setCommandQuery] = useState("")
+  const [quickSuggestions, setQuickSuggestions] = useState<QuickSuggestion[]>([])
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [notifOpen, setNotifOpen] = useState(false)
   const { user, token, logout } = useAuth()
@@ -233,24 +252,44 @@ export function AppShell({
   }, [])
   const [notifLoading, setNotifLoading] = useState(false)
   const readNotifKey = `tn-notif-read-${user?.id || "anon"}`
-  const [readIds, setReadIds] = useState<string[]>(() => {
+  const readReadIdsForKey = (key: string): string[] => {
     try {
-      const raw = localStorage.getItem(readNotifKey)
+      const raw = localStorage.getItem(key)
       const parsed = raw ? JSON.parse(raw) : []
       return Array.isArray(parsed) ? parsed : []
     } catch {
       return []
     }
-  })
+  }
+  const [readIdsState, setReadIdsState] = useState<{ key: string; ids: string[] }>(() => ({
+    key: readNotifKey,
+    ids: readReadIdsForKey(readNotifKey),
+  }))
+  const readIds = readIdsState.key === readNotifKey ? readIdsState.ids : readReadIdsForKey(readNotifKey)
+  const setReadIds = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      setReadIdsState((prev) => {
+        const base = prev.key === readNotifKey ? prev.ids : readReadIdsForKey(readNotifKey)
+        const next = typeof updater === "function" ? updater(base) : updater
+        try {
+          localStorage.setItem(readNotifKey, JSON.stringify(next))
+        } catch { /* ignore */ }
+        return { key: readNotifKey, ids: next }
+      })
+    },
+    [readNotifKey],
+  )
   const [tourMinimized, setTourMinimized] = useState(true)
-  const [layout, setLayout] = useState<NavLayout>(readLayout)
+  const [layout] = useState<NavLayout>(readLayout)
   const [layoutOpen, setLayoutOpen] = useState(false)
   const [openGroup, setOpenGroup] = useState<string | null>(null)
   const [dark, setDark] = useState<boolean>(readInitialDark)
+  const switchRef = useRef<HTMLDivElement | null>(null)
+  const layoutRef = useRef<HTMLDivElement | null>(null)
+  const notifRef = useRef<HTMLDivElement | null>(null)
 
   const location = useLocation()
   const navigate = useNavigate()
-  const { candidatesList, jobsList } = useAppState()
   const displayName = user?.fullName || "Authenticated User"
   const displayRole = user?.role || portal
   const workspaceLabel = user?.organizationName || (portal === "Platform Admin" ? "MakersCorner HQ" : displayName)
@@ -273,10 +312,8 @@ export function AppShell({
         : "admin"
 
   useEffect(() => {
-    try {
-      localStorage.setItem(readNotifKey, JSON.stringify(readIds))
-    } catch { /* ignore */ }
-  }, [readIds, readNotifKey])
+    setReadIdsState({ key: readNotifKey, ids: readReadIdsForKey(readNotifKey) })
+  }, [readNotifKey])
 
   useEffect(() => {
     if (!user || (token && token.startsWith("demo-local-"))) {
@@ -284,11 +321,13 @@ export function AppShell({
       return
     }
     let active = true
+    const controller = new AbortController()
     setNotifLoading(true)
     void (async () => {
       try {
-        const res = await fetch("/api/notifications", {
+        const res = await fetchWithTimeout("/api/notifications", {
           credentials: "include",
+          signal: controller.signal,
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
         if (!res.ok) return
@@ -296,14 +335,17 @@ export function AppShell({
         if (active && Array.isArray(data.notifications)) {
           setNotifItems(data.notifications)
         }
-      } catch {
-        /* offline: keep the last known feed */
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          console.warn("Failed to refresh notifications:", err)
+        }
       } finally {
         if (active) setNotifLoading(false)
       }
     })()
     return () => {
       active = false
+      controller.abort()
     }
   }, [user, token, location.pathname, feedRevision])
 
@@ -317,6 +359,71 @@ export function AppShell({
       localStorage.setItem(THEME_KEY, dark ? "dark" : "light")
     } catch { /* ignore */ }
   }, [dark])
+
+  useEffect(() => {
+    if (commandOpen) {
+      setCommandQuery("")
+      setSelectedIndex(0)
+    } else {
+      setQuickSuggestions([])
+    }
+  }, [commandOpen])
+
+  useEffect(() => {
+    if (!commandOpen || !user || (token && token.startsWith("demo-local-"))) {
+      setQuickSuggestions([])
+      return
+    }
+    const controller = new AbortController()
+    const trimmed = commandQuery.trim()
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const params = new URLSearchParams({ limit: "8" })
+          if (trimmed) params.set("q", trimmed)
+          const res = await fetchWithTimeout(
+            `/api/search-ops/quick-suggest?${params.toString()}`,
+            {
+              credentials: "include",
+              signal: controller.signal,
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+            },
+          )
+          if (!res.ok) return
+          const data = (await res.json()) as { suggestions?: QuickSuggestion[] }
+          if (!controller.signal.aborted && Array.isArray(data.suggestions)) {
+            setQuickSuggestions(data.suggestions)
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            console.warn("Failed to load command palette suggestions:", err)
+          }
+        }
+      })()
+    }, trimmed ? 180 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [commandOpen, commandQuery, user, token])
+
+  useEffect(() => {
+    if (!switchOpen && !layoutOpen && !notifOpen) return
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (switchOpen && switchRef.current && !switchRef.current.contains(target)) {
+        setSwitchOpen(false)
+      }
+      if (layoutOpen && layoutRef.current && !layoutRef.current.contains(target)) {
+        setLayoutOpen(false)
+      }
+      if (notifOpen && notifRef.current && !notifRef.current.contains(target)) {
+        setNotifOpen(false)
+      }
+    }
+    document.addEventListener("mousedown", onMouseDown)
+    return () => document.removeEventListener("mousedown", onMouseDown)
+  }, [switchOpen, layoutOpen, notifOpen])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -374,11 +481,23 @@ export function AppShell({
     )
   }, [nav, location.pathname, portalSlug])
 
+  const isSuperAdmin = user?.role === "SUPER_ADMIN"
+  const isCandidateRole = user?.role === "CANDIDATE"
+  const isEmployerRole = !isCandidateRole && Boolean(user?.role)
+  const allowedPortals = useMemo(
+    () =>
+      isSuperAdmin
+        ? ["Candidate", "Employer", "Enterprise", "Platform Admin"]
+        : isCandidateRole
+          ? ["Candidate"]
+          : ["Employer", "Enterprise"],
+    [isSuperAdmin, isCandidateRole],
+  )
+
   const commandItems = useMemo(() => {
     const q = commandQuery.trim().toLowerCase()
-    const isSuperAdmin = user?.role === "SUPER_ADMIN"
-    const isCandidate = user?.role === "CANDIDATE"
-    const isEmployer = !isCandidate && Boolean(user?.role)
+    const isCandidate = isCandidateRole
+    const isEmployer = isEmployerRole
 
     const allScreens = [
       ...(isCandidate || isSuperAdmin ? candidateNav : []).map((item) => ({
@@ -405,25 +524,6 @@ export function AppShell({
         badge: item.badge || "Admin",
         to: item.to,
       })),
-      ...(isEmployer || isSuperAdmin ? candidatesList : []).map((c) => ({
-        id: `cand-${c.id}`,
-        title: c.name,
-        subtitle: `${c.role} · ${c.city} · ${c.match}% match`,
-        category: "Candidates",
-        badge: `${c.match}% Match`,
-        to: `/employer/candidates/${c.id}`,
-      })),
-      ...jobsList.map((j) => ({
-        id: `job-${j.id}`,
-        title: j.title,
-        subtitle: `${j.department} · ${j.location} · ${j.salary}`,
-        category: "Open Roles",
-        badge: j.status,
-        skills: j.skills || [],
-        to: isCandidate
-          ? `/candidate/jobs?jobId=${encodeURIComponent(j.id)}`
-          : `/employer/jobs?jobId=${encodeURIComponent(j.id)}`,
-      })),
       {
         id: "act-home-public",
         title: "Public Home Page",
@@ -441,23 +541,20 @@ export function AppShell({
         to: "/",
       },
     ]
-    if (!q) return allScreens.slice(0, 12)
-    return allScreens
-      .filter((item) => {
-        if (item.category === "Open Roles") {
-          return matchesSearchQuery(commandQuery, [
-            item.title,
-            item.subtitle,
-            item.category,
-            ...("skills" in item && Array.isArray(item.skills) ? item.skills : []),
-          ])
-        }
-        return `${item.title} ${item.subtitle} ${item.category}`
-          .toLowerCase()
-          .includes(q)
-      })
-      .slice(0, 14)
-  }, [commandQuery, candidatesList, jobsList, user?.role])
+    const remoteItems = quickSuggestions.map((item) => ({
+      id: `${item.type}-${item.id}`,
+      title: item.title,
+      subtitle: item.subtitle,
+      category: item.type === "candidate" ? "Candidates" : "Open Roles",
+      badge: item.type === "candidate" ? "Candidate" : "Job",
+      to: item.href,
+    }))
+    if (!q) return [...allScreens.slice(0, 8), ...remoteItems].slice(0, 12)
+    const matchedLocal = allScreens.filter((item) =>
+      `${item.title} ${item.subtitle} ${item.category}`.toLowerCase().includes(q),
+    )
+    return [...matchedLocal, ...remoteItems].slice(0, 14)
+  }, [commandQuery, quickSuggestions, isCandidateRole, isEmployerRole, isSuperAdmin])
 
   const notifications = notifItems
   const unreadCount = notifications.filter(
@@ -490,6 +587,12 @@ export function AppShell({
   }, [layout])
 
   useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0")
+    } catch { /* ignore */ }
+  }, [collapsed])
+
+  useEffect(() => {
     setOpenGroup(null)
     setLayoutOpen(false)
   }, [location.pathname])
@@ -517,8 +620,16 @@ export function AppShell({
       {mobileOpen && (
         <div
           className="mobile-sidebar-backdrop"
-          aria-hidden="true"
+          role="button"
+          tabIndex={0}
+          aria-label="Close navigation menu"
           onClick={() => setMobileOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault()
+              setMobileOpen(false)
+            }
+          }}
         />
       )}
       <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
@@ -530,7 +641,12 @@ export function AppShell({
             title="Go to Home"
             aria-label="Go to Home"
           >
-            <Command size={18} />
+            <img
+              src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+              alt="MakersCorner"
+              loading="lazy"
+              decoding="async"
+            />
           </button>
           <div className="brand-title-wrap">
             <span>MakersCorner</span>
@@ -557,7 +673,7 @@ export function AppShell({
             <X size={18} />
           </Button>
         </div>
-        <div className="workspace-switcher">
+        <div className="workspace-switcher" ref={switchRef}>
           <Button variant="ghost" onClick={() => setSwitchOpen(!switchOpen)}>
             <span className="workspace-logo">
               {isAdmin ? "TN" : workspaceInitials}
@@ -571,12 +687,7 @@ export function AppShell({
           {switchOpen && (
             <div className="switch-menu" style={{ width: "290px", maxHeight: "480px", overflowY: "auto" }}>
               <div className="switch-menu-label">Workspace Portal</div>
-              {(user?.role === "SUPER_ADMIN"
-                ? ["Candidate", "Employer", "Enterprise", "Platform Admin"]
-                : user?.role === "CANDIDATE"
-                  ? ["Candidate"]
-                  : ["Employer", "Enterprise"]
-              ).map((item) => (
+              {allowedPortals.map((item) => (
                 <Button
                   key={item}
                   variant="ghost"
@@ -602,18 +713,16 @@ export function AppShell({
                 variant="ghost"
                 onClick={() => {
                   setSwitchOpen(false)
-                  navigate("/employer/onboarding")
+                  navigate(portalSlug === "candidate" ? "/candidate/onboarding" : "/employer/onboarding")
                 }}
               >
-                <BriefcaseBusiness size={14} /> Employer Onboarding
+                <BriefcaseBusiness size={14} /> {portalSlug === "candidate" ? "Candidate Onboarding" : "Employer Onboarding"}
               </Button>
               <Button
                 variant="ghost"
                 onClick={() => {
                   setSwitchOpen(false)
-                  navigate(
-                    `/${portalSlug === "admin" ? "employer" : portalSlug}/login`,
-                  )
+                  navigate("/?login=1")
                 }}
               >
                 <LogIn size={14} /> Sign-in Screen
@@ -650,19 +759,35 @@ export function AppShell({
                 <NavLink
                   key={item.to}
                   to={item.to}
-                  title={item.description || item.label}
+                  title={item.description ? `${item.label} — ${item.description}` : item.label}
+                  aria-label={item.label}
                   end={item.to.split("/").length < 3}
                   onClick={() => setMobileOpen(false)}
                   className={({ isActive }) => (isActive ? "active" : "")}
                 >
-                  <span className="nav-icon-slot">{item.icon}</span>
-                  <span className="nav-label-slot">{item.label}</span>
-                  {item.badge && (
-                    <span
-                      className={`nav-pill ${item.badgeTone ? `tone-${item.badgeTone}` : ""}`}
-                    >
-                      {item.badge}
-                    </span>
+                  {({ isActive }) => (
+                    <>
+                      <span
+                        className="nav-icon-slot"
+                        data-active={isActive ? "true" : undefined}
+                        style={
+                          isActive && collapsed
+                            ? { outline: "2px solid currentColor", outlineOffset: "3px", borderRadius: "8px" }
+                            : undefined
+                        }
+                      >
+                        {item.icon}
+                      </span>
+                      <span className="nav-label-slot">{item.label}</span>
+                      {isActive && <span className="sr-only"> (current page)</span>}
+                      {item.badge && (
+                        <span
+                          className={`nav-pill ${item.badgeTone ? `tone-${item.badgeTone}` : ""}`}
+                        >
+                          {item.badge}
+                        </span>
+                      )}
+                    </>
                   )}
                 </NavLink>
               ))}
@@ -745,7 +870,12 @@ export function AppShell({
               onClick={() => navigate(`/${portalSlug}`)}
             >
               <span className="brand-mark">
-                <Command size={16} />
+                <img
+                  src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+                  alt="MakersCorner"
+                  loading="lazy"
+                  decoding="async"
+                />
               </span>
               <span className="topnav-brand-text">
                 <strong>MakersCorner</strong>
@@ -866,16 +996,18 @@ export function AppShell({
                 ["Employer", "Employer", "/employer"],
                 ["Platform Admin", "Admin", "/admin"],
               ] as const
-            ).map(([key, label, path]) => (
-              <button
-                key={key}
-                type="button"
-                className={`seg-pill ${portal === key ? "active" : ""}`}
-                onClick={() => navigate(path)}
-              >
-                {label}
-              </button>
-            ))}
+            )
+              .filter(([key]) => allowedPortals.includes(key))
+              .map(([key, label, path]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`seg-pill ${portal === key ? "active" : ""}`}
+                  onClick={() => navigate(path)}
+                >
+                  {label}
+                </button>
+              ))}
           </div>
           )}
 
@@ -892,7 +1024,7 @@ export function AppShell({
               </Button>
             )}
 
-            <div className="layout-anchor">
+            <div className="layout-anchor" ref={layoutRef}>
               {layout === "topnav" ? (
                 <button
                   type="button"
@@ -930,16 +1062,18 @@ export function AppShell({
                         ["Enterprise", "/enterprise"],
                         ["Platform Admin", "/admin"],
                       ] as const
-                    ).map(([key, path]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        className={portal === key || (key === "Enterprise" && location.pathname.startsWith("/enterprise")) ? "active" : ""}
-                        onClick={() => navigate(path)}
-                      >
-                        {key === "Platform Admin" ? "Admin" : key}
-                      </button>
-                    ))}
+                    )
+                      .filter(([key]) => allowedPortals.includes(key))
+                      .map(([key, path]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className={portal === key || (key === "Enterprise" && location.pathname.startsWith("/enterprise")) ? "active" : ""}
+                          onClick={() => navigate(path)}
+                        >
+                          {key === "Platform Admin" ? "Admin" : key}
+                        </button>
+                      ))}
                   </div>
                   <div className="switch-menu-divider" style={{ margin: "6px 0" }} />
                   <button
@@ -968,7 +1102,7 @@ export function AppShell({
             </Button>
             )}
 
-            <div className="notif-anchor">
+            <div className="notif-anchor" ref={notifRef}>
               <Button
                 variant="ghost"
                 aria-label="Notifications"
@@ -987,12 +1121,19 @@ export function AppShell({
                     <Button
                       variant="ghost"
                       onClick={() => {
+                        const prevReadIds = readIds
                         setReadIds(notifications.map((n) => n.id))
-                        void fetch("/api/notifications/read-all", {
+                        void fetchWithTimeout("/api/notifications/read-all", {
                           method: "POST",
                           credentials: "include",
                           headers: token ? { Authorization: `Bearer ${token}` } : {},
-                        }).catch(() => undefined)
+                        })
+                          .then((res) => {
+                            if (!res.ok) setReadIds(prevReadIds)
+                          })
+                          .catch(() => {
+                            setReadIds(prevReadIds)
+                          })
                       }}
                     >
                       <CheckCheck size={14} /> Mark read
@@ -1012,13 +1153,28 @@ export function AppShell({
                           key={item.id}
                           className={`notif-item ${isUnread ? "unread" : ""}`}
                           onClick={() => {
+                            const wasRead = readIds.includes(item.id)
                             setReadIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]))
-                            if (!item.id.includes("-") || item.id.length > 15) {
-                              void fetch(`/api/notifications/${encodeURIComponent(item.id)}/read`, {
+                            const shouldPersist =
+                              typeof item.isPersisted === "boolean"
+                                ? item.isPersisted
+                                : !item.id.includes("-") || item.id.length > 15
+                            if (shouldPersist) {
+                              void fetchWithTimeout(`/api/notifications/${encodeURIComponent(item.id)}/read`, {
                                 method: "PATCH",
                                 credentials: "include",
                                 headers: token ? { Authorization: `Bearer ${token}` } : {},
-                              }).catch(() => undefined)
+                              })
+                                .then((res) => {
+                                  if (!res.ok && !wasRead) {
+                                    setReadIds((prev) => prev.filter((id) => id !== item.id))
+                                  }
+                                })
+                                .catch(() => {
+                                  if (!wasRead) {
+                                    setReadIds((prev) => prev.filter((id) => id !== item.id))
+                                  }
+                                })
                             }
                             setNotifOpen(false)
                             navigate(item.to)
@@ -1196,7 +1352,7 @@ export function AppShell({
               onClick={() => setTourMinimized(false)}
             >
               <Sparkles size={14} />
-              <span>Guided UX Tour ({currentTourIdx + 1}/6)</span>
+              <span>Guided UX Tour ({activeTourStep ? `${currentTourIdx + 1}/${signatureTourSteps.length}` : `${signatureTourSteps.length} steps`})</span>
             </button>
           ) : (
             <>
@@ -1206,7 +1362,7 @@ export function AppShell({
                 </span>
                 <div>
                   <strong>
-                    {activeTourStep ? `Step ${currentTourIdx + 1}/6 · ${activeTourStep.title}` : "Guided UX Tour"}
+                    {activeTourStep ? `Step ${currentTourIdx + 1}/${signatureTourSteps.length} · ${activeTourStep.title}` : "Guided UX Tour"}
                   </strong>
                   <small>Click Next to tour redesigned customer flows</small>
                 </div>
@@ -1326,33 +1482,39 @@ export function AppShell({
             </div>
 
             <div className="spotlight-quick-chips">
-              <button
-                type="button"
-                onClick={() => {
-                  navigate("/candidate/jobs")
-                  setCommandOpen(false)
-                }}
-              >
-                <Compass size={13} /> Find Jobs
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  navigate("/candidate/application-studio")
-                  setCommandOpen(false)
-                }}
-              >
-                <WandSparkles size={13} /> Application Studio
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  navigate("/employer/matching")
-                  setCommandOpen(false)
-                }}
-              >
-                <UserCheck size={13} /> AI Candidate Matching
-              </button>
+              {(isCandidateRole || isSuperAdmin) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigate("/candidate/jobs")
+                      setCommandOpen(false)
+                    }}
+                  >
+                    <Compass size={13} /> Find Jobs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigate("/candidate/application-studio")
+                      setCommandOpen(false)
+                    }}
+                  >
+                    <WandSparkles size={13} /> Application Studio
+                  </button>
+                </>
+              )}
+              {(isEmployerRole || isSuperAdmin) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate("/employer/matching")
+                    setCommandOpen(false)
+                  }}
+                >
+                  <UserCheck size={13} /> AI Candidate Matching
+                </button>
+              )}
               {import.meta.env.DEV && (
                 <button
                   type="button"

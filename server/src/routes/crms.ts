@@ -1,3 +1,4 @@
+import { annualAmount } from "../lib/jobCompensation";
 import { Router, type Request, type Response } from "express";
 import type { UserRole } from "@prisma/client";
 import { z } from "zod";
@@ -18,7 +19,7 @@ router.get("/job-alerts", requireAuth, requireRole("CANDIDATE"), async (req: Req
       res.status(200).json({ alerts: [] });
       return;
     }
-    const alerts = await prisma.jobAlert.findMany({ where: { candidateId }, orderBy: { createdAt: "desc" } });
+    const alerts = await prisma.jobAlert.findMany({ where: { candidateId }, orderBy: { createdAt: "desc" }, take: 200 });
     res.status(200).json({ alerts });
   } catch (err) {
     handleRouteError(res, err, "crms/job-alerts:get");
@@ -62,22 +63,35 @@ router.delete("/job-alerts/:id", requireAuth, requireRole("CANDIDATE"), async (r
       res.status(404).json({ error: "Candidate profile not found" });
       return;
     }
-    await prisma.jobAlert.deleteMany({ where: { id: String(req.params.id), candidateId } });
+    const deleted = await prisma.jobAlert.deleteMany({ where: { id: String(req.params.id), candidateId } });
+    if (deleted.count === 0) {
+      res.status(404).json({ error: "Job alert not found" });
+      return;
+    }
     res.status(200).json({ ok: true });
   } catch (err) {
     handleRouteError(res, err, "crms/job-alerts:delete");
   }
 });
 
+const profileViewSchema = z.object({
+  candidateId: z.string().trim().min(1, "candidateId is required").max(100),
+});
+
 // Profile Views
 router.post("/profile-views", requireAuth, requireRole(...EMPLOYER_OR_ADMIN), async (req: Request, res: Response) => {
-  const candidateId = typeof req.body?.candidateId === "string" ? req.body.candidateId.trim() : "";
-  if (!candidateId) {
-    res.status(400).json({ error: "candidateId is required" });
+  const parsed = profileViewSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "candidateId is required" });
     return;
   }
+  const { candidateId } = parsed.data;
   try {
     const orgId = await resolveOrganizationId(req.user!.organizationId);
+    if (!orgId && req.user!.role !== "SUPER_ADMIN") {
+      res.status(403).json({ error: "Organization membership is required" });
+      return;
+    }
     if (!orgId) {
       res.status(200).json({ ok: true });
       return;
@@ -144,9 +158,9 @@ router.get("/profile-views/me", requireAuth, requireRole("CANDIDATE"), async (re
 // Candidate Experience Feedback
 router.post("/experience-feedback", requireAuth, requireRole("CANDIDATE"), async (req: Request, res: Response) => {
   const parsed = z.object({
-    organizationId: z.string().min(1),
-    applicationId: z.string().optional(),
-    interviewId: z.string().optional(),
+    organizationId: z.string().min(1).max(100),
+    applicationId: z.string().max(100).optional(),
+    interviewId: z.string().max(100).optional(),
     rating: z.number().int().min(1).max(5),
     comment: z.string().max(1500).default(""),
   }).safeParse(req.body);
@@ -160,25 +174,87 @@ router.post("/experience-feedback", requireAuth, requireRole("CANDIDATE"), async
       res.status(404).json({ error: "Candidate profile not found" });
       return;
     }
-    // Verify the candidate actually applied or interviewed with this organization before accepting feedback.
-    const [hasApp, hasInterview] = await Promise.all([
-      prisma.application.findFirst({
-        where: {
-          candidateId,
-          job: { organizationId: parsed.data.organizationId },
-          ...(parsed.data.applicationId ? { id: parsed.data.applicationId } : {}),
-        },
-        select: { id: true },
-      }),
-      prisma.interview.findFirst({
-        where: {
-          candidateId,
-          organizationId: parsed.data.organizationId,
-          ...(parsed.data.interviewId ? { id: parsed.data.interviewId } : {}),
-        },
-        select: { id: true },
-      }),
+    // Verify the candidate actually applied or interviewed with this organization,
+    // and ensure any supplied applicationId/interviewId belongs to this candidate & org.
+    const [validApp, validInterview] = await Promise.all([
+      parsed.data.applicationId
+        ? prisma.application.findFirst({
+            where: {
+              id: parsed.data.applicationId,
+              candidateId,
+              job: { organizationId: parsed.data.organizationId },
+            },
+            select: { id: true },
+          })
+        : Promise.resolve(null),
+      parsed.data.interviewId
+        ? prisma.interview.findFirst({
+            where: {
+              id: parsed.data.interviewId,
+              candidateId,
+              organizationId: parsed.data.organizationId,
+            },
+            select: { id: true, applicationId: true },
+          })
+        : Promise.resolve(null),
     ]);
+    if (parsed.data.applicationId && !validApp) {
+      res.status(403).json({
+        error: "Supplied applicationId does not belong to your account for this organization",
+      });
+      return;
+    }
+    if (parsed.data.interviewId && !validInterview) {
+      res.status(403).json({
+        error: "Supplied interviewId does not belong to your account for this organization",
+      });
+      return;
+    }
+    if (
+      validApp &&
+      validInterview &&
+      validInterview.applicationId &&
+      validInterview.applicationId !== validApp.id
+    ) {
+      res.status(400).json({
+        error: "Supplied interviewId does not belong to the supplied applicationId",
+      });
+      return;
+    }
+    const existingFeedback = await prisma.candidateExperienceFeedback.findFirst({
+      where: {
+        candidateId,
+        organizationId: parsed.data.organizationId,
+        applicationId: parsed.data.applicationId || null,
+        interviewId: parsed.data.interviewId || null,
+      },
+      select: { id: true },
+    });
+    if (existingFeedback) {
+      res.status(409).json({
+        error: "You have already submitted experience feedback for this target",
+      });
+      return;
+    }
+    const [hasApp, hasInterview] =
+      validApp || validInterview
+        ? [validApp, validInterview]
+        : await Promise.all([
+            prisma.application.findFirst({
+              where: {
+                candidateId,
+                job: { organizationId: parsed.data.organizationId },
+              },
+              select: { id: true },
+            }),
+            prisma.interview.findFirst({
+              where: {
+                candidateId,
+                organizationId: parsed.data.organizationId,
+              },
+              select: { id: true },
+            }),
+          ]);
     if (!hasApp && !hasInterview) {
       res.status(403).json({
         error: "You can only submit experience feedback for organizations you have applied to or interviewed with",
@@ -197,6 +273,12 @@ router.post("/experience-feedback", requireAuth, requireRole("CANDIDATE"), async
     });
     res.status(201).json({ feedback });
   } catch (err) {
+    if (err && typeof err === "object" && "code" in err && (err as { code?: string }).code === "P2002") {
+      res.status(409).json({
+        error: "You have already submitted experience feedback for this target",
+      });
+      return;
+    }
     handleRouteError(res, err, "crms/experience-feedback:post");
   }
 });
@@ -290,10 +372,7 @@ router.get("/public-profile/:candidateId", async (req: Request, res: Response) =
       ? profile.privacyJson
       : {}) as { visibilityMode?: string; dpdpConsents?: { allowRecruiterDirectView?: boolean } };
     const mode = String(privacy.visibilityMode || "stealth").trim().toLowerCase();
-    if (
-      mode !== "public" &&
-      mode !== "active"
-    ) {
+    if (mode !== "public") {
       res.status(403).json({ error: "This candidate profile is private" });
       return;
     }
@@ -354,7 +433,7 @@ router.get("/job-digest", requireAuth, requireRole("CANDIDATE"), async (req: Req
     }
     const [profile, alerts] = await Promise.all([
       prisma.candidateProfile.findUnique({ where: { id: candidateId }, select: { skills: true, city: true } }),
-      prisma.jobAlert.findMany({ where: { candidateId, isActive: true }, select: { keywords: true, location: true } }),
+      prisma.jobAlert.findMany({ where: { candidateId, isActive: true }, select: { keywords: true, location: true }, take: 200 }),
     ]);
     const termSet = new Set<string>();
     for (const s of profile?.skills ?? []) if (s.trim()) termSet.add(s.trim().toLowerCase());
@@ -362,11 +441,26 @@ router.get("/job-digest", requireAuth, requireRole("CANDIDATE"), async (req: Req
       for (const part of a.keywords.split(/[,\s]+/)) if (part.trim().length >= 2) termSet.add(part.trim().toLowerCase());
     }
     const terms = Array.from(termSet).slice(0, 12);
+    const alertLocations = alerts
+      .map((a) => a.location?.trim())
+      .filter((loc): loc is string => Boolean(loc));
+    const filterByLocation = alerts.length > 0 && alertLocations.length === alerts.length;
     const activeJobs = await prisma.job.findMany({
       where: {
         status: "ACTIVE",
         organization: { status: { in: ["ACTIVE", "TRIAL"] } },
-        OR: [{ applicationDeadline: null }, { applicationDeadline: { gt: new Date() } }],
+        AND: [
+          { OR: [{ applicationDeadline: null }, { applicationDeadline: { gt: new Date() } }] },
+          ...(filterByLocation
+            ? [
+                {
+                  OR: alertLocations.map((loc) => ({
+                    location: { contains: loc, mode: "insensitive" as const },
+                  })),
+                },
+              ]
+            : []),
+        ],
       },
       orderBy: { createdAt: "desc" },
       take: 40,
@@ -406,13 +500,13 @@ router.get("/salary-insights", requireAuth, async (req: Request, res: Response) 
         OR: [{ applicationDeadline: null }, { applicationDeadline: { gt: new Date() } }],
         ...(q ? { title: { contains: q, mode: "insensitive" } } : {}),
       },
-      select: { title: true, location: true, salaryMin: true, salaryMax: true, salaryDisplay: true },
+      select: { title: true, location: true, salaryMin: true, salaryMax: true, salaryDisplay: true, payPeriod: true },
       take: 100,
     });
     const numeric = jobs
       .map((j) => {
-        const min = Number(j.salaryMin || 0);
-        const max = Number(j.salaryMax || 0);
+        const min = annualAmount(j.salaryMin, j) ?? 0;
+        const max = annualAmount(j.salaryMax, j) ?? 0;
         if (min <= 0 && max <= 0) return null;
         return max > 0 && min > 0 ? (min + max) / 2 : Math.max(min, max);
       })
@@ -427,7 +521,7 @@ router.get("/salary-insights", requireAuth, async (req: Request, res: Response) 
           : Math.round((numeric[mid - 1] + numeric[mid]) / 2);
     const minVal = numeric.length > 0 ? Math.round(numeric[0]) : null;
     const maxVal = numeric.length > 0 ? Math.round(numeric[numeric.length - 1]) : null;
-    res.status(200).json({ sampleSize: numeric.length, min: minVal, median, max: maxVal, currency: "INR" });
+    res.status(200).json({ sampleSize: numeric.length, min: minVal, median, max: maxVal, currency: "INR", payPeriod: "annual" });
   } catch (err) {
     handleRouteError(res, err, "crms/salary-insights");
   }

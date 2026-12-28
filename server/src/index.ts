@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
@@ -10,6 +11,7 @@ import cors from "cors";
 import helmet from "helmet";
 import multer from "multer";
 import authRouter from "./routes/auth";
+import employerDashboard from "./routes/employerDashboard";
 import jobsRouter from "./routes/jobs";
 import applicationsRouter from "./routes/applications";
 import resumesRouter from "./routes/resumes";
@@ -19,6 +21,9 @@ import offersRouter from "./routes/offers";
 import interviewsRouter from "./routes/interviews";
 import aiRouter from "./routes/ai";
 import adminRouter from "./routes/admin";
+import opsRouter from "./routes/ops";
+import set3Router from "./routes/set3";
+import set5Router from "./routes/set5";
 import settingsRouter from "./routes/settings";
 import teamRouter from "./routes/team";
 import notificationsRouter from "./routes/notifications";
@@ -33,7 +38,10 @@ import whatsappRouter from "./routes/whatsapp";
 import assessmentsRouter from "./routes/assessments";
 import documentsRouter from "./routes/documents";
 import onboardingRouter from "./routes/onboarding";
-import { startOutboxWorker, stopOutboxWorker } from "./lib/outboxWorker";
+import { getOutboxStats, startOutboxWorker, stopOutboxWorker } from "./lib/outboxWorker";
+import { processDueDeletionRequests } from "./lib/deletionWorker";
+import { startHiringReminders } from "./services/hiringReminders";
+import { validateServerConfig } from "./lib/configCheck";
 import talentPoolsRouter from "./routes/talentPools";
 import crmsRouter from "./routes/crms";
 import candidateWorkspaceRouter from "./routes/candidateWorkspace";
@@ -41,19 +49,42 @@ import applicationCheckInsRouter from "./routes/applicationCheckIns";
 import hiringPlansRouter from "./routes/hiringPlans";
 import communityRouter from "./routes/community";
 import searchOpsRouter from "./routes/searchOps";
-import prisma from "./lib/prisma";
-import { SESSION_COOKIE_NAME } from "./middleware/auth";
+import networkRouter from "./routes/network";
+import ecosystemPortalsRouter from "./routes/ecosystemPortals";
+import agencyExtensionsRouter from "./routes/agencyExtensions";
+import collegeExtensionsRouter from "./routes/collegeExtensions";
+import partnerExtensionsRouter from "./routes/partnerExtensions";
+import platformExpansionRouter from "./routes/platformExpansion";
+import prisma, { prismaRead } from "./lib/prisma";
+import {
+  extractRequestToken,
+  parseCookieValue,
+  requireAuth,
+  requireRole,
+  SESSION_COOKIE_NAME,
+  verifyAuthToken,
+} from "./middleware/auth";
 import { createRateLimiter } from "./middleware/rateLimit";
 
 declare global {
   namespace Express {
     interface Request {
       rawBody?: Buffer;
+      requestId?: string;
     }
   }
 }
 
 const app = express();
+const REQUEST_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const incoming = req.get("x-request-id")?.trim();
+  const requestId = incoming && REQUEST_ID_RE.test(incoming) ? incoming : crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader("X-Request-Id", requestId);
+  next();
+});
 
 if (process.env.TRUST_PROXY_HOPS !== undefined) {
   const hops = Number.parseInt(process.env.TRUST_PROXY_HOPS, 10);
@@ -122,8 +153,12 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     next();
     return;
   }
-  const hasBearer = Boolean(req.headers.authorization?.startsWith("Bearer "));
-  const hasSessionCookie = Boolean(req.headers.cookie?.includes(`${SESSION_COOKIE_NAME}=`));
+  const authHeader = req.headers.authorization;
+  const bearerToken = authHeader?.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  const hasBearer = Boolean(bearerToken && !bearerToken.startsWith("demo-local-"));
+  const hasSessionCookie = Boolean(parseCookieValue(req.headers.cookie, SESSION_COOKIE_NAME));
   if (hasBearer || !hasSessionCookie) {
     next();
     return;
@@ -140,16 +175,23 @@ app.use("/api", (req: Request, res: Response, next: NextFunction) => {
     }
   }
 
-  if (sourceOrigin) {
-    const hostHeader = req.get("host");
-    const sameHostOrigin = hostHeader ? `${req.protocol}://${hostHeader}` : null;
-    const isAllowed =
-      allowedOrigins.includes(sourceOrigin) ||
-      (sameHostOrigin !== null && sourceOrigin === sameHostOrigin);
-    if (!isAllowed) {
-      res.status(403).json({ error: "Cross-site request blocked" });
+  if (!sourceOrigin) {
+    if (isProduction) {
+      res.status(403).json({ error: "Missing Origin header for cookie-authenticated request" });
       return;
     }
+    next();
+    return;
+  }
+
+  const hostHeader = req.get("host");
+  const sameHostOrigin = hostHeader ? `${req.protocol}://${hostHeader}` : null;
+  const isAllowed =
+    allowedOrigins.includes(sourceOrigin) ||
+    (sameHostOrigin !== null && sourceOrigin === sameHostOrigin);
+  if (!isAllowed) {
+    res.status(403).json({ error: "Cross-site request blocked" });
+    return;
   }
   next();
 });
@@ -202,15 +244,18 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // Baseline guard for every API route. The expensive/abusable endpoints (login,
 // registration, AI, public apply, slot booking) have their own tighter limits;
 // this backstop covers the remaining mutating handlers that had none (#81-#101).
+const rawApiRateLimit = Number.parseInt(process.env.API_RATE_LIMIT_PER_MINUTE ?? "300", 10);
+const apiRateLimitMax = Number.isFinite(rawApiRateLimit) && rawApiRateLimit >= 0 ? rawApiRateLimit : 300;
 const apiLimiter = createRateLimiter({
   windowMs: 60_000,
-  max: Number.parseInt(process.env.API_RATE_LIMIT_PER_MINUTE ?? "300", 10) || 300,
+  max: apiRateLimitMax,
   message: "Too many requests. Please slow down and try again shortly.",
 });
 
 app.use("/api", apiLimiter);
 
 app.use("/api/auth", authRouter);
+app.use("/api/employer/dashboard", employerDashboard);
 app.use("/api/jobs", jobsRouter);
 app.use("/api/applications", applicationsRouter);
 app.use("/api/resumes", resumesRouter);
@@ -220,6 +265,9 @@ app.use("/api/offers", offersRouter);
 app.use("/api/interviews", interviewsRouter);
 app.use("/api/ai", aiRouter);
 app.use("/api/admin", adminRouter);
+app.use("/api/ops", opsRouter);
+app.use("/api/set3", set3Router);
+app.use("/api/set5", set5Router);
 app.use("/api/settings", settingsRouter);
 app.use("/api/team", teamRouter);
 app.use("/api/notifications", notificationsRouter);
@@ -241,33 +289,130 @@ app.use("/api/application-check-ins", applicationCheckInsRouter);
 app.use("/api/hiring-plans", hiringPlansRouter);
 app.use("/api/community", communityRouter);
 app.use("/api/search-ops", searchOpsRouter);
+app.use("/api/network", networkRouter);
+app.use("/api/ecosystem", ecosystemPortalsRouter);
+app.use("/api/ecosystem/agency", agencyExtensionsRouter);
+app.use("/api/ecosystem/college", collegeExtensionsRouter);
+app.use("/api/ecosystem/partner", partnerExtensionsRouter);
+app.use("/api/platform-ops", platformExpansionRouter);
+
+app.get("/api/health/live", (_req, res) => {
+  res.status(200).json({ ok: true });
+});
+
+app.get("/api/health/ready", async (req, res) => {
+  const start = Date.now();
+  let isSuperAdmin = false;
+  const token = extractRequestToken(req);
+  if (token) {
+    try {
+      const decoded = verifyAuthToken(token);
+      if (decoded?.role === "SUPER_ADMIN" && decoded.sub && !decoded.sub.startsWith("demo-")) {
+        const dbUser = await prisma.user.findUnique({
+          where: { id: decoded.sub },
+          select: { role: true, isActive: true, tokenVersion: true },
+        });
+        isSuperAdmin = Boolean(
+          dbUser &&
+            dbUser.isActive &&
+            dbUser.role === "SUPER_ADMIN" &&
+            decoded.ver === dbUser.tokenVersion,
+        );
+      }
+    } catch {
+      isSuperAdmin = false;
+    }
+  }
+
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    const dbLatencyMs = Date.now() - start;
+
+    if (!isSuperAdmin) {
+      res.status(200).json({ ok: true, status: "ok", db: "connected" });
+      return;
+    }
+
+    let outbox: Awaited<ReturnType<typeof getOutboxStats>> | null = null;
+    // A missing measurement must remain distinct from a measured zero.
+    let outboxPending: number | null = null;
+    let outboxFailed: number | null = null;
+    let emailFailures24h: number | null = null;
+
+    try {
+      outbox = await getOutboxStats();
+      outboxPending = outbox.pending;
+      outboxFailed = outbox.failed;
+    } catch {
+      // Non-critical queue metrics should not mask DB readiness.
+    }
+
+    try {
+      const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      emailFailures24h = await prisma.emailLog.count({
+        where: {
+          status: "FAILED",
+          createdAt: { gte: since },
+        },
+      });
+    } catch {
+      // Non-critical email telemetry should not mask DB readiness.
+    }
+
+    const degraded = (outboxFailed !== null && outboxFailed > 0) || (emailFailures24h !== null && emailFailures24h > 0);
+    res.status(200).json({
+      ok: true,
+      status: degraded ? "degraded" : "ok",
+      db: "connected",
+      dbLatencyMs,
+      outboxPending,
+      outboxFailed,
+      emailFailures24h,
+      ...(outbox ? { outbox } : {}),
+    });
+  } catch {
+    if (!isSuperAdmin) {
+      res.status(503).json({ ok: false, status: "unavailable", db: "unavailable" });
+      return;
+    }
+    res.status(503).json({
+      ok: false,
+      status: "unavailable",
+      db: "unavailable",
+      dbLatencyMs: Date.now() - start,
+      outboxPending: null,
+      outboxFailed: null,
+      emailFailures24h: null,
+    });
+  }
+});
 
 app.get("/api/health", async (req, res) => {
-  const metrics =
-    req.query.metrics === "1"
-      ? Array.from(routeLatency.entries())
-          .map(([route, s]) => ({
-            route,
-            count: s.count,
-            avgMs: Math.round(s.totalMs / s.count),
-            maxMs: s.maxMs,
-            errors: s.errors,
-          }))
-          .sort((a, b) => b.avgMs - a.avgMs)
-          .slice(0, 25)
-      : undefined;
-
   if (req.query.db === "1") {
     try {
       await prisma.$queryRaw`SELECT 1`;
-      res.status(200).json({ ok: true, db: "connected", ...(metrics ? { metrics } : {}) });
+      res.status(200).json({ ok: true, db: "connected" });
       return;
     } catch {
-      res.status(503).json({ ok: false, db: "unavailable", ...(metrics ? { metrics } : {}) });
+      res.status(503).json({ ok: false, db: "unavailable" });
       return;
     }
   }
-  res.status(200).json({ ok: true, ...(metrics ? { metrics } : {}) });
+  res.status(200).json({ ok: true });
+});
+
+app.get("/api/health/metrics", requireAuth, requireRole("SUPER_ADMIN"), (_req, res) => {
+  const metrics = Array.from(routeLatency.entries())
+    .map(([route, s]) => ({
+      route,
+      count: s.count,
+      avgMs: Math.round(s.totalMs / s.count),
+      maxMs: s.maxMs,
+      errors: s.errors,
+    }))
+    .sort((a, b) => b.avgMs - a.avgMs)
+    .slice(0, 25);
+  res.status(200).json({ ok: true, metrics });
 });
 
 if (process.env.SERVE_STATIC === "true") {
@@ -311,17 +456,46 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 const port = Number(process.env.PORT) || 4000;
 
 if (require.main === module) {
+  const config = validateServerConfig();
+  for (const warning of config.warnings) {
+    console.warn(`[makerscorner-server] Config warning: ${warning}`);
+  }
+  if (!config.ok) {
+    for (const error of config.errors) {
+      console.error(`[makerscorner-server] Config error: ${error}`);
+    }
+    if (process.env.NODE_ENV === "production") {
+      process.exit(1);
+    }
+  }
+
   const server = app.listen(port, () => {
     console.log(`[makerscorner-server] Listening on http://localhost:${port}`);
     startOutboxWorker();
   });
 
+  const stopReminders = startHiringReminders();
+  const deletionInterval = setInterval(() => {
+    void processDueDeletionRequests().catch((err) => {
+      console.warn(
+        "[deletion-worker] Scheduled run failed:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+  }, 6 * 60 * 60 * 1000);
+  deletionInterval.unref();
+
   const shutdown = (signal: string) => {
     console.log(`[makerscorner-server] Received ${signal}, shutting down gracefully...`);
+    clearInterval(deletionInterval);
+    stopReminders();
     stopOutboxWorker();
     server.close(async () => {
       try {
         await prisma.$disconnect();
+        if (prismaRead !== prisma) {
+          await prismaRead.$disconnect();
+        }
       } catch {
         // ignore disconnect errors on shutdown
       }

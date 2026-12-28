@@ -23,7 +23,7 @@ export const externalApplicationInput = z.object({
     try { return ["http:", "https:"].includes(new URL(value).protocol); } catch { return false; }
   }, "Enter a valid http or https URL"),
   stage: externalStage.default("Applied"),
-  appliedAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD"),
+  appliedAt: z.string().date("Use YYYY-MM-DD"),
 });
 
 export const checkInFields = ["interest", "noticePeriodDays", "expectedCtc"] as const;

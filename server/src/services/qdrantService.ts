@@ -53,8 +53,8 @@ export function getQdrantConfig(): QdrantConfig | null {
     url,
     collection: process.env.QDRANT_COLLECTION?.trim() || "resume_chunks_v1",
     apiKey: process.env.QDRANT_API_KEY?.trim() || undefined,
-    vectorDim: Number.parseInt(process.env.QDRANT_VECTOR_DIM ?? "64", 10) || 64,
-    timeoutMs: Number.parseInt(process.env.QDRANT_TIMEOUT_MS ?? "3000", 10) || 3000,
+    vectorDim: Math.max(1, Number.parseInt(process.env.QDRANT_VECTOR_DIM ?? "64", 10) || 64),
+    timeoutMs: Math.max(500, Number.parseInt(process.env.QDRANT_TIMEOUT_MS ?? "3000", 10) || 3000),
   };
 }
 
@@ -107,8 +107,12 @@ async function qdrantRequest<T>(
       }
     }
     if (!res.ok) {
-      if (res.status >= 500 && !opts.skipBreaker) {
-        qdrantBreaker.recordFailure(text || `HTTP ${res.status}`);
+      if (!opts.skipBreaker) {
+        if (res.status >= 500) {
+          qdrantBreaker.recordFailure(text || `HTTP ${res.status}`);
+        } else {
+          qdrantBreaker.releaseProbe();
+        }
       }
       return { ok: false, status: res.status, data, error: text.slice(0, 300) || `HTTP ${res.status}` };
     }
@@ -165,13 +169,18 @@ export async function ensureQdrantCollection(vectorDimOverride?: number): Promis
   const payloadFields: Array<{ field_name: string; field_schema: string }> = [
     { field_name: "candidateId", field_schema: "keyword" },
     { field_name: "visibilityMode", field_schema: "keyword" },
-    { field_name: "blockedCompanies", field_schema: "keyword" },
+    { field_name: "blockedCompanies", field_schema: "text" },
     { field_name: "allowAiMatching", field_schema: "bool" },
+    { field_name: "embeddingModel", field_schema: "keyword" },
+    { field_name: "embeddingDim", field_schema: "integer" },
     { field_name: "skills", field_schema: "keyword" },
     { field_name: "city", field_schema: "keyword" },
   ];
   for (const field of payloadFields) {
-    await qdrantRequest(cfg, "PUT", `/collections/${encodeURIComponent(cfg.collection)}/index`, field);
+    const idxRes = await qdrantRequest(cfg, "PUT", `/collections/${encodeURIComponent(cfg.collection)}/index`, field);
+    if (!idxRes.ok) {
+      console.warn(`[qdrant] Failed to create payload index for "${field.field_name}":`, idxRes.error);
+    }
   }
 
   return { ok: true, created: true };
@@ -179,13 +188,18 @@ export async function ensureQdrantCollection(vectorDimOverride?: number): Promis
 
 export async function upsertResumeChunksInQdrant(
   chunks: QdrantChunkInput[],
-): Promise<{ ok: boolean; upserted: number; error?: string }> {
+): Promise<{ ok: boolean; upserted: number; dropped?: number; error?: string }> {
   const cfg = getQdrantConfig();
   if (!cfg) return { ok: false, upserted: 0, error: "QDRANT_URL is not configured" };
-  if (chunks.length === 0) return { ok: true, upserted: 0 };
+  if (chunks.length === 0) return { ok: true, upserted: 0, dropped: 0 };
 
-  const points = chunks
-    .filter((ch) => Array.isArray(ch.vector) && ch.vector.length === cfg.vectorDim)
+  const validChunks = chunks.filter((ch) => Array.isArray(ch.vector) && ch.vector.length === cfg.vectorDim);
+  const dropped = chunks.length - validChunks.length;
+  if (dropped > 0) {
+    console.warn(`[qdrant] Dropped ${dropped} chunk(s) with vector dim != ${cfg.vectorDim}`);
+  }
+
+  const points = validChunks
     .map((ch) => ({
       id: buildQdrantPointId(ch.candidateId, ch.resumeId, ch.section),
       vector: ch.vector,
@@ -208,18 +222,33 @@ export async function upsertResumeChunksInQdrant(
     return { ok: false, upserted: 0, error: `No chunk vectors matched configured QDRANT_VECTOR_DIM=${cfg.vectorDim}` };
   }
 
-  const res = await qdrantRequest(
-    cfg,
-    "PUT",
-    `/collections/${encodeURIComponent(cfg.collection)}/points?wait=true`,
-    { points },
-  );
-  return res.ok ? { ok: true, upserted: points.length } : { ok: false, upserted: 0, error: res.error };
+  const BATCH_SIZE = 100;
+  let totalUpserted = 0;
+  for (let i = 0; i < points.length; i += BATCH_SIZE) {
+    const slice = points.slice(i, i + BATCH_SIZE);
+    const res = await qdrantRequest(
+      cfg,
+      "PUT",
+      `/collections/${encodeURIComponent(cfg.collection)}/points?wait=true`,
+      { points: slice },
+    );
+    if (!res.ok) {
+      return { ok: false, upserted: totalUpserted, error: res.error };
+    }
+    totalUpserted += slice.length;
+  }
+  return { ok: true, upserted: totalUpserted, ...(dropped > 0 ? { dropped } : {}) };
 }
 
-export async function deleteCandidateChunksFromQdrant(candidateId: string): Promise<{ ok: boolean; error?: string }> {
+export async function deleteCandidateChunksFromQdrant(
+  candidateId: string,
+  keepChunks?: Array<{ candidateId: string; resumeId: string | null; section: string }>,
+): Promise<{ ok: boolean; error?: string }> {
   const cfg = getQdrantConfig();
   if (!cfg) return { ok: false, error: "QDRANT_URL is not configured" };
+  const keepIds = keepChunks?.map((ch) =>
+    buildQdrantPointId(ch.candidateId, ch.resumeId, ch.section),
+  );
   const res = await qdrantRequest(
     cfg,
     "POST",
@@ -227,6 +256,7 @@ export async function deleteCandidateChunksFromQdrant(candidateId: string): Prom
     {
       filter: {
         must: [{ key: "candidateId", match: { value: candidateId } }],
+        ...(keepIds && keepIds.length > 0 ? { must_not: [{ has_id: keepIds }] } : {}),
       },
     },
   );
@@ -235,6 +265,7 @@ export async function deleteCandidateChunksFromQdrant(candidateId: string): Prom
 
 export async function searchQdrantVectors(params: {
   vector: number[];
+  embeddingModel?: string;
   limit?: number;
   callerOrgName?: string | null;
   isSuperAdmin?: boolean;
@@ -249,11 +280,14 @@ export async function searchQdrantVectors(params: {
   const must: unknown[] = [];
   const mustNot: unknown[] = [];
 
+  if (params.embeddingModel?.trim()) {
+    must.push({ key: "embeddingModel", match: { value: params.embeddingModel.trim() } });
+  }
   if (!params.isSuperAdmin) {
     mustNot.push({ key: "visibilityMode", match: { any: ["private", "hidden", "stealth"] } });
     mustNot.push({ key: "allowAiMatching", match: { value: false } });
     if (params.callerOrgName?.trim()) {
-      mustNot.push({ key: "blockedCompanies", match: { value: params.callerOrgName.trim().toLowerCase() } });
+      mustNot.push({ key: "blockedCompanies", match: { text: params.callerOrgName.trim().toLowerCase() } });
     }
   }
   if (params.city?.trim()) {

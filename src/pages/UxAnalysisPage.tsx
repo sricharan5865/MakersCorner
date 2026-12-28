@@ -404,6 +404,7 @@ export function UxAnalysisPage() {
           <div className="ux-segmented-tabs" role="tablist">
             {companyBenchmarks.map((item) => (
               <button
+                type="button"
                 key={item.id}
                 role="tab"
                 aria-selected={activeCompany === item.id}

@@ -40,6 +40,7 @@ export async function findJobIdsMatchingSkillTerm(term: string): Promise<string[
       SELECT 1 FROM unnest(skills) AS s
       WHERE s ILIKE ${pattern} ESCAPE '\\'
     )
+    LIMIT 500
   `;
   return rows.map((r) => r.id);
 }
@@ -80,7 +81,7 @@ export function buildWorkModeWhere(rawWorkMode: string): Prisma.JobWhereInput {
   const base = normalizeWorkModeBase(trimmed);
   const candidates =
     base === "onsite"
-      ? ["On-site", "Onsite"]
+      ? ["On-site", "Onsite", "On site"]
       : [trimmed.split("·")[0].trim()];
 
   return {

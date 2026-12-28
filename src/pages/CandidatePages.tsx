@@ -1,11 +1,14 @@
+import { annualAmount, quotePeriod, type PayPeriod } from "../../server/src/lib/jobCompensation"
 import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react"
 import { useNavigate, useSearchParams } from "react-router"
 import { useAppState, type CandidateApplication } from "../context/AppStateContext"
 import { useAuth } from "../context/AuthContext"
 import { getToken } from "../lib/authToken"
+import { fetchWithTimeout } from "../lib/apiClient"
 import { matchesSearchQuery, matchesSearchLocation, suggestSearchSpelling } from "../lib/searchTerms"
 import { ApplicationCheckIn } from "../components/ApplicationCheckIn"
 import { CandidateSavedSearches } from "../components/CandidateSavedSearches"
+import { candidateWorkspaceRequest, type ExternalApplication } from "../lib/candidateWorkspace"
 import { ScreeningQuestions, useScreeningAnswers } from "../components/ScreeningQuestions"
 import { useInterviewCalendar } from "../context/InterviewCalendarContext"
 import { computeCandidateProfileCompletion, readStoredProfileExt } from "../lib/profileCompletion"
@@ -81,6 +84,413 @@ const homeImages = {
 
 export { computeCandidateProfileCompletion, readStoredProfileExt } from "../lib/profileCompletion"
 
+// MC-124: lightweight local snapshot of saved jobs to detect material changes
+interface SavedJobSnapshot {
+  savedAt: string
+  salary: string
+  salaryMin: number
+  location: string
+  mode: string
+  status: string
+}
+
+function savedSnapshotKey(userId?: string): string {
+  return `mc_saved_job_snapshots_${userId || "anon"}`
+}
+
+function readSavedSnapshots(userId?: string): Record<string, SavedJobSnapshot> {
+  try {
+    const raw = localStorage.getItem(savedSnapshotKey(userId))
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, SavedJobSnapshot>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeSavedSnapshots(userId: string | undefined, data: Record<string, SavedJobSnapshot>) {
+  try {
+    localStorage.setItem(savedSnapshotKey(userId), JSON.stringify(data))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function formatShortDate(iso?: string): string {
+  if (!iso) return "previously"
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return "previously"
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+}
+
+function getSavedJobChanges(
+  snap: SavedJobSnapshot | undefined,
+  current: { salary: string; salaryMin: number; location: string; mode: string; status: string },
+): string[] {
+  if (!snap) return []
+  const changes: string[] = []
+  if (snap.salary && current.salary && snap.salary !== current.salary) {
+    if (snap.salaryMin > 0 && current.salaryMin > 0 && current.salaryMin < snap.salaryMin) {
+      changes.push(`Salary reduced: ${snap.salary} → ${current.salary}`)
+    } else {
+      changes.push(`Salary updated: ${snap.salary} → ${current.salary}`)
+    }
+  }
+  const prevLoc = [snap.location, snap.mode].filter(Boolean).join(" · ")
+  const currLoc = [current.location, current.mode].filter(Boolean).join(" · ")
+  if (prevLoc && currLoc && prevLoc !== currLoc) {
+    changes.push(`Location changed: ${prevLoc} → ${currLoc}`)
+  }
+  if (snap.status && current.status && snap.status !== current.status) {
+    changes.push(`Status changed: ${snap.status} → ${current.status}`)
+  }
+  return changes
+}
+
+// MC-143: lightweight local read-only snapshot of job description at application time
+interface ApplicationJobSnapshot {
+  capturedAt: string
+  jobId?: string
+  title: string
+  company: string
+  location: string
+  salary: string
+  experience?: string
+  skills: string[]
+  description: string
+  isBaseline?: boolean
+}
+
+function appSnapshotKey(userId?: string): string {
+  return `mc_app_job_snapshots_${userId || "anon"}`
+}
+
+function readAppJobSnapshots(userId?: string): Record<string, ApplicationJobSnapshot> {
+  try {
+    const raw = localStorage.getItem(appSnapshotKey(userId))
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, ApplicationJobSnapshot>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeAppJobSnapshots(userId: string | undefined, data: Record<string, ApplicationJobSnapshot>) {
+  try {
+    localStorage.setItem(appSnapshotKey(userId), JSON.stringify(data))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+// MC-122: working-hour overlap (handles overnight shifts crossing midnight)
+function parseTimeMinutes(hhmm: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim())
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) return null
+  return h * 60 + min
+}
+
+function toDayIntervals(startMin: number, endMin: number): Array<[number, number]> {
+  if (startMin === endMin) return [[0, 1440]]
+  if (endMin > startMin) return [[startMin, endMin]]
+  // Overnight shift crossing midnight
+  return [
+    [startMin, 1440],
+    [0, endMin],
+  ]
+}
+
+function computeHourOverlap(startA: string, endA: string, startB: string, endB: string): number | null {
+  const a1 = parseTimeMinutes(startA)
+  const a2 = parseTimeMinutes(endA)
+  const b1 = parseTimeMinutes(startB)
+  const b2 = parseTimeMinutes(endB)
+  if (a1 == null || a2 == null || b1 == null || b2 == null) return null
+  const intsA = toDayIntervals(a1, a2)
+  const intsB = toDayIntervals(b1, b2)
+  let sharedMinutes = 0
+  for (const [sa, ea] of intsA) {
+    for (const [sb, eb] of intsB) {
+      const s = Math.max(sa, sb)
+      const e = Math.min(ea, eb)
+      if (e > s) sharedMinutes += e - s
+    }
+  }
+  return Math.round((sharedMinutes / 60) * 10) / 10
+}
+
+function extractCoreHours(text: string): { start: string; end: string } | null {
+  if (!text) return null
+  const m = /(\b\d{1,2}:\d{2})\s*(?:[-–—]|to)\s*(\d{1,2}:\d{2}\b)/i.exec(text)
+  if (!m) return null
+  if (parseTimeMinutes(m[1]) == null || parseTimeMinutes(m[2]) == null) return null
+  return { start: m[1].padStart(5, "0"), end: m[2].padStart(5, "0") }
+}
+
+// MC-123: start-window overlap with candidate availability month
+const MONTH_NAMES = [
+  "january", "february", "march", "april", "may", "june",
+  "july", "august", "september", "october", "november", "december",
+]
+const MONTH_ABBR = [
+  "jan", "feb", "mar", "apr", "may", "jun",
+  "jul", "aug", "sep", "oct", "nov", "dec",
+]
+
+function extractStartMonths(text: string): { months: number[]; label: string } | null {
+  if (!text) return null
+  const lower = text.toLowerCase()
+  if (/\bimmediate(?:ly)?\b|\brolling\b|\basap\b/.test(lower)) {
+    return { months: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], label: "Immediate / rolling" }
+  }
+  const found = new Set<number>()
+  for (let i = 0; i < 12; i++) {
+    const rx = new RegExp(`\\b(?:${MONTH_NAMES[i]}|${MONTH_ABBR[i]})(?:\\b|\\s+\\d{4})`, "i")
+    if (rx.test(lower)) found.add(i + 1)
+  }
+  if (found.size === 0) return null
+  const sorted = Array.from(found).sort((a, b) => a - b)
+  const label = sorted.map((m) => MONTH_ABBR[m - 1].charAt(0).toUpperCase() + MONTH_ABBR[m - 1].slice(1)).join(", ")
+  return { months: sorted, label }
+}
+
+// MC-125: track original posting date vs refreshed listing content locally
+interface JobFirstSeenRecord {
+  originalPostedAt: string
+  contentHash: string
+  refreshedAt?: string
+}
+
+function readJobFirstSeen(userId?: string): Record<string, JobFirstSeenRecord> {
+  try {
+    const raw = localStorage.getItem(`mc_job_first_seen_${userId || "anon"}`)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, JobFirstSeenRecord>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeJobFirstSeen(userId: string | undefined, data: Record<string, JobFirstSeenRecord>) {
+  try {
+    localStorage.setItem(`mc_job_first_seen_${userId || "anon"}`, JSON.stringify(data))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// MC-126: mode-specific pay expectations (local only)
+interface ModePayExpectations {
+  Remote: string
+  Hybrid: string
+  "On-site": string
+  applyFilter: boolean
+}
+
+// MC-122 + MC-123 + MC-126 + MC-128 + MC-129 + MC-130 discovery preferences (local only)
+interface DiscoveryPreferences {
+  schedStart: string
+  schedEnd: string
+  availMonth: string // YYYY-MM or ""
+  hideUnspecifiedStart: boolean
+  modePay: ModePayExpectations
+  tierMode: "must" | "optional"
+  tierPay: "must" | "optional"
+  tierAvail: "must" | "optional"
+  preferredMode: "" | "Remote" | "Hybrid" | "On-site"
+  // MC-129: commute comparison (local only)
+  commuteRoundTripMin: string
+  hybridDaysInOffice: string
+  onsiteDaysInOffice: string
+  // MC-130: separate rules for permanent vs internship roles (local only)
+  permanentMinExp: string
+  applyRoleTypeRules: boolean
+}
+
+const DEFAULT_DISCOVERY_PREFS: DiscoveryPreferences = {
+  schedStart: "09:00",
+  schedEnd: "18:00",
+  availMonth: "",
+  hideUnspecifiedStart: false,
+  modePay: { Remote: "", Hybrid: "", "On-site": "", applyFilter: false },
+  tierMode: "must",
+  tierPay: "must",
+  tierAvail: "optional",
+  preferredMode: "",
+  commuteRoundTripMin: "",
+  hybridDaysInOffice: "3",
+  onsiteDaysInOffice: "5",
+  permanentMinExp: "",
+  applyRoleTypeRules: false,
+}
+
+// MC-129: weekly commute time calculation from round-trip minutes and days in office
+function computeWeeklyCommute(
+  mode: string,
+  roundTripMinRaw: string,
+  hybridDaysRaw: string,
+  onsiteDaysRaw: string,
+): { days: number; roundTripMin: number; weeklyMinutes: number; label: string } | null {
+  const norm = mode.trim().toLowerCase()
+  const roundTripMin = Number(roundTripMinRaw)
+  if (!roundTripMinRaw.trim() || !Number.isFinite(roundTripMin) || roundTripMin < 0) {
+    return null
+  }
+  const days =
+    norm === "remote"
+      ? 0
+      : norm === "hybrid"
+        ? Math.min(7, Math.max(0, Number(hybridDaysRaw) || 0))
+        : Math.min(7, Math.max(0, Number(onsiteDaysRaw) || 0))
+  const weeklyMinutes = Math.round(days * roundTripMin)
+  const hrs = Math.round((weeklyMinutes / 60) * 100) / 100
+  const hrsLabel = Number.isInteger(hrs) ? `${hrs} ${hrs === 1 ? "hr" : "hrs"}` : `${hrs} hrs`
+  const label =
+    days === 0
+      ? "0 hrs/week (Remote)"
+      : `${days} × ${roundTripMin} min = ${hrsLabel}/week`
+  return { days, roundTripMin, weeklyMinutes, label }
+}
+
+// MC-130: parse minimum years of experience from listing text and save segmented rules locally
+function parseJobMinYears(expText: string): number | null {
+  const text = (expText || "").trim().toLowerCase()
+  if (!text) return null
+  if (/fresher|entry|0\s*[-–—to]*\s*\d/.test(text)) return 0
+  const m = text.match(/(\d+(?:\.\d+)?)/)
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) ? n : null
+}
+
+interface SegmentedSavedSearch {
+  id: string
+  name: string
+  query: string
+  location: string
+  filters: string[]
+  sort: string
+  permanentMinExp: string
+  applyRoleTypeRules: boolean
+  createdAt: string
+}
+
+function readDiscoveryPrefs(userId?: string): DiscoveryPreferences {
+  try {
+    const raw = localStorage.getItem(`mc_discovery_prefs_${userId || "anon"}`)
+    if (!raw) return DEFAULT_DISCOVERY_PREFS
+    const parsed = JSON.parse(raw) as Partial<DiscoveryPreferences>
+    return {
+      ...DEFAULT_DISCOVERY_PREFS,
+      ...parsed,
+      modePay: { ...DEFAULT_DISCOVERY_PREFS.modePay, ...(parsed.modePay || {}) },
+    }
+  } catch {
+    return DEFAULT_DISCOVERY_PREFS
+  }
+}
+
+function writeDiscoveryPrefs(userId: string | undefined, prefs: DiscoveryPreferences) {
+  try {
+    localStorage.setItem(`mc_discovery_prefs_${userId || "anon"}`, JSON.stringify(prefs))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// MC-127: detect pay frequency and exclude unspecified amounts from normalized salary sort
+function analyzeSalaryFrequency(salaryText: string, salaryMinRaw?: number | null, payPeriod?: PayPeriod) {
+  const quote = { salaryDisplay: salaryText, payPeriod }
+  const annual = annualAmount(salaryMinRaw, quote)
+  return {
+    normalizedAnnualLpa: annual === null ? null : annual / 100_000,
+    unavailableReason: annual !== null ? null : !quotePeriod(quote) && /\d/.test(salaryText)
+      ? "Pay frequency not specified — excluded from normalized salary comparison"
+      : "Comparable salary amount unavailable",
+  }
+}
+
+// MC-142, MC-145, MC-146: local-only application tracking state helpers
+interface CompletedActionRecord {
+  completedAt: string
+  label: string
+}
+
+interface MergedExternalRecord {
+  externalId: string
+  platformAppId: string
+  externalCompany: string
+  externalRole: string
+  notes: string
+  mergedAt: string
+}
+
+interface ExternalStatusCorrection {
+  id: string
+  externalId: string
+  fromStatus: string
+  toStatus: string
+  reason: string
+  correctedAt: string
+  restoredReminder: string
+}
+
+function readLocalJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    if (!raw) return fallback
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+function writeLocalJson(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function getPendingActionForStage(app: CandidateApplication): { key: string; label: string; dueText: string } | null {
+  if (app.stage === "Assessment") {
+    const baseDate = app.stageChangedAt ? new Date(app.stageChangedAt) : new Date()
+    const due = new Date(baseDate.getTime() + 5 * 86_400_000)
+    return {
+      key: "assessment",
+      label: "Complete assigned assessment",
+      dueText: Number.isNaN(due.getTime())
+        ? "Due soon (stage active)"
+        : `Due ${due.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })} (5 days from stage update)`,
+    }
+  }
+  if (app.stage === "Offer") {
+    const baseDate = app.stageChangedAt ? new Date(app.stageChangedAt) : new Date()
+    const due = new Date(baseDate.getTime() + 7 * 86_400_000)
+    return {
+      key: "offer_response",
+      label: "Review and respond to offer",
+      dueText: Number.isNaN(due.getTime())
+        ? "Due soon"
+        : `Due ${due.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}`,
+    }
+  }
+  return null
+}
+
 export function CandidateDashboard() {
   const navigate = useNavigate()
   const { user, refreshMe } = useAuth()
@@ -90,9 +500,10 @@ export function CandidateDashboard() {
     resumeVersions,
     candidateProfile,
     submitApplication,
-  } = useAppState()
+  } = useAppState("jobs", "applications", "resumes", "profile")
   const { events: interviewEvents } = useInterviewCalendar()
   const [saved, setSaved] = useState<string[]>([])
+  const savingJobIdsRef = useRef<Set<string>>(new Set())
   const [prepOpen, setPrepOpen] = useState(false)
   const [articleOpen, setArticleOpen] = useState(false)
   const [toast, setToast] = useState("")
@@ -153,14 +564,38 @@ export function CandidateDashboard() {
     if (applyModalJob) setQuickCoverNote(`Dear ${applyModalJob.company} hiring team, I am applying for the ${applyModalJob.title} role. My profile and attached resume outline my relevant experience, and I would welcome the chance to discuss how I can contribute.`)
   }, [applyModalJob])
   const [selectedCvVersion, setSelectedCvVersion] = useState(
-    () => resumeVersions.find((r) => r.isDefault)?.fileName || resumeVersions[0]?.fileName || "Default Resume",
+    () => resumeVersions.find((r) => r.isDefault)?.id || resumeVersions[0]?.id || "",
   )
+  useEffect(() => {
+    if (resumeVersions.length === 0) return
+    setSelectedCvVersion((prev) =>
+      resumeVersions.some((r) => r.id === prev)
+        ? prev
+        : resumeVersions.find((r) => r.isDefault)?.id || resumeVersions[0]?.id || "",
+    )
+  }, [resumeVersions])
 
-  // Interactive to-dos
+  // Interactive to-dos (persisted per-user in localStorage)
+  const todosStorageKey = `tn-todos-${user?.id || "anon"}`
   const [todos, setTodos] = useState<
     { id: string; text: string; due: string; done: boolean; tag: string }[]
-  >([])
+  >(() => {
+    try {
+      const raw = localStorage.getItem(todosStorageKey)
+      const parsed = raw ? JSON.parse(raw) : null
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  })
   const [newTodoText, setNewTodoText] = useState("")
+  useEffect(() => {
+    try {
+      localStorage.setItem(todosStorageKey, JSON.stringify(todos))
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [todos, todosStorageKey])
 
   // Pipeline Filter
   const [pipelineFilter, setPipelineFilter] = useState<"all" | "interview" | "offer" | "review">("all")
@@ -191,9 +626,8 @@ export function CandidateDashboard() {
     if (!user || user.role !== "CANDIDATE") return
     let active = true
     const token = getToken()
-    if (!token) return
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
-    fetch("/api/candidates/me/saved-jobs", { credentials: "include", headers })
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    fetchWithTimeout("/api/candidates/me/saved-jobs", { credentials: "include", headers })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { savedJobIds?: string[] }
@@ -201,18 +635,25 @@ export function CandidateDashboard() {
           setSaved(data.savedJobIds)
         }
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (active) console.warn("[CandidatePages] load saved jobs failed", err)
+      })
     return () => {
       active = false
     }
   }, [user?.id, user?.role])
 
   const toggleSave = async (jobId: string, title: string) => {
-    const exists = saved.includes(jobId)
-    setSaved(exists ? saved.filter((id) => id !== jobId) : [...saved, jobId])
+    if (savingJobIdsRef.current.has(jobId)) return
+    savingJobIdsRef.current.add(jobId)
+    let wasSaved = false
+    setSaved((prev) => {
+      wasSaved = prev.includes(jobId)
+      return wasSaved ? prev.filter((id) => id !== jobId) : [...prev, jobId]
+    })
     try {
       const token = getToken()
-      const res = await fetch("/api/candidates/me/saved-jobs", {
+      const res = await fetchWithTimeout("/api/candidates/me/saved-jobs", {
         method: "POST",
         credentials: "include",
         headers: {
@@ -226,12 +667,14 @@ export function CandidateDashboard() {
         if (Array.isArray(data.savedJobIds)) setSaved(data.savedJobIds)
         setToast(data.saved ? `Saved ${title}` : `Removed ${title} from saved jobs`)
       } else {
-        setSaved((prev) => (exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
+        setSaved((prev) => (wasSaved ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
         setToast("Unable to sync saved job right now.")
       }
     } catch {
-      setSaved((prev) => (exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
+      setSaved((prev) => (wasSaved ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId)))
       setToast("Unable to sync saved job right now.")
+    } finally {
+      savingJobIdsRef.current.delete(jobId)
     }
   }
 
@@ -257,18 +700,16 @@ export function CandidateDashboard() {
   }
 
   const nowMs = Date.now()
+  const toEventStartMs = (e: { year: number; month: number; day: number; startTime?: string }) => {
+    const [hh, mm] = (e.startTime || "10:00").split(":").map(Number)
+    return new Date(e.year, e.month, e.day, Number.isFinite(hh) ? hh : 10, Number.isFinite(mm) ? mm : 0).getTime()
+  }
   const activeInterviews = interviewEvents
     .filter((e) => {
       if (e.status === "Cancelled" || e.status === "Completed") return false
-      const [hh, mm] = (e.startTime || "10:00").split(":").map(Number)
-      const evMs = new Date(e.year, e.month, e.day, hh || 10, mm || 0).getTime()
-      return evMs >= nowMs - 30 * 60 * 1000
+      return toEventStartMs(e) >= nowMs - 30 * 60 * 1000
     })
-    .sort((a, b) => {
-      const aMs = new Date(a.year, a.month, a.day).getTime()
-      const bMs = new Date(b.year, b.month, b.day).getTime()
-      return aMs - bMs
-    })
+    .sort((a, b) => toEventStartMs(a) - toEventStartMs(b))
   const nextInterview = activeInterviews[0]
 
   const quickLinks: [string, string, typeof FileText, string][] = [
@@ -375,7 +816,10 @@ export function CandidateDashboard() {
     if (!matchesSearch) return false
     if (jobCategory === "match") return job.match >= 60
     if (jobCategory === "remote") return job.location.toLowerCase().includes("remote") || job.location.toLowerCase().includes("hybrid")
-    if (jobCategory === "fintech") return job.company === "CRED" || job.company === "PhonePe" || job.company === "Razorpay"
+    if (jobCategory === "fintech") {
+      const hay = [job.title, job.company, ...(job.tags || [])].join(" ").toLowerCase()
+      return /\b(fintech|payment|payments|bank|banking|lending|credit|crypto|wallet|upi|ai|ml|llm|genai|machine learning|data science)\b/.test(hay)
+    }
     return true
   })
 
@@ -632,6 +1076,8 @@ export function CandidateDashboard() {
           <img
             src={homeImages.interview}
             alt="Candidate preparing for an interview on a laptop"
+            loading="lazy"
+            decoding="async"
           />
         </Card>
 
@@ -1040,7 +1486,7 @@ export function CandidateDashboard() {
               return {
                 day: d.toLocaleDateString("en-US", { weekday: "narrow" }),
                 num: d.getDate(),
-                key: d.toISOString().slice(0, 10),
+                key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`,
                 hasEvent,
                 today: i === 0,
               }
@@ -1207,6 +1653,8 @@ export function CandidateDashboard() {
           <img
             src={homeImages.article}
             alt="Designer sketching on a drawing tablet beside a laptop"
+            loading="lazy"
+            decoding="async"
           />
           <div>
             <span className="eyebrow">Hiring playbook</span>
@@ -1536,22 +1984,28 @@ export function CandidateDashboard() {
                 disabled={quickSubmitting || !quickScreening.complete}
                 onClick={async () => {
                   setQuickSubmitting(true)
-                  const result = await submitApplication({
-                    jobId: applyModalJob.id,
-                    jobTitle: applyModalJob.title,
-                    company: applyModalJob.company,
-                    location: applyModalJob.location,
-                    salary: applyModalJob.salary,
-                    resumeUsed: selectedCvVersion,
-                    resumeId: resumeVersions.find((resume) => resume.fileName === selectedCvVersion)?.id,
-                    coverNote: quickCoverNote.trim() || undefined,
-                    screeningAnswers: quickScreening.answers,
-                  })
-                  setQuickSubmitting(false)
-                  if (!result) { setToast("Application could not be submitted. Please try again."); return }
-                  const comp = applyModalJob.company
-                  setApplyModalJob(null)
-                  setToast(`Application submitted to ${comp}!`)
+                  try {
+                    const result = await submitApplication({
+                      jobId: applyModalJob.id,
+                      jobTitle: applyModalJob.title,
+                      company: applyModalJob.company,
+                      location: applyModalJob.location,
+                      salary: applyModalJob.salary,
+                      resumeUsed: resumeVersions.find((resume) => resume.id === selectedCvVersion)?.fileName || "Default Resume",
+                      resumeId: resumeVersions.find((resume) => resume.id === selectedCvVersion)?.id,
+                      coverNote: quickCoverNote.trim() || undefined,
+                      screeningAnswers: quickScreening.answers,
+                    })
+                    if (!result) { setToast("Application could not be submitted. Please try again."); return }
+                    const comp = applyModalJob.company
+                    setApplyModalJob(null)
+                    setToast(`Application submitted to ${comp}!`)
+                  } catch (err) {
+                    console.warn("Quick application submission failed:", err)
+                    setToast("Application could not be submitted. Please try again.")
+                  } finally {
+                    setQuickSubmitting(false)
+                  }
                 }}
               >
                 <Sparkles size={14} /> Submit Application
@@ -1583,6 +2037,7 @@ export function CandidateDashboard() {
                 </button>
               </div>
               <select
+                aria-label="Select resume version"
                 value={selectedCvVersion}
                 onChange={(e) => setSelectedCvVersion(e.target.value)}
                 className="w-full text-xs p-2.5 bg-white border border-gray-300 rounded-lg text-gray-800 outline-none focus:ring-2 focus:ring-blue-500 font-medium"
@@ -1591,7 +2046,7 @@ export function CandidateDashboard() {
                   <option value="Default Resume">Default Profile Resume</option>
                 ) : (
                   resumeVersions.map((rv) => (
-                    <option key={rv.id} value={rv.fileName}>
+                    <option key={rv.id} value={rv.id}>
                       {rv.fileName} ({rv.isDefault ? "Default · " : ""}{rv.atsScore}% ATS Score)
                     </option>
                   ))
@@ -1608,6 +2063,7 @@ export function CandidateDashboard() {
             <div>
               <span className="text-xs font-bold text-gray-700 block mb-1">AI-Generated Tailored Introduction</span>
               <textarea
+                aria-label="Tailored introduction cover note"
                 value={quickCoverNote}
                 onChange={(event) => setQuickCoverNote(event.target.value)}
                 className="w-full text-xs p-2.5 border border-gray-300 rounded-lg h-24 text-gray-800 outline-none focus:ring-2 focus:ring-blue-500"
@@ -1651,17 +2107,16 @@ export function CandidateDashboard() {
             </div>
 
             <div className="border border-gray-200 rounded-xl p-3">
-              <strong className="block text-gray-900 mb-1 font-bold">Interview Stages Status:</strong>
+              <strong className="block text-gray-900 mb-1 font-bold">Application Status:</strong>
               <div className="space-y-1.5 mt-2">
-                <div className="flex items-center gap-2 text-emerald-700">
-                  <CheckCircle2 size={14} /> Resume Screening — Passed (Top 5%)
-                </div>
-                <div className="flex items-center gap-2 text-emerald-700">
-                  <CheckCircle2 size={14} /> Initial Recruiter Screen — Cleared
-                </div>
                 <div className="flex items-center gap-2 text-indigo-700 font-semibold">
-                  <Clock3 size={14} /> {selectedApp.stage} — In Progress
+                  <Clock3 size={14} /> Current stage: {selectedApp.stage}
                 </div>
+                {selectedApp.appliedDate && (
+                  <div className="flex items-center gap-2 text-gray-600">
+                    <CheckCircle2 size={14} /> Submitted {selectedApp.appliedDate}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1689,8 +2144,13 @@ export function MarketplacePage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [query, setQuery] = useState(() => searchParams.get("q") || "")
   const [saved, setSaved] = useState<string[]>([])
+  const [savedSnapshots, setSavedSnapshots] = useState<Record<string, SavedJobSnapshot>>(() =>
+    readSavedSnapshots(user?.id),
+  )
+  const savingJobIdsRef = useRef<Set<string>>(new Set())
   const [apply, setApply] = useState<string | null>(null)
   const [applyCoverNote, setApplyCoverNote] = useState("")
+  const [shareCareerPassport, setShareCareerPassport] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [selectedResumeId, setSelectedResumeId] = useState("")
   const [jobAlerts, setJobAlerts] = useState<Array<{ id: string; keywords: string; location: string; workMode: string | null; isActive: boolean }>>([])
@@ -1703,7 +2163,111 @@ export function MarketplacePage() {
   const [insightJob, setInsightJob] = useState<string | null>(null)
   const [detailJobId, setDetailJobId] = useState<string | null>(null)
   const [toast, setToast] = useState("")
-  const { jobsList, candidateProfile, resumeVersions, applicationsList, submitApplication } = useAppState()
+  const [prefsOpen, setPrefsOpen] = useState(false)
+  const [prefs, setPrefs] = useState<DiscoveryPreferences>(() => readDiscoveryPrefs(user?.id))
+  const [firstSeenMap, setFirstSeenMap] = useState<Record<string, JobFirstSeenRecord>>(() =>
+    readJobFirstSeen(user?.id),
+  )
+  const [testCoreStart, setTestCoreStart] = useState("19:00")
+  const [testCoreEnd, setTestCoreEnd] = useState("03:00")
+  // MC-130: saved searches with separate rules for permanent vs internship positions (local only)
+  const segmentedSearchKey = `mc_segmented_searches_${user?.id || "anon"}`
+  const [segmentedSearches, setSegmentedSearches] = useState<SegmentedSavedSearch[]>(() =>
+    readLocalJson<SegmentedSavedSearch[]>(segmentedSearchKey, []),
+  )
+  const [segmentedName, setSegmentedName] = useState("")
+  const { jobsList, candidateProfile, resumeVersions, applicationsList, submitApplication } = useAppState("jobs", "applications", "resumes", "profile")
+
+  useEffect(() => {
+    setPrefs(readDiscoveryPrefs(user?.id))
+    setFirstSeenMap(readJobFirstSeen(user?.id))
+    setSegmentedSearches(readLocalJson<SegmentedSavedSearch[]>(segmentedSearchKey, []))
+  }, [user?.id, segmentedSearchKey])
+
+  const saveSegmentedSearch = () => {
+    const trimmed = segmentedName.trim()
+    if (!trimmed) {
+      setToast("Enter a name for the segmented search.")
+      return
+    }
+    const entry: SegmentedSavedSearch = {
+      id: crypto.randomUUID(),
+      name: trimmed,
+      query,
+      location,
+      filters,
+      sort,
+      permanentMinExp: prefs.permanentMinExp,
+      applyRoleTypeRules: prefs.applyRoleTypeRules,
+      createdAt: new Date().toISOString(),
+    }
+    setSegmentedSearches((prev) => {
+      const next = [entry, ...prev]
+      writeLocalJson(segmentedSearchKey, next)
+      return next
+    })
+    setSegmentedName("")
+    setToast(`Saved segmented search "${trimmed}" (local only).`)
+  }
+
+  const applySegmentedSearch = (item: SegmentedSavedSearch) => {
+    setQuery(item.query)
+    setLocation(item.location)
+    setFilters(item.filters)
+    setSort(item.sort)
+    updatePrefs({
+      permanentMinExp: item.permanentMinExp,
+      applyRoleTypeRules: item.applyRoleTypeRules,
+    })
+    setToast(`Applied "${item.name}" with role-type rules.`)
+  }
+
+  const removeSegmentedSearch = (id: string) => {
+    setSegmentedSearches((prev) => {
+      const next = prev.filter((s) => s.id !== id)
+      writeLocalJson(segmentedSearchKey, next)
+      return next
+    })
+  }
+
+  const updatePrefs = (patch: Partial<DiscoveryPreferences>) => {
+    setPrefs((prev) => {
+      const next: DiscoveryPreferences = {
+        ...prev,
+        ...patch,
+        modePay: patch.modePay ? { ...prev.modePay, ...patch.modePay } : prev.modePay,
+      }
+      writeDiscoveryPrefs(user?.id, next)
+      return next
+    })
+  }
+
+  // MC-125: track original posting date vs refreshed content
+  useEffect(() => {
+    if (jobsList.length === 0) return
+    let changed = false
+    const next = { ...firstSeenMap }
+    for (const j of jobsList) {
+      const hash = `${j.title}|${j.salary}|${(j.description || "").trim().slice(0, 200)}`
+      const original = j.createdAt || new Date().toISOString()
+      const existing = next[j.id]
+      if (!existing) {
+        next[j.id] = { originalPostedAt: original, contentHash: hash }
+        changed = true
+      } else if (existing.contentHash !== hash) {
+        next[j.id] = {
+          originalPostedAt: existing.originalPostedAt || original,
+          contentHash: hash,
+          refreshedAt: new Date().toISOString(),
+        }
+        changed = true
+      }
+    }
+    if (changed) {
+      setFirstSeenMap(next)
+      writeJobFirstSeen(user?.id, next)
+    }
+  }, [jobsList, firstSeenMap, user?.id])
 
   useEffect(() => {
     setSearchParams(previous => {
@@ -1742,13 +2306,14 @@ export function MarketplacePage() {
     if (!user || user.role !== "CANDIDATE") return
     let active = true
     const token = getToken()
-    if (!token) return
-    const headers: Record<string, string> = { Authorization: `Bearer ${token}` }
-    fetch("/api/crms/job-alerts", { credentials: "include", headers })
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
+    fetchWithTimeout("/api/crms/job-alerts", { credentials: "include", headers })
       .then((res) => res.ok ? res.json() : null)
       .then((data: { alerts?: typeof jobAlerts } | null) => { if (active && Array.isArray(data?.alerts)) setJobAlerts(data.alerts) })
-      .catch(() => undefined)
-    fetch("/api/candidates/me/saved-jobs", { credentials: "include", headers })
+      .catch((err) => {
+        if (active) console.warn("[CandidatePages] load job alerts failed", err)
+      })
+    fetchWithTimeout("/api/candidates/me/saved-jobs", { credentials: "include", headers })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { savedJobIds?: string[] }
@@ -1756,17 +2321,70 @@ export function MarketplacePage() {
           setSaved(data.savedJobIds)
         }
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (active) console.warn("[CandidatePages] load saved jobs list failed", err)
+      })
     return () => {
       active = false
     }
   }, [user?.id, user?.role])
 
+  useEffect(() => {
+    setSavedSnapshots(readSavedSnapshots(user?.id))
+  }, [user?.id])
+
+  useEffect(() => {
+    if (saved.length === 0 || jobsList.length === 0) return
+    let changed = false
+    const next = { ...savedSnapshots }
+    for (const id of saved) {
+      if (next[id]) continue
+      const match = jobsList.find((j) => j.id === id)
+      if (!match) continue
+      const salNum = (annualAmount(match.salaryMin, { salaryDisplay: match.salary, payPeriod: match.payPeriod }) ?? 0) / 100_000
+      next[id] = {
+        savedAt: new Date().toISOString(),
+        salary: match.salary || "Competitive",
+        salaryMin: Number.isFinite(salNum) ? salNum : 0,
+        location: match.location || "",
+        mode: match.workMode || "",
+        status: match.status || "Active",
+      }
+      changed = true
+    }
+    if (changed) {
+      setSavedSnapshots(next)
+      writeSavedSnapshots(user?.id, next)
+    }
+  }, [saved, jobsList, savedSnapshots, user?.id])
+
+  const acknowledgeSavedChange = (job: { id: string; salary: string; salaryMin: number; location: string; mode: string; status?: string }) => {
+    const next: Record<string, SavedJobSnapshot> = {
+      ...savedSnapshots,
+      [job.id]: {
+        savedAt: new Date().toISOString(),
+        salary: job.salary,
+        salaryMin: job.salaryMin,
+        location: job.location,
+        mode: job.mode,
+        status: job.status || "Active",
+      },
+    }
+    setSavedSnapshots(next)
+    writeSavedSnapshots(user?.id, next)
+    setToast("Saved snapshot updated to current listing.")
+  }
+
   const toggleSaveJob = async (jobId: string, title: string) => {
-    const exists = saved.includes(jobId)
-    setSaved(exists ? saved.filter((id) => id !== jobId) : [...saved, jobId])
+    if (savingJobIdsRef.current.has(jobId)) return
+    savingJobIdsRef.current.add(jobId)
+    let wasSaved = false
+    setSaved((prev) => {
+      wasSaved = prev.includes(jobId)
+      return wasSaved ? prev.filter((id) => id !== jobId) : [...prev, jobId]
+    })
     try {
-      const res = await fetch("/api/candidates/me/saved-jobs", {
+      const res = await fetchWithTimeout("/api/candidates/me/saved-jobs", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json", ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) },
@@ -1775,18 +2393,64 @@ export function MarketplacePage() {
       if (res.ok) {
         const data = (await res.json()) as { savedJobIds?: string[]; saved?: boolean }
         if (Array.isArray(data.savedJobIds)) setSaved(data.savedJobIds)
+        setSavedSnapshots((prev) => {
+          const next = { ...prev }
+          if (data.saved) {
+            const target = jobsList.find((j) => j.id === jobId)
+            const salNum = (annualAmount(target?.salaryMin, { salaryDisplay: target?.salary, payPeriod: target?.payPeriod }) ?? 0) / 100_000
+            next[jobId] = {
+              savedAt: new Date().toISOString(),
+              salary: target?.salary || "Competitive",
+              salaryMin: Number.isFinite(salNum) ? salNum : 0,
+              location: target?.location || "",
+              mode: target?.workMode || "",
+              status: target?.status || "Active",
+            }
+          } else {
+            delete next[jobId]
+          }
+          writeSavedSnapshots(user?.id, next)
+          return next
+        })
         setToast(data.saved ? `Saved ${title}` : `Removed ${title} from saved jobs`)
       } else {
-        setSaved((prev) => exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
+        setSaved((prev) => wasSaved ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
         setToast("Unable to sync saved job right now.")
       }
     } catch {
-      setSaved((prev) => exists ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
+      setSaved((prev) => wasSaved ? [...new Set([...prev, jobId])] : prev.filter((id) => id !== jobId))
       setToast("Unable to sync saved job right now.")
+    } finally {
+      savingJobIdsRef.current.delete(jobId)
     }
   }
   const defaultResume = resumeVersions.find((r) => r.isDefault) || resumeVersions[0]
   const appliedJobIds = new Set(applicationsList.map((app) => app.jobId).filter(Boolean))
+  const getRemoteEligibility = (mode: string, jobLoc: string): { text: string; restricted: boolean; matchesCity: boolean } | null => {
+    const isRemote = mode.toLowerCase() === "remote" || jobLoc.toLowerCase().includes("remote")
+    if (!isRemote) return null
+    const eligible = jobLoc
+      .replace(/\bremote\b/gi, "")
+      .replace(/^[\s·,\-–—/()]+|[\s·,\-–—/()]+$/g, "")
+      .trim()
+    if (!eligible || /^(anywhere|global|worldwide)$/i.test(eligible)) {
+      return { text: "Remote · No region restriction listed", restricted: false, matchesCity: true }
+    }
+    const city = (candidateProfile.city || "").trim()
+    const elLower = eligible.toLowerCase()
+    const cityLower = city.toLowerCase()
+    const matchesCity = Boolean(cityLower && (elLower.includes(cityLower) || cityLower.includes(elLower)))
+    if (matchesCity) {
+      return { text: `Eligible locations: ${eligible} · matches your city (${city})`, restricted: true, matchesCity: true }
+    }
+    return {
+      text: city
+        ? `Eligible locations: ${eligible} · confirm eligibility from ${city}`
+        : `Eligible locations: ${eligible}`,
+      restricted: true,
+      matchesCity: false,
+    }
+  }
   const candSkillSet = new Set(
     (candidateProfile.skills || []).map((s) => s.trim().toLowerCase()).filter(Boolean),
   )
@@ -1796,8 +2460,28 @@ export function MarketplacePage() {
       const skills = j.skills || []
       const hits = skills.filter((s) => candSkillSet.has(s.trim().toLowerCase())).length
       const match = skills.length > 0 && candSkillSet.size > 0 ? Math.round((hits / skills.length) * 100) : 0
-      const missing = skills.find((s) => !candSkillSet.has(s.trim().toLowerCase())) || "None"
-      const salNum = j.salaryMin != null ? j.salaryMin / 100_000 : 0
+      const missing = skills.find((s) => !candSkillSet.has(s.trim().toLowerCase())) || ""
+      const salAnalysis = analyzeSalaryFrequency(j.salary || "", j.salaryMin, j.payPeriod)
+      const salNum = salAnalysis.normalizedAnnualLpa != null ? salAnalysis.normalizedAnnualLpa : 0
+      const descText = `${j.title} ${j.experience || ""} ${j.description || ""}`
+      const coreHours = extractCoreHours(j.description || "")
+      const overlapHours = coreHours
+        ? computeHourOverlap(prefs.schedStart, prefs.schedEnd, coreHours.start, coreHours.end)
+        : null
+      const startWindow = extractStartMonths(descText)
+      const firstSeen = firstSeenMap[j.id]
+      const originalPostedAt = firstSeen?.originalPostedAt || j.createdAt || ""
+      const isRefreshed = Boolean(firstSeen?.refreshedAt)
+      const isInternship =
+        (j.employmentType || "").toLowerCase() === "internship" ||
+        /\bintern(?:ship)?\b/i.test(j.title || "")
+      const minExpYears = parseJobMinYears(j.experience || "")
+      const commute = computeWeeklyCommute(
+        j.workMode || "",
+        prefs.commuteRoundTripMin,
+        prefs.hybridDaysInOffice,
+        prefs.onsiteDaysInOffice,
+      )
       return {
         id: j.id,
         title: j.title,
@@ -1806,14 +2490,25 @@ export function MarketplacePage() {
         location: j.location,
         mode: j.workMode || "",
         employmentType: j.employmentType || "",
+        isInternship,
+        minExpYears,
+        commute,
         salary: j.salary || "Competitive",
         experience: j.experience || "Not specified",
         skills,
         match,
         posted: j.age || "",
         postedDays: j.createdAt ? Math.max(0, Math.floor((Date.now() - Date.parse(j.createdAt)) / 86_400_000)) : 0,
+        originalPostedAt,
+        isRefreshed,
+        needsAnswers: Boolean(j.screeningQuestions?.length),
         openings: j.openings,
         salaryMin: Number.isFinite(salNum) ? salNum : 0,
+        salaryComparable: salAnalysis.normalizedAnnualLpa != null,
+        salaryUnavailableReason: salAnalysis.unavailableReason,
+        coreHours,
+        overlapHours,
+        startWindow,
         applicants: j.applicants,
         missing,
       }
@@ -1835,7 +2530,7 @@ export function MarketplacePage() {
     setAlertSaving(true)
     try {
       const token = getToken()
-      const res = await fetch("/api/crms/job-alerts", {
+      const res = await fetchWithTimeout("/api/crms/job-alerts", {
         method: "POST", credentials: "include",
         headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify({ keywords: query.trim(), location: location.trim(), workMode: alertMode || undefined }),
@@ -1855,7 +2550,21 @@ export function MarketplacePage() {
   )
   const freshnessFilters = filters.filter((item) => ["Today", "Last 3 days", "Last week"].includes(item))
   const employmentFilters = filters.filter((item) => ["Full-time", "Contract", "Internship"].includes(item))
-  const shown = marketJobs
+  const availMonthNum = prefs.availMonth ? Number(prefs.availMonth.split("-")[1]) : null
+  const getModeTarget = (mode: string): number | null => {
+    const raw =
+      mode === "Remote"
+        ? prefs.modePay.Remote
+        : mode === "Hybrid"
+          ? prefs.modePay.Hybrid
+          : mode === "On-site"
+            ? prefs.modePay["On-site"]
+            : ""
+    const n = Number(raw)
+    return raw.trim() !== "" && Number.isFinite(n) && n > 0 ? n : null
+  }
+
+  const baseShown = marketJobs
     .filter((job) =>
       matchesSearchQuery(query, [
         job.title,
@@ -1876,24 +2585,101 @@ export function MarketplacePage() {
     .filter((job) => !employmentFilters.length || employmentFilters.includes(job.employmentType))
     .filter((job) => !freshnessFilters.length || freshnessFilters.some((filter) =>
       job.postedDays <= (filter === "Today" ? 0 : filter === "Last 3 days" ? 2 : 6)))
+    .filter((job) => {
+      if (!availMonthNum) return true
+      if (!job.startWindow) return !prefs.hideUnspecifiedStart
+      return job.startWindow.months.includes(availMonthNum)
+    })
+    .filter((job) => {
+      if (!prefs.modePay.applyFilter) return true
+      const target = getModeTarget(job.mode)
+      if (target == null || !job.salaryComparable) return true
+      return job.salaryMin >= target
+    })
+    // MC-130: apply experience rule only to permanent/non-internship roles so internships stay visible
+    .filter((job) => {
+      if (!prefs.applyRoleTypeRules) return true
+      if (job.isInternship) return true
+      const minReq = Number(prefs.permanentMinExp)
+      if (!prefs.permanentMinExp.trim() || !Number.isFinite(minReq) || minReq <= 0) return true
+      if (job.minExpYears == null) return true
+      return job.minExpYears >= minReq
+    })
     .filter(
       (job) =>
         !salaryFilters.length ||
         salaryFilters.some((filter) =>
-          filter === "20+ LPA"
-            ? job.salaryMin >= 20
-            : filter === "10–20 LPA"
-              ? job.salaryMin >= 10 && job.salaryMin < 20
-              : job.salaryMin < 10,
+          !job.salaryComparable
+            ? false
+            : filter === "20+ LPA"
+              ? job.salaryMin >= 20
+              : filter === "10–20 LPA"
+                ? job.salaryMin >= 10 && job.salaryMin < 20
+                : job.salaryMin < 10,
         ),
     )
-    .sort((a, b) =>
-      sort === "salary"
-        ? b.salaryMin - a.salaryMin
-        : sort === "recent"
-          ? a.postedDays - b.postedDays
-          : b.match - a.match,
-    )
+    .sort((a, b) => {
+      if (sort === "salary") {
+        // MC-127: exclude unspecified pay frequency from normalized salary ordering
+        if (a.salaryComparable !== b.salaryComparable) return a.salaryComparable ? -1 : 1
+        if (!a.salaryComparable && !b.salaryComparable) return b.match - a.match
+        return b.salaryMin - a.salaryMin
+      }
+      return sort === "recent" ? a.postedDays - b.postedDays : b.match - a.match
+    })
+
+  // MC-128: evaluate must-have vs optional preferences for near-match shortlist
+  const evaluatePreferences = (job: (typeof marketJobs)[number]) => {
+    const checks: Array<{ key: string; label: string; tier: "must" | "optional"; passed: boolean }> = []
+    if (prefs.preferredMode) {
+      checks.push({
+        key: "mode",
+        label: `${prefs.preferredMode} mode`,
+        tier: prefs.tierMode,
+        passed: job.mode === prefs.preferredMode,
+      })
+    }
+    const payTarget = getModeTarget(job.mode)
+    if (payTarget != null) {
+      checks.push({
+        key: "pay",
+        label: `≥ ${payTarget} LPA (${job.mode || "mode"})`,
+        tier: prefs.tierPay,
+        passed: job.salaryComparable ? job.salaryMin >= payTarget : false,
+      })
+    }
+    if (availMonthNum) {
+      checks.push({
+        key: "avail",
+        label: `Accepts ${MONTH_ABBR[availMonthNum - 1].toUpperCase()} start`,
+        tier: prefs.tierAvail,
+        passed: job.startWindow ? job.startWindow.months.includes(availMonthNum) : false,
+      })
+    }
+    const mustFailed = checks.filter((c) => c.tier === "must" && !c.passed)
+    const optionalMissed = checks.filter((c) => c.tier === "optional" && !c.passed)
+    return { checks, mustPassed: mustFailed.length === 0, optionalMissed }
+  }
+
+  const hasTieredPrefs = Boolean(
+    prefs.preferredMode ||
+      getModeTarget("Remote") != null ||
+      getModeTarget("Hybrid") != null ||
+      getModeTarget("On-site") != null ||
+      availMonthNum,
+  )
+  const shown = hasTieredPrefs
+    ? baseShown.filter((job) => {
+        const ev = evaluatePreferences(job)
+        return ev.mustPassed && ev.optionalMissed.length === 0
+      })
+    : baseShown
+  const nearMatches = hasTieredPrefs
+    ? baseShown
+        .map((job) => ({ job, ev: evaluatePreferences(job) }))
+        .filter(({ ev }) => ev.mustPassed && ev.optionalMissed.length === 1)
+    : []
+  const sampleOverlap = computeHourOverlap(prefs.schedStart, prefs.schedEnd, testCoreStart, testCoreEnd)
   const suggestions = Array.from(new Set(marketJobs.flatMap(job => [job.title, ...job.skills]))).sort()
   const correction = !shown.length ? suggestSearchSpelling(query, suggestions) : null
   const toggleFilter = (filter: string) =>
@@ -1906,6 +2692,93 @@ export function MarketplacePage() {
   const selectedApplyJob = marketJobs.find((job) => job.id === apply)
   const applyScreening = useScreeningAnswers(apply || undefined, jobsList.find((job) => job.id === apply)?.screeningQuestions)
   const comparedJobs = marketJobs.filter((job) => compare.includes(job.id))
+  const applyLock = useRef(false)
+  type Listing = (typeof marketJobs)[number]
+  const quickResume = defaultResume?.isDefault && !defaultResume.id.startsWith("cv-ver-") ? defaultResume : null
+  const canApplyNow = (job: Listing) =>
+    Boolean(quickResume && !job.id.startsWith("job-") && !job.needsAnswers && job.openings !== 0 && !appliedJobIds.has(job.id))
+  const sendApplication = async (targetJob: Listing | undefined, instant: boolean) => {
+    if (applyLock.current) return
+    if (!targetJob) {
+      setApply(null)
+      return
+    }
+    if (instant && !canApplyNow(targetJob)) return
+    const chosenResume = instant ? defaultResume : resumeVersions.find((r) => r.id === selectedResumeId) || defaultResume
+    applyLock.current = true
+    setSubmitting(true)
+    try {
+      const result = await submitApplication({
+        jobId: targetJob.id,
+        jobTitle: targetJob.title,
+        company: targetJob.company,
+        location: targetJob.location,
+        salary: targetJob.salary,
+        resumeId: chosenResume && !chosenResume.id.startsWith("cv-ver-") ? chosenResume.id : undefined,
+        resumeUsed: chosenResume?.title || "Default Profile Resume",
+        coverNote: instant ? undefined : applyCoverNote.trim() || undefined,
+        shareCareerPassport: instant ? false : shareCareerPassport,
+        screeningAnswers: instant ? undefined : applyScreening.answers,
+      })
+      if (!result) { setToast("Application could not be submitted. Please try again."); return }
+      const fullJob = jobsList.find((j) => j.id === targetJob.id)
+      const existingSnaps = readAppJobSnapshots(user?.id)
+      const snapshot: ApplicationJobSnapshot = {
+        capturedAt: new Date().toISOString(),
+        jobId: targetJob.id,
+        title: targetJob.title,
+        company: targetJob.company,
+        location: targetJob.location,
+        salary: targetJob.salary,
+        experience: targetJob.experience,
+        skills: targetJob.skills || [],
+        description: fullJob?.description || "",
+        isBaseline: false,
+      }
+      if (typeof result === "object" && result && "id" in result && typeof (result as { id?: unknown }).id === "string") {
+        existingSnaps[(result as { id: string }).id] = snapshot
+      }
+      existingSnaps[targetJob.id] = snapshot
+      writeAppJobSnapshots(user?.id, existingSnaps)
+      setToast(`Application submitted to ${targetJob.company} for ${targetJob.title}`)
+      setApply(null)
+    } catch (err) {
+      console.warn("Application submission failed:", err)
+      setToast("Application could not be submitted. Please try again.")
+    } finally {
+      applyLock.current = false
+      setSubmitting(false)
+    }
+  }
+  function applicationActions(job: Listing) {
+    const applied = appliedJobIds.has(job.id)
+    const instant = canApplyNow(job)
+    return (
+      <span className="inline-flex flex-wrap items-center justify-end gap-2">
+        <Button
+          variant={instant ? "secondary" : "primary"}
+          disabled={submitting || applied || job.openings === 0}
+          onClick={() => {
+            setSelectedResumeId(defaultResume?.id || "")
+            setApplyCoverNote("")
+            setApply(job.id)
+          }}
+        >
+          {applied ? "Applied" : job.openings === 0 ? "Position filled" : instant ? "Review first" : "Easy apply"}
+        </Button>
+        {instant && quickResume && (
+          <Button
+            disabled={submitting}
+            title={`1-Click Apply immediately using your default CV (${quickResume.fileName})`}
+            aria-label={`1-Click Apply to ${job.title} at ${job.company} with ${quickResume.fileName}`}
+            onClick={() => void sendApplication(job, true)}
+          >
+            1-Click Apply
+          </Button>
+        )}
+      </span>
+    )
+  }
 
   return (
     <>
@@ -1953,11 +2826,268 @@ export function MarketplacePage() {
           Search jobs
         </Button>
       </Card>
-      <div className="mb-4">
+      <div className="mb-4 space-y-2">
+        {quickResume && (
+          <p className="break-words text-xs text-[var(--muted)]">
+            <strong>1-Click Apply</strong> sends {quickResume.fileName} immediately without a cover note or career passport.
+            Choose <strong>Review first</strong> to change what you share.
+          </p>
+        )}
         <CandidateSavedSearches settings={{ query, location, filters, sort }} onApply={(search) => {
           setQuery(search.query); setLocation(search.location); setFilters(search.filters); setSort(search.sort)
           setToast("Saved search restored.")
         }} />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="secondary" onClick={() => setPrefsOpen((o) => !o)}>
+            <Clock3 className="h-3.5 w-3.5" /> {prefsOpen ? "Hide" : "Show"} schedule, pay &amp; near-match preferences
+          </Button>
+          <span className="text-[11px] text-[var(--muted)]">
+            Local only — saved in this browser
+          </span>
+        </div>
+        {prefsOpen && (
+          <Card className="p-4 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              {/* MC-122: working-hour overlap */}
+              <div className="space-y-2">
+                <strong className="block text-[var(--ink)]">Working-hour overlap (local)</strong>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block text-[var(--muted)]">
+                    Your start
+                    <Input type="time" value={prefs.schedStart} onChange={(e) => updatePrefs({ schedStart: e.target.value })} />
+                  </label>
+                  <label className="block text-[var(--muted)]">
+                    Your end
+                    <Input type="time" value={prefs.schedEnd} onChange={(e) => updatePrefs({ schedEnd: e.target.value })} />
+                  </label>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block text-[var(--muted)]">
+                    Employer core start
+                    <Input type="time" value={testCoreStart} onChange={(e) => setTestCoreStart(e.target.value)} />
+                  </label>
+                  <label className="block text-[var(--muted)]">
+                    Employer core end
+                    <Input type="time" value={testCoreEnd} onChange={(e) => setTestCoreEnd(e.target.value)} />
+                  </label>
+                </div>
+                <p className="text-[11px] text-[var(--muted)]">
+                  Overlap preview (supports overnight shifts):{" "}
+                  <strong className="text-[var(--ink)]">{sampleOverlap == null ? "—" : `${sampleOverlap} hrs`}</strong>
+                </p>
+              </div>
+
+              {/* MC-123: availability start window + MC-128 tier */}
+              <div className="space-y-2">
+                <strong className="block text-[var(--ink)]">Availability start window (local)</strong>
+                <label className="block text-[var(--muted)]">
+                  Available from month
+                  <Input
+                    type="month"
+                    value={prefs.availMonth}
+                    onChange={(e) => updatePrefs({ availMonth: e.target.value })}
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-[var(--muted)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={prefs.hideUnspecifiedStart}
+                    onChange={(e) => updatePrefs({ hideUnspecifiedStart: e.target.checked })}
+                  />
+                  Hide roles with unspecified start window
+                </label>
+                <label className="block text-[var(--muted)]">
+                  Availability tier
+                  <Select
+                    value={prefs.tierAvail}
+                    onChange={(e) => updatePrefs({ tierAvail: e.target.value === "must" ? "must" : "optional" })}
+                  >
+                    <option value="optional">Optional (near-match eligible)</option>
+                    <option value="must">Must-have</option>
+                  </Select>
+                </label>
+              </div>
+
+              {/* MC-126: mode-specific pay expectations + MC-128 tiers */}
+              <div className="space-y-2">
+                <strong className="block text-[var(--ink)]">Pay expectations by mode (LPA, local)</strong>
+                <div className="grid grid-cols-3 gap-2">
+                  {(["Remote", "Hybrid", "On-site"] as const).map((m) => (
+                    <label key={m} className="block text-[var(--muted)]">
+                      {m}
+                      <Input
+                        type="number"
+                        min={0}
+                        placeholder="Min"
+                        value={prefs.modePay[m]}
+                        onChange={(e) => updatePrefs({ modePay: { ...prefs.modePay, [m]: e.target.value } })}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-[var(--muted)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={prefs.modePay.applyFilter}
+                    onChange={(e) => updatePrefs({ modePay: { ...prefs.modePay, applyFilter: e.target.checked } })}
+                  />
+                  Exclude jobs below mode target
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="block text-[var(--muted)]">
+                    Preferred mode
+                    <Select
+                      value={prefs.preferredMode}
+                      onChange={(e) => updatePrefs({ preferredMode: e.target.value as DiscoveryPreferences["preferredMode"] })}
+                    >
+                      <option value="">Any mode</option>
+                      <option value="Remote">Remote</option>
+                      <option value="Hybrid">Hybrid</option>
+                      <option value="On-site">On-site</option>
+                    </Select>
+                  </label>
+                  <label className="block text-[var(--muted)]">
+                    Mode / Pay tier
+                    <div className="flex gap-1">
+                      <Select
+                        aria-label="Work mode preference tier"
+                        value={prefs.tierMode}
+                        onChange={(e) => updatePrefs({ tierMode: e.target.value === "must" ? "must" : "optional" })}
+                      >
+                        <option value="must">Mode: Must</option>
+                        <option value="optional">Mode: Opt</option>
+                      </Select>
+                      <Select
+                        aria-label="Pay preference tier"
+                        value={prefs.tierPay}
+                        onChange={(e) => updatePrefs({ tierPay: e.target.value === "must" ? "must" : "optional" })}
+                      >
+                        <option value="must">Pay: Must</option>
+                        <option value="optional">Pay: Opt</option>
+                      </Select>
+                    </div>
+                  </label>
+                </div>
+              </div>
+            </div>
+            {/* MC-129: commute comparison & MC-130: separate rules for internships vs permanent roles */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs border-t border-[var(--border)] pt-3">
+              <div className="space-y-2">
+                <strong className="block text-[var(--ink)]">Commute comparison (local)</strong>
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="block text-[var(--muted)]">
+                    Round-trip (min)
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="e.g. 40"
+                      value={prefs.commuteRoundTripMin}
+                      onChange={(e) => updatePrefs({ commuteRoundTripMin: e.target.value })}
+                    />
+                  </label>
+                  <label className="block text-[var(--muted)]">
+                    Hybrid days/wk
+                    <Input
+                      type="number"
+                      min={0}
+                      max={7}
+                      value={prefs.hybridDaysInOffice}
+                      onChange={(e) => updatePrefs({ hybridDaysInOffice: e.target.value })}
+                    />
+                  </label>
+                  <label className="block text-[var(--muted)]">
+                    On-site days/wk
+                    <Input
+                      type="number"
+                      min={0}
+                      max={7}
+                      value={prefs.onsiteDaysInOffice}
+                      onChange={(e) => updatePrefs({ onsiteDaysInOffice: e.target.value })}
+                    />
+                  </label>
+                </div>
+                {(() => {
+                  const preview = computeWeeklyCommute(
+                    "Hybrid",
+                    prefs.commuteRoundTripMin,
+                    prefs.hybridDaysInOffice,
+                    prefs.onsiteDaysInOffice,
+                  )
+                  return (
+                    <p className="text-[11px] text-[var(--muted)]">
+                      Hybrid estimate:{" "}
+                      <strong className="text-[var(--ink)]">{preview ? preview.label : "Enter round-trip minutes"}</strong>
+                    </p>
+                  )
+                })()}
+              </div>
+              <div className="space-y-2">
+                <strong className="block text-[var(--ink)]">Internship vs. permanent rules (local)</strong>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="block text-[var(--muted)] w-44">
+                    Permanent min exp (yrs)
+                    <Input
+                      type="number"
+                      min={0}
+                      placeholder="e.g. 2"
+                      value={prefs.permanentMinExp}
+                      onChange={(e) => updatePrefs({ permanentMinExp: e.target.value })}
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-[var(--muted)] cursor-pointer pt-4">
+                    <input
+                      type="checkbox"
+                      checked={prefs.applyRoleTypeRules}
+                      onChange={(e) => updatePrefs({ applyRoleTypeRules: e.target.checked })}
+                    />
+                    Apply only to permanent roles (keep internships visible)
+                  </label>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Input
+                    aria-label="Segmented saved search name"
+                    placeholder="Name this role-type search"
+                    value={segmentedName}
+                    onChange={(e) => setSegmentedName(e.target.value)}
+                    className="w-52"
+                  />
+                  <Button variant="secondary" className="h-8 px-2.5 text-xs" onClick={saveSegmentedSearch}>
+                    Save rule search
+                  </Button>
+                </div>
+                {segmentedSearches.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {segmentedSearches.map((item) => (
+                      <span
+                        key={item.id}
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px]"
+                      >
+                        <button
+                          type="button"
+                          className="font-medium text-[var(--ink)] hover:text-[#0369A1] cursor-pointer"
+                          onClick={() => applySegmentedSearch(item)}
+                        >
+                          {item.name}
+                        </button>
+                        <span className="text-[var(--muted)]">
+                          {item.applyRoleTypeRules && item.permanentMinExp ? `(Perm ≥${item.permanentMinExp}y)` : ""}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${item.name}`}
+                          className="text-[var(--muted)] hover:text-red-600 cursor-pointer"
+                          onClick={() => removeSegmentedSearch(item.id)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </Card>
+        )}
       </div>
       <div id="marketplace-results" className="market-layout reference-market-layout grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-5 items-start">
         <aside>
@@ -2056,12 +3186,115 @@ export function MarketplacePage() {
                 <span className="inline-flex items-center gap-1.5">
                   <BriefcaseBusiness className="h-3.5 w-3.5 shrink-0" /> {job.experience}
                 </span>
+                {job.originalPostedAt && (
+                  <span className="inline-flex items-center gap-1">
+                    {job.isRefreshed ? (
+                      <Badge tone="amber">Refreshed · Orig. posted {formatShortDate(job.originalPostedAt)}</Badge>
+                    ) : job.postedDays <= 3 ? (
+                      <Badge tone="green">New opening · Posted {formatShortDate(job.originalPostedAt)}</Badge>
+                    ) : (
+                      <span>Posted {formatShortDate(job.originalPostedAt)}</span>
+                    )}
+                  </span>
+                )}
               </div>
+              {/* MC-122, MC-123, MC-126, MC-127 inline transparency notes */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {job.salaryUnavailableReason && (
+                  <span className="rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-slate-700">
+                    {job.salaryUnavailableReason}
+                  </span>
+                )}
+                {(() => {
+                  const target = getModeTarget(job.mode)
+                  if (target == null || !job.salaryComparable) return null
+                  const meets = job.salaryMin >= target
+                  return (
+                    <span
+                      className={`rounded-md border px-2 py-0.5 font-medium ${
+                        meets
+                          ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                          : "bg-amber-50 border-amber-200 text-amber-800"
+                      }`}
+                    >
+                      {meets
+                        ? `Meets ${job.mode} target (≥ ${target} LPA)`
+                        : `Below ${job.mode} target (${target} LPA)`}
+                    </span>
+                  )
+                })()}
+                {job.coreHours && job.overlapHours != null && (
+                  <span className="rounded-md bg-sky-50 border border-sky-200 px-2 py-0.5 text-sky-800">
+                    Core hours {job.coreHours.start}–{job.coreHours.end} · {job.overlapHours}h overlap
+                  </span>
+                )}
+                {job.startWindow && (
+                  <span className="rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-indigo-800">
+                    Start window: {job.startWindow.label}
+                  </span>
+                )}
+                {job.commute && (
+                  <span className="rounded-md bg-violet-50 border border-violet-200 px-2 py-0.5 text-violet-800">
+                    Est. commute: {job.commute.label}
+                  </span>
+                )}
+              </div>
+              {(() => {
+                const eligibility = getRemoteEligibility(job.mode, job.location)
+                if (!eligibility) return null
+                return (
+                  <p
+                    className={`text-xs font-medium flex items-center gap-1.5 rounded-lg px-2.5 py-1 border w-fit ${
+                      !eligibility.restricted
+                        ? "bg-slate-50 border-slate-200 text-slate-600"
+                        : eligibility.matchesCity
+                          ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                          : "bg-amber-50 border-amber-200 text-amber-800"
+                    }`}
+                  >
+                    <MapPin className="h-3.5 w-3.5 shrink-0" />
+                    {eligibility.text}
+                  </p>
+                )
+              })()}
               <div className="market-skill-row flex flex-wrap items-center gap-1.5">
                 {job.skills.map((skill) => (
                   <Badge key={skill}>{skill}</Badge>
                 ))}
               </div>
+              {saved.includes(job.id) && (() => {
+                const snap = savedSnapshots[job.id]
+                const changes = getSavedJobChanges(snap, {
+                  salary: job.salary,
+                  salaryMin: job.salaryMin,
+                  location: job.location,
+                  mode: job.mode,
+                  status: jobsList.find((j) => j.id === job.id)?.status || "Active",
+                })
+                if (changes.length === 0) return null
+                return (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <strong className="font-semibold block">
+                        Changed since saved {formatShortDate(snap?.savedAt)}
+                      </strong>
+                      <span>{changes.join(" · ")}</span>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      className="h-7 px-2 text-xs text-amber-900"
+                      onClick={() =>
+                        acknowledgeSavedChange({
+                          ...job,
+                          status: jobsList.find((j) => j.id === job.id)?.status || "Active",
+                        })
+                      }
+                    >
+                      Mark seen
+                    </Button>
+                  </div>
+                )
+              })()}
               <div className="market-job-foot flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[var(--border)]">
                 <span className="compare-control inline-flex items-center gap-2 text-xs text-[var(--muted)]">
                   <Input
@@ -2090,21 +3323,12 @@ export function MarketplacePage() {
                       className={saved.includes(job.id) ? "filled" : ""}
                     />
                   </Button>
-                  <Button
-                    disabled={appliedJobIds.has(job.id) || job.openings === 0}
-                    onClick={() => {
-                      setSelectedResumeId(defaultResume?.id || "")
-                      setApplyCoverNote("")
-                      setApply(job.id)
-                    }}
-                  >
-                    {appliedJobIds.has(job.id) ? "Applied" : job.openings === 0 ? "Position filled" : "Easy apply"}
-                  </Button>
+                  {applicationActions(job)}
                 </span>
               </div>
             </Card>
           ))}
-          {!shown.length && (
+          {!shown.length && nearMatches.length === 0 && (
             <Card className="market-no-results flex flex-col items-center justify-center text-center gap-3 p-10">
               <Search className="h-8 w-8 text-[var(--muted)]" />
               <h2 className="text-lg font-bold text-[var(--ink)]">No exact matches found</h2>
@@ -2114,6 +3338,42 @@ export function MarketplacePage() {
                 Clear search
               </Button>
             </Card>
+          )}
+          {/* MC-128: Near-match shortlist (meets all must-haves, misses exactly one optional preference) */}
+          {nearMatches.length > 0 && (
+            <div className="pt-4 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[var(--ink)]">
+                  Near-match shortlist ({nearMatches.length})
+                </h3>
+                <span className="text-[11px] text-[var(--muted)]">
+                  Meets every must-have preference · misses 1 optional preference
+                </span>
+              </div>
+              {nearMatches.map(({ job, ev }) => (
+                <Card className="p-4 flex flex-wrap items-center justify-between gap-3 border-dashed" key={`near-${job.id}`}>
+                  <div className="min-w-0 space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setDetailJobId(job.id)}
+                      className="text-left font-bold text-sm text-[var(--ink)] hover:text-[#0369A1] cursor-pointer"
+                    >
+                      {job.title}
+                    </button>
+                    <p className="text-xs text-[var(--muted)]">
+                      {job.company} · {job.location} · {job.mode} · {job.salary}
+                    </p>
+                    <p className="text-[11px] text-amber-800">
+                      Misses optional preference: <strong>{ev.optionalMissed[0]?.label}</strong>
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Badge tone="amber">Near match</Badge>
+                    {applicationActions(job)}
+                  </div>
+                </Card>
+              ))}
+            </div>
           )}
         </section>
       </div>
@@ -2158,12 +3418,23 @@ export function MarketplacePage() {
               Close
             </Button>
             <Button
+              disabled={
+                !selectedInsight ||
+                appliedJobIds.has(selectedInsight.id) ||
+                selectedInsight.openings === 0
+              }
               onClick={() => {
+                setApplyCoverNote("")
+                setSelectedResumeId(defaultResume?.id || "")
                 setApply(selectedInsight?.id || null)
                 setInsightJob(null)
               }}
             >
-              Apply with this profile
+              {selectedInsight && appliedJobIds.has(selectedInsight.id)
+                ? "Already applied"
+                : selectedInsight?.openings === 0
+                  ? "Position filled"
+                  : "Apply with this profile"}
             </Button>
           </>
         }
@@ -2314,31 +3585,7 @@ export function MarketplacePage() {
             </Button>
             <Button
               disabled={submitting || !applyScreening.complete}
-              onClick={async () => {
-                const targetJob = selectedApplyJob
-                if (!targetJob) {
-                  setApply(null)
-                  return
-                }
-                const chosenResume =
-                  resumeVersions.find((r) => r.id === selectedResumeId) || defaultResume
-                setSubmitting(true)
-                const result = await submitApplication({
-                  jobId: targetJob.id,
-                  jobTitle: targetJob.title,
-                  company: targetJob.company,
-                  location: targetJob.location,
-                  salary: targetJob.salary,
-                  resumeId: chosenResume && !chosenResume.id.startsWith("cv-ver-") ? chosenResume.id : undefined,
-                  resumeUsed: chosenResume?.title || "Default Profile Resume",
-                  coverNote: applyCoverNote.trim() || undefined,
-                  screeningAnswers: applyScreening.answers,
-                })
-                setSubmitting(false)
-                if (!result) { setToast("Application could not be submitted. Please try again."); return }
-                setToast(`Application submitted to ${targetJob.company} for ${targetJob.title}`)
-                setApply(null)
-              }}
+              onClick={() => void sendApplication(selectedApplyJob, false)}
             >
               Submit application
             </Button>
@@ -2382,7 +3629,11 @@ export function MarketplacePage() {
           />
         </label>
         <label className="application-consent-row">
-          <Input type="checkbox" defaultChecked />
+          <Input
+            type="checkbox"
+            checked={shareCareerPassport}
+            onChange={(e) => setShareCareerPassport(e.target.checked)}
+          />
           <span>
             <strong>Share my verified Career Passport</strong>
             <small>
@@ -2397,7 +3648,16 @@ export function MarketplacePage() {
         const detail = marketJobs.find((j) => j.id === detailJobId)
         if (!detail) return null
         return (
-          <div className="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-white border-l border-gray-200 shadow-2xl p-6 overflow-y-auto space-y-5">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${detail.title} at ${detail.company}`}
+            tabIndex={-1}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") closeDetailDrawer()
+            }}
+            className="fixed inset-y-0 right-0 z-50 w-full max-w-md bg-white border-l border-gray-200 shadow-2xl p-6 overflow-y-auto space-y-5"
+          >
             <div className="flex items-start justify-between gap-3 border-b border-gray-100 pb-4">
               <div>
                 <Badge tone="green">{detail.match}% Match</Badge>
@@ -2469,7 +3729,7 @@ function ApplicationHistory({ applicationId }: { applicationId: string }) {
     setHistory(null)
     setError("")
     const token = getToken()
-    void fetch(`/api/applications/${encodeURIComponent(applicationId)}/history`, {
+    void fetchWithTimeout(`/api/applications/${encodeURIComponent(applicationId)}/history`, {
       credentials: "include", signal: controller.signal,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     }).then(async (res) => {
@@ -2490,11 +3750,322 @@ function ApplicationHistory({ applicationId }: { applicationId: string }) {
 }
 
 export function CandidateApplicationsPage() {
-  const { applicationsList, withdrawApplication } = useAppState()
+  const { user } = useAuth()
+  const { applicationsList, jobsList, withdrawApplication } = useAppState("applications", "jobs")
+  const { events: interviewEvents } = useInterviewCalendar()
+  const [appSnapshots, setAppSnapshots] = useState<Record<string, ApplicationJobSnapshot>>(() =>
+    readAppJobSnapshots(user?.id),
+  )
+  useEffect(() => {
+    setAppSnapshots(readAppJobSnapshots(user?.id))
+  }, [user?.id])
+  useEffect(() => {
+    if (applicationsList.length === 0 || jobsList.length === 0) return
+    let changed = false
+    const next = { ...appSnapshots }
+    for (const app of applicationsList) {
+      if (next[app.id] || (app.jobId && next[app.jobId])) continue
+      const match = app.jobId
+        ? jobsList.find((j) => j.id === app.jobId)
+        : jobsList.find(
+            (j) =>
+              j.title.trim().toLowerCase() === app.jobTitle.trim().toLowerCase() &&
+              j.company.trim().toLowerCase() === app.company.trim().toLowerCase(),
+          )
+      if (!match) continue
+      next[app.id] = {
+        capturedAt: new Date().toISOString(),
+        jobId: match.id,
+        title: match.title,
+        company: match.company,
+        location: match.location,
+        salary: match.salary,
+        experience: match.experience,
+        skills: match.skills || [],
+        description: match.description || "",
+        isBaseline: true,
+      }
+      changed = true
+    }
+    if (changed) {
+      setAppSnapshots(next)
+      writeAppJobSnapshots(user?.id, next)
+    }
+  }, [applicationsList, jobsList, appSnapshots, user?.id])
   const [statusFilter, setStatusFilter] = useState("All")
   const [search, setSearch] = useState("")
   const [detailApp, setDetailApp] = useState<CandidateApplication | null>(null)
+  const [withdrawModalCompany, setWithdrawModalCompany] = useState<string | null>(null)
+  const [withdrawTargetId, setWithdrawTargetId] = useState("")
+  const [withdrawing, setWithdrawing] = useState(false)
+  const [withdrawNotice, setWithdrawNotice] = useState("")
+  // MC-142: completed applicant actions (local only)
+  const completedActionsKey = `mc_app_completed_actions_${user?.id || "anon"}`
+  const [completedActions, setCompletedActions] = useState<Record<string, CompletedActionRecord>>(() =>
+    readLocalJson<Record<string, CompletedActionRecord>>(completedActionsKey, {}),
+  )
+  // MC-145: merge external applications with matching platform applications (local notes & merge map)
+  const [externalApps, setExternalApps] = useState<ExternalApplication[]>([])
+  const mergedExtKey = `mc_merged_ext_apps_${user?.id || "anon"}`
+  const [mergedExt, setMergedExt] = useState<Record<string, MergedExternalRecord>>(() =>
+    readLocalJson<Record<string, MergedExternalRecord>>(mergedExtKey, {}),
+  )
+  // MC-146: dated corrections for self-reported external statuses + reminder state restore (local only)
+  const correctionsKey = `mc_ext_status_corrections_${user?.id || "anon"}`
+  const [corrections, setCorrections] = useState<ExternalStatusCorrection[]>(() =>
+    readLocalJson<ExternalStatusCorrection[]>(correctionsKey, []),
+  )
+  const extRemindersKey = `mc_ext_reminder_state_${user?.id || "anon"}`
+  const [extReminders, setExtReminders] = useState<Record<string, string>>(() =>
+    readLocalJson<Record<string, string>>(extRemindersKey, {}),
+  )
+  const [correctingExtId, setCorrectingExtId] = useState<string | null>(null)
+  const [correctToStage, setCorrectToStage] = useState("Applied")
+  const [correctReason, setCorrectReason] = useState("")
+  const [editingNoteAppId, setEditingNoteAppId] = useState<string | null>(null)
+  const [noteDraft, setNoteDraft] = useState("")
+  // MC-149: compact personal application export modal state
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exportCopied, setExportCopied] = useState(false)
+  // MC-150: subscribe only to decision-required changes per application (local only)
+  const decisionOnlyKey = `mc_app_decision_only_${user?.id || "anon"}`
+  const [decisionOnlyMap, setDecisionOnlyMap] = useState<Record<string, boolean>>(() =>
+    readLocalJson<Record<string, boolean>>(decisionOnlyKey, {}),
+  )
+
+  useEffect(() => {
+    setCompletedActions(readLocalJson(completedActionsKey, {}))
+    setMergedExt(readLocalJson(mergedExtKey, {}))
+    setCorrections(readLocalJson(correctionsKey, []))
+    setExtReminders(readLocalJson(extRemindersKey, {}))
+    setDecisionOnlyMap(readLocalJson(decisionOnlyKey, {}))
+  }, [completedActionsKey, mergedExtKey, correctionsKey, extRemindersKey, decisionOnlyKey])
+
+  const toggleDecisionOnly = (appId: string) => {
+    setDecisionOnlyMap((prev) => {
+      const next = { ...prev, [appId]: !prev[appId] }
+      writeLocalJson(decisionOnlyKey, next)
+      return next
+    })
+  }
+
+  // MC-149: group applications by company with each application appearing once and its dated interview rounds
+  const groupedExportData = (() => {
+    const byCompany = new Map<
+      string,
+      Array<{
+        applicationId: string
+        jobTitle: string
+        stage: string
+        appliedDate: string
+        location: string
+        rounds: Array<{ roundType: string; date: string; time: string; status: string }>
+      }>
+    >()
+    for (const app of applicationsList) {
+      const companyKey = app.company.trim() || "Unknown company"
+      const matchedRounds = interviewEvents
+        .filter((ev) => {
+          if (ev.type !== "interview") return false
+          if (ev.applicationId) return ev.applicationId === app.id
+          return (
+            ev.company.trim().toLowerCase() === app.company.trim().toLowerCase() &&
+            ev.role.trim().toLowerCase() === app.jobTitle.trim().toLowerCase()
+          )
+        })
+        .sort((a, b) => {
+          const da = new Date(a.year, a.month, a.day).getTime()
+          const db = new Date(b.year, b.month, b.day).getTime()
+          return da - db
+        })
+        .map((ev) => ({
+          roundType: ev.roundType || ev.title || "Interview",
+          date: new Date(ev.year, ev.month, ev.day).toLocaleDateString("en-IN", {
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+          }),
+          time: ev.timeLabel || ev.startTime || "",
+          status: ev.status,
+        }))
+      const list = byCompany.get(companyKey) || []
+      list.push({
+        applicationId: app.id,
+        jobTitle: app.jobTitle,
+        stage: app.stage,
+        appliedDate: app.appliedDate,
+        location: app.location,
+        rounds: matchedRounds,
+      })
+      byCompany.set(companyKey, list)
+    }
+    return Array.from(byCompany.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([company, apps]) => ({ company, apps }))
+  })()
+
+  const buildExportText = () => {
+    const lines: string[] = [
+      `Personal Application Summary (${new Date().toLocaleDateString("en-IN")})`,
+      "Grouped by company and interview round",
+      "",
+    ]
+    for (const group of groupedExportData) {
+      lines.push(`## ${group.company}`)
+      for (const app of group.apps) {
+        lines.push(`- ${app.jobTitle} | Stage: ${app.stage} | Applied: ${app.appliedDate} | ${app.location}`)
+        if (app.rounds.length === 0) {
+          lines.push(`  • No interview rounds recorded`)
+        } else {
+          app.rounds.forEach((r, idx) => {
+            lines.push(`  • Round ${idx + 1}: ${r.roundType} — ${r.date}${r.time ? ` ${r.time}` : ""} (${r.status})`)
+          })
+        }
+      }
+      lines.push("")
+    }
+    return lines.join("\n").trim()
+  }
+
+  const downloadExportFile = (format: "txt" | "json") => {
+    const content =
+      format === "json" ? JSON.stringify(groupedExportData, null, 2) : buildExportText()
+    const blob = new Blob([content], {
+      type: format === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8",
+    })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `my-applications-summary.${format}`
+    a.click()
+    URL.revokeObjectURL(url)
+  }
+
+  useEffect(() => {
+    let active = true
+    if (!user?.id) return
+    void candidateWorkspaceRequest<{ applications: ExternalApplication[] }>("external-applications")
+      .then((data) => {
+        if (active && Array.isArray(data.applications)) setExternalApps(data.applications)
+      })
+      .catch(() => {
+        // fallback to legacy local list silently
+        const legacy = readLocalJson<ExternalApplication[]>(`tn-ext-apps-v1-${user.id}`, [])
+        if (active) setExternalApps(legacy)
+      })
+    return () => { active = false }
+  }, [user?.id])
+
+  const markActionCompleted = (appId: string, actionKey: string, label: string) => {
+    const key = `${appId}:${actionKey}`
+    setCompletedActions((prev) => {
+      const next = { ...prev, [key]: { completedAt: new Date().toISOString(), label } }
+      writeLocalJson(completedActionsKey, next)
+      return next
+    })
+  }
+
+  const undoActionCompleted = (appId: string, actionKey: string) => {
+    const key = `${appId}:${actionKey}`
+    setCompletedActions((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      writeLocalJson(completedActionsKey, next)
+      return next
+    })
+  }
+
+  // Match external records to platform applications by normalized company + role
+  const matchExternalToPlatform = (ext: ExternalApplication): CandidateApplication | undefined => {
+    const c = ext.company.trim().toLowerCase()
+    const r = ext.role.trim().toLowerCase()
+    return applicationsList.find(
+      (app) =>
+        app.company.trim().toLowerCase() === c &&
+        (app.jobTitle.trim().toLowerCase() === r ||
+          app.jobTitle.trim().toLowerCase().includes(r) ||
+          r.includes(app.jobTitle.trim().toLowerCase())),
+    )
+  }
+
+  const mergeExternalRecord = (ext: ExternalApplication, platformApp: CandidateApplication) => {
+    const record: MergedExternalRecord = {
+      externalId: ext.id,
+      platformAppId: platformApp.id,
+      externalCompany: ext.company,
+      externalRole: ext.role,
+      notes: ext.url ? `Merged from external URL: ${ext.url}` : `Merged from external record (${ext.stage})`,
+      mergedAt: new Date().toISOString(),
+    }
+    setMergedExt((prev) => {
+      const next = { ...prev, [platformApp.id]: record }
+      writeLocalJson(mergedExtKey, next)
+      return next
+    })
+    setWithdrawNotice(`Merged external record "${ext.role}" at ${ext.company} into your platform application timeline (local only).`)
+  }
+
+  const saveMergedNote = (platformAppId: string, notes: string) => {
+    setMergedExt((prev) => {
+      const existing = prev[platformAppId]
+      if (!existing) return prev
+      const next = { ...prev, [platformAppId]: { ...existing, notes } }
+      writeLocalJson(mergedExtKey, next)
+      return next
+    })
+    setEditingNoteAppId(null)
+  }
+
+  const submitExternalCorrection = async (ext: ExternalApplication) => {
+    const prevStage = ext.stage
+    const prevReminder = extReminders[ext.id] || "Active follow-up reminder"
+    const entry: ExternalStatusCorrection = {
+      id: crypto.randomUUID(),
+      externalId: ext.id,
+      fromStatus: prevStage,
+      toStatus: correctToStage,
+      reason: correctReason.trim() || "Self-reported status corrected",
+      correctedAt: new Date().toISOString(),
+      restoredReminder: prevReminder,
+    }
+    try {
+      await candidateWorkspaceRequest(`external-applications/${encodeURIComponent(ext.id)}`, "PATCH", {
+        stage: correctToStage,
+      })
+    } catch {
+      // Keep local correction visible honestly even if offline
+    }
+    setExternalApps((prev) => prev.map((e) => (e.id === ext.id ? { ...e, stage: correctToStage } : e)))
+    setCorrections((prev) => {
+      const next = [entry, ...prev]
+      writeLocalJson(correctionsKey, next)
+      return next
+    })
+    setExtReminders((prev) => {
+      const next = { ...prev, [ext.id]: prevReminder }
+      writeLocalJson(extRemindersKey, next)
+      return next
+    })
+    setCorrectingExtId(null)
+    setCorrectReason("")
+    setWithdrawNotice(`Corrected "${ext.role}" status from ${prevStage} to ${correctToStage} and restored reminder state (${prevReminder}).`)
+  }
+
+  const mergeCandidates = externalApps
+    .filter((ext) => !Object.values(mergedExt).some((m) => m.externalId === ext.id))
+    .map((ext) => ({ ext, match: matchExternalToPlatform(ext) }))
+    .filter((item): item is { ext: ExternalApplication; match: CandidateApplication } => Boolean(item.match))
   const handledAppIdRef = useRef<string | null>(null)
+  const TERMINAL_STAGES = ["Hired", "Joined", "Withdrawn", "Rejected"]
+  const getActiveAppsForCompany = (company: string) =>
+    applicationsList.filter(
+      (app) =>
+        app.company.trim().toLowerCase() === company.trim().toLowerCase() &&
+        !TERMINAL_STAGES.includes(app.stage),
+    )
+  const companyWithdrawOptions = withdrawModalCompany
+    ? getActiveAppsForCompany(withdrawModalCompany)
+    : []
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("applicationId")
     if (id && handledAppIdRef.current !== id) {
@@ -2517,8 +4088,11 @@ export function CandidateApplicationsPage() {
   ]
   const filteredApps = applicationsList.filter((app) => {
     const matchStatus = statusFilter === "All" || app.stage === statusFilter
+    const snap = appSnapshots[app.id] || (app.jobId ? appSnapshots[app.jobId] : undefined)
+    // MC-144: keep withdrawn/closed applications searchable by original job title
     const matchQuery = matchesSearchQuery(search, [
       app.jobTitle,
+      snap?.title || "",
       app.company,
       app.location,
       app.stage,
@@ -2532,8 +4106,41 @@ export function CandidateApplicationsPage() {
         eyebrow="Application tracker"
         title="My applications"
         text="Stay informed at every step of your job search."
-        action={<Badge tone="blue">{applicationsList.filter((app) => !["Hired", "Joined", "Rejected", "Withdrawn"].includes(app.stage)).length} active</Badge>}
+        action={
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={() => setExportOpen(true)}>
+              <FileText className="h-3.5 w-3.5" /> Export summary
+            </Button>
+            <Badge tone="blue">{applicationsList.filter((app) => !["Hired", "Joined", "Rejected", "Withdrawn"].includes(app.stage)).length} active</Badge>
+          </div>
+        }
       />
+      {/* MC-150: time-sensitive alerts summary honoring per-application decision-only subscriptions */}
+      {(() => {
+        const alertApps = applicationsList.filter((app) => {
+          const pending = getPendingActionForStage(app)
+          if (!pending) return false
+          return !completedActions[`${app.id}:${pending.key}`]
+        })
+        if (alertApps.length === 0) return null
+        return (
+          <Card className="p-3.5 mb-4 border-amber-200 bg-amber-50/70 text-xs text-amber-900 space-y-1">
+            <strong className="block">
+              Time-sensitive decision alerts ({alertApps.length})
+            </strong>
+            <p className="text-amber-800">
+              {alertApps.map((app) => {
+                const pending = getPendingActionForStage(app)
+                const modeLabel = decisionOnlyMap[app.id] ? " (decision-only)" : ""
+                return `${app.jobTitle} at ${app.company}: ${pending?.label || "Action required"}${modeLabel}`
+              }).join(" · ")}
+            </p>
+            <span className="block text-[11px] text-amber-700">
+              Routine stage updates remain quietly in each timeline when decision-only alerts are enabled (local only).
+            </span>
+          </Card>
+        )
+      })()}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
         <div className="flex flex-wrap gap-2">
           {["All", "Applied", "Under review", "Shortlisted", "Assessment", "Interview", "Offer", "Hired", "Joined", "Rejected", "Withdrawn"].map((st) => (
@@ -2555,8 +4162,36 @@ export function CandidateApplicationsPage() {
         </div>
       </div>
       <div className="application-list">
+        {withdrawNotice && (
+          <Card className="p-3.5 border-emerald-200 bg-emerald-50 text-xs font-medium text-emerald-900 flex items-center justify-between gap-2">
+            <span>{withdrawNotice}</span>
+            <Button variant="ghost" onClick={() => setWithdrawNotice("")}>Dismiss</Button>
+          </Card>
+        )}
+        {/* MC-145: Offer to merge matching external applications */}
+        {mergeCandidates.map(({ ext, match }) => (
+          <Card key={`merge-${ext.id}`} className="p-3.5 border-sky-200 bg-sky-50 text-xs text-sky-900 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <strong>Matching external record found</strong>
+              <p className="text-sky-800">
+                External entry <strong>{ext.role}</strong> ({ext.company}, status: {ext.stage}) matches your platform application. Merging keeps personal notes under one timeline (local only).
+              </p>
+            </div>
+            <Button variant="secondary" onClick={() => mergeExternalRecord(ext, match)}>
+              Merge into platform entry
+            </Button>
+          </Card>
+        ))}
         {filteredApps.map((app) => {
           const stepIndex = steps.indexOf(app.stage)
+          const snap = appSnapshots[app.id] || (app.jobId ? appSnapshots[app.jobId] : undefined)
+          const renamedFrom =
+            snap?.title && snap.title.trim().toLowerCase() !== app.jobTitle.trim().toLowerCase()
+              ? snap.title
+              : null
+          const pending = getPendingActionForStage(app)
+          const pendingCompleted = pending ? completedActions[`${app.id}:${pending.key}`] : undefined
+          const merged = mergedExt[app.id]
           return (
             <Card key={app.id} className="application-card">
               <div className="application-head">
@@ -2566,6 +4201,11 @@ export function CandidateApplicationsPage() {
                   <p>
                     {app.company} · {app.location} · {app.salary}
                   </p>
+                  {renamedFrom && (
+                    <p className="text-[11px] text-[var(--muted)]">
+                      Originally applied as: <strong>{renamedFrom}</strong>
+                    </p>
+                  )}
                 </div>
                 <Badge
                   tone={
@@ -2579,6 +4219,63 @@ export function CandidateApplicationsPage() {
                   {app.stage}
                 </Badge>
               </div>
+              {/* MC-142: pending applicant action & due date */}
+              {pending && !pendingCompleted && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Action waiting on you:</strong> {pending.label} · {pending.dueText}{" "}
+                    <span className="text-amber-700">(local tracking)</span>
+                  </span>
+                  <Button
+                    variant="secondary"
+                    className="h-7 px-2 text-xs"
+                    onClick={() => markActionCompleted(app.id, pending.key, pending.label)}
+                  >
+                    Mark completed
+                  </Button>
+                </div>
+              )}
+              {pending && pendingCompleted && (
+                <div className="text-[11px] text-emerald-700 flex items-center justify-between gap-2 px-1">
+                  <span>
+                    Action completed ({formatShortDate(pendingCompleted.completedAt)}) — removed from active timeline.
+                  </span>
+                  <button
+                    type="button"
+                    className="underline cursor-pointer"
+                    onClick={() => undoActionCompleted(app.id, pending.key)}
+                  >
+                    Undo
+                  </button>
+                </div>
+              )}
+              {merged && (
+                <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <strong>Merged external record · Personal notes (local only)</strong>
+                    <button
+                      type="button"
+                      className="underline cursor-pointer text-[11px]"
+                      onClick={() => {
+                        setEditingNoteAppId(app.id)
+                        setNoteDraft(merged.notes)
+                      }}
+                    >
+                      Edit note
+                    </button>
+                  </div>
+                  {editingNoteAppId === app.id ? (
+                    <div className="flex gap-2">
+                      <Input value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} />
+                      <Button className="h-8 px-2 text-xs" onClick={() => saveMergedNote(app.id, noteDraft)}>
+                        Save
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="text-sky-800">{merged.notes || "No personal notes yet."}</p>
+                  )}
+                </div>
+              )}
               {stepIndex >= 0 && <div className="application-stepper">
                 {steps.map((step, i) => (
                   <div className={i <= stepIndex ? "done" : ""} key={step}>
@@ -2592,10 +4289,17 @@ export function CandidateApplicationsPage() {
                 <span>
                   <strong>{app.updatedText}</strong>
                   <small>
-                    {app.updatedAgo} · Resume: {app.resumeUsed}
+                    Applied: {app.appliedDate} · Last employer update: {app.updatedAgo || "No updates yet"} · Resume: {app.resumeUsed || "Not specified"}
                   </small>
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant={decisionOnlyMap[app.id] ? "secondary" : "ghost"}
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => toggleDecisionOnly(app.id)}
+                  >
+                    {decisionOnlyMap[app.id] ? "Decision-only alerts: On" : "All updates"}
+                  </Button>
                   <Button variant="ghost" onClick={() => setDetailApp(app)}>
                     View details <ArrowRight />
                   </Button>
@@ -2609,6 +4313,80 @@ export function CandidateApplicationsPage() {
             No applications match your current filter.
           </Card>
         )}
+        {/* MC-146: External self-reported status correction log & reminder restore */}
+        {externalApps.length > 0 && (
+          <Card className="p-4 space-y-3 mt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-[var(--ink)]">
+                External self-reported applications ({externalApps.length})
+              </h3>
+              <span className="text-[11px] text-[var(--muted)]">
+                Corrections &amp; restored reminders are saved locally
+              </span>
+            </div>
+            <div className="space-y-2">
+              {externalApps.map((ext) => {
+                const extCorrs = corrections.filter((c) => c.externalId === ext.id)
+                const reminder = extReminders[ext.id] || "Active follow-up reminder"
+                return (
+                  <div key={ext.id} className="rounded-lg border border-[var(--border)] p-3 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <strong className="text-[var(--ink)]">{ext.role}</strong> · {ext.company}
+                        <span className="block text-[11px] text-[var(--muted)]">
+                          Current status: <strong>{ext.stage}</strong> · Reminder: {reminder}
+                        </span>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => {
+                          setCorrectingExtId(ext.id)
+                          setCorrectToStage(ext.stage)
+                          setCorrectReason("")
+                        }}
+                      >
+                        Correct status
+                      </Button>
+                    </div>
+                    {correctingExtId === ext.id && (
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+                        <Select value={correctToStage} onChange={(e) => setCorrectToStage(e.target.value)}>
+                          {["Applied", "Screening", "Interview", "Offer", "Rejected"].map((s) => (
+                            <option key={s} value={s}>{s}</option>
+                          ))}
+                        </Select>
+                        <Input
+                          placeholder="Reason for correction"
+                          value={correctReason}
+                          onChange={(e) => setCorrectReason(e.target.value)}
+                          className="sm:col-span-2"
+                        />
+                        <div className="flex gap-1">
+                          <Button className="h-8 px-2 text-xs" onClick={() => void submitExternalCorrection(ext)}>
+                            Save
+                          </Button>
+                          <Button variant="ghost" className="h-8 px-2 text-xs" onClick={() => setCorrectingExtId(null)}>
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                    {extCorrs.length > 0 && (
+                      <ul className="space-y-1 text-[11px] text-[var(--muted)] border-t border-[var(--border)] pt-2">
+                        {extCorrs.map((c) => (
+                          <li key={c.id}>
+                            <strong>{formatShortDate(c.correctedAt)}:</strong> Corrected {c.fromStatus} → {c.toStatus} ({c.reason}) · Restored: {c.restoredReminder}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </Card>
+        )}
       </div>
 
       <Modal
@@ -2620,10 +4398,23 @@ export function CandidateApplicationsPage() {
             <>
               <Button
                 variant="danger"
-                disabled={["Hired", "Joined", "Withdrawn", "Rejected"].includes(detailApp.stage)}
-                onClick={() => {
-                  withdrawApplication(detailApp.id)
-                  setDetailApp(null)
+                disabled={TERMINAL_STAGES.includes(detailApp.stage)}
+                onClick={async () => {
+                  const activeForCompany = getActiveAppsForCompany(detailApp.company)
+                  if (activeForCompany.length > 1) {
+                    setWithdrawTargetId("")
+                    setWithdrawModalCompany(detailApp.company)
+                    return
+                  }
+                  try {
+                    const ok = await withdrawApplication(detailApp.id)
+                    if (ok) {
+                      setWithdrawNotice(`Withdrew "${detailApp.jobTitle}" at ${detailApp.company}.`)
+                      setDetailApp(null)
+                    }
+                  } catch (err) {
+                    console.warn("Failed to withdraw application:", err)
+                  }
                 }}
               >
                 Withdraw application
@@ -2637,10 +4428,113 @@ export function CandidateApplicationsPage() {
           <div className="space-y-3 text-sm">
             <p><strong>Current Stage:</strong> {detailApp.stage}</p>
             <p><strong>Location &amp; Salary:</strong> {detailApp.location} · {detailApp.salary}</p>
-            <p><strong>Applied:</strong> {detailApp.appliedDate}</p>
-            <p><strong>Resume Submitted:</strong> {detailApp.resumeUsed}</p>
+            <p><strong>Applied Date:</strong> {detailApp.appliedDate}</p>
+            <p>
+              <strong>Last Employer Update:</strong>{" "}
+              {detailApp.stageChangedAt
+                ? new Date(detailApp.stageChangedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+                : detailApp.updatedAgo || "No updates yet"}
+            </p>
+            <p><strong>Resume Submitted:</strong> {detailApp.resumeUsed || "Not specified"}</p>
+            {(() => {
+              const snap =
+                appSnapshots[detailApp.id] ||
+                (detailApp.jobId ? appSnapshots[detailApp.jobId] : undefined)
+              const liveJob = detailApp.jobId
+                ? jobsList.find((j) => j.id === detailApp.jobId)
+                : jobsList.find(
+                    (j) =>
+                      j.title.trim().toLowerCase() === detailApp.jobTitle.trim().toLowerCase() &&
+                      j.company.trim().toLowerCase() === detailApp.company.trim().toLowerCase(),
+                  )
+              if (!snap) return null
+              const snapSkills = snap.skills.join(", ")
+              const liveSkills = (liveJob?.skills || []).join(", ")
+              const descChanged = Boolean(
+                liveJob && (liveJob.description || "").trim() !== (snap.description || "").trim(),
+              )
+              const metaChanged = Boolean(
+                liveJob &&
+                  (liveJob.salary !== snap.salary ||
+                    liveJob.location !== snap.location ||
+                    liveSkills !== snapSkills),
+              )
+              const hasChanges = descChanged || metaChanged
+              return (
+                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <strong className="text-xs font-bold text-slate-900">
+                      Job Description Snapshot (Read-only)
+                    </strong>
+                    <span className="text-[11px] text-slate-500">
+                      {snap.isBaseline ? "Baseline saved " : "Captured "}
+                      {formatShortDate(snap.capturedAt)}
+                    </span>
+                  </div>
+                  {hasChanges && (
+                    <Badge tone="amber">Listing updated since snapshot</Badge>
+                  )}
+                  <div className="grid grid-cols-1 gap-2">
+                    <div className="rounded border border-slate-200 bg-white p-2.5 text-xs text-slate-700 space-y-1">
+                      <span className="font-semibold text-slate-900 block">
+                        Original Requirements
+                      </span>
+                      <p className="text-slate-600">
+                        {snap.location} · {snap.salary}
+                      </p>
+                      {snap.skills.length > 0 && (
+                        <p className="text-slate-600">Skills: {snapSkills}</p>
+                      )}
+                      {snap.description ? (
+                        <p className="whitespace-pre-line text-slate-700 max-h-32 overflow-y-auto">
+                          {snap.description}
+                        </p>
+                      ) : (
+                        <p className="text-slate-400 italic">No description recorded.</p>
+                      )}
+                    </div>
+                    {hasChanges && liveJob && (
+                      <div className="rounded border border-amber-200 bg-amber-50/60 p-2.5 text-xs text-slate-700 space-y-1">
+                        <span className="font-semibold text-amber-900 block">
+                          Current Listing
+                        </span>
+                        <p className="text-slate-700">
+                          {liveJob.location} · {liveJob.salary}
+                        </p>
+                        {liveSkills && (
+                          <p className="text-slate-700">Skills: {liveSkills}</p>
+                        )}
+                        {liveJob.description && (
+                          <p className="whitespace-pre-line text-slate-700 max-h-32 overflow-y-auto">
+                            {liveJob.description}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })()}
             <ApplicationHistory applicationId={detailApp.id} />
-            <ApplicationCheckIn applicationId={detailApp.id} mode="candidate" />
+            <div className="space-y-1">
+              <p className="text-[11px] text-[var(--muted)]">
+                Check-in responses remain in <strong>Sent</strong> state until confirmed as <strong>Received by server</strong> below.
+              </p>
+              <ApplicationCheckIn applicationId={detailApp.id} mode="candidate" />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-xs">
+              <label className="flex items-center gap-2 cursor-pointer text-[var(--ink)]">
+                <input
+                  type="checkbox"
+                  checked={Boolean(decisionOnlyMap[detailApp.id])}
+                  onChange={() => toggleDecisionOnly(detailApp.id)}
+                />
+                <span>
+                  Subscribe only to changes requiring a decision on this application{" "}
+                  <span className="text-[var(--muted)]">(local only)</span>
+                </span>
+              </label>
+            </div>
             {detailApp.coverNote && (
               <div className="p-3 rounded-lg bg-gray-50 border border-gray-200">
                 <strong className="block text-xs mb-1">Cover Note</strong>
@@ -2650,6 +4544,167 @@ export function CandidateApplicationsPage() {
           </div>
         )}
       </Modal>
+
+      <Modal
+        open={Boolean(withdrawModalCompany)}
+        onClose={() => {
+          setWithdrawModalCompany(null)
+          setWithdrawTargetId("")
+        }}
+        title={withdrawModalCompany ? `Choose job to withdraw · ${withdrawModalCompany}` : ""}
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                setWithdrawModalCompany(null)
+                setWithdrawTargetId("")
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!withdrawTargetId || withdrawing}
+              onClick={async () => {
+                if (!withdrawTargetId) return
+                const target = companyWithdrawOptions.find((a) => a.id === withdrawTargetId)
+                setWithdrawing(true)
+                try {
+                  const ok = await withdrawApplication(withdrawTargetId)
+                  if (ok) {
+                    const remaining = companyWithdrawOptions.length - 1
+                    setWithdrawNotice(
+                      `Withdrew "${target?.jobTitle || "selected job"}" at ${withdrawModalCompany}. ${remaining} other ${remaining === 1 ? "application" : "applications"} and scheduled interviews remain active.`,
+                    )
+                    if (detailApp?.id === withdrawTargetId) setDetailApp(null)
+                    setWithdrawModalCompany(null)
+                    setWithdrawTargetId("")
+                  }
+                } catch (err) {
+                  console.warn("Failed to withdraw application:", err)
+                } finally {
+                  setWithdrawing(false)
+                }
+              }}
+            >
+              {withdrawing ? "Withdrawing..." : "Confirm withdraw"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p className="text-xs text-gray-600">
+            You have <strong>{companyWithdrawOptions.length}</strong> active applications at{" "}
+            <strong>{withdrawModalCompany}</strong>. Select the exact job you want to withdraw.
+            Your other applications and scheduled interviews will remain intact.
+          </p>
+          <fieldset className="space-y-2">
+            <legend className="sr-only">Select job application to withdraw</legend>
+            {companyWithdrawOptions.map((app) => {
+              const checked = withdrawTargetId === app.id
+              return (
+                <label
+                  key={app.id}
+                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${
+                    checked
+                      ? "border-red-500 bg-red-50/50"
+                      : "border-gray-200 bg-white hover:border-gray-300"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="withdraw-job-choice"
+                    value={app.id}
+                    checked={checked}
+                    onChange={() => setWithdrawTargetId(app.id)}
+                    className="mt-1 h-4 w-4 accent-red-600"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-sm text-gray-900">{app.jobTitle}</strong>
+                      <Badge tone="blue">{app.stage}</Badge>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      {app.location} · Applied {app.appliedDate}
+                    </p>
+                  </div>
+                </label>
+              )
+            })}
+          </fieldset>
+        </div>
+      </Modal>
+
+      {/* MC-149: Compact personal application export grouped by company and interview round */}
+      <Modal
+        open={exportOpen}
+        onClose={() => {
+          setExportOpen(false)
+          setExportCopied(false)
+        }}
+        title="Export application summary"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={() => {
+                void navigator.clipboard?.writeText(buildExportText()).then(() => setExportCopied(true))
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" /> {exportCopied ? "Copied" : "Copy text"}
+            </Button>
+            <Button variant="secondary" onClick={() => downloadExportFile("txt")}>
+              Download .txt
+            </Button>
+            <Button onClick={() => downloadExportFile("json")}>
+              Download .json
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-[var(--muted)]">
+            Compact summary grouped by company. Each application appears once with its dated interview rounds.
+          </p>
+          {groupedExportData.length === 0 ? (
+            <p className="text-[var(--muted)]">No applications to export yet.</p>
+          ) : (
+            <div className="space-y-3 max-h-96 overflow-y-auto pr-1">
+              {groupedExportData.map((group) => (
+                <div key={group.company} className="rounded-lg border border-[var(--border)] p-3 space-y-2">
+                  <strong className="text-sm text-[var(--ink)] block">{group.company}</strong>
+                  <div className="space-y-2">
+                    {group.apps.map((app) => (
+                      <div key={app.applicationId} className="space-y-0.5 pl-2 border-l-2 border-[var(--border)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-[var(--ink)]">{app.jobTitle}</span>
+                          <Badge tone="blue">{app.stage}</Badge>
+                        </div>
+                        <p className="text-[11px] text-[var(--muted)]">
+                          Applied {app.appliedDate} · {app.location}
+                        </p>
+                        {app.rounds.length === 0 ? (
+                          <p className="text-[11px] text-[var(--muted)] italic">No interview rounds recorded</p>
+                        ) : (
+                          <ul className="list-disc pl-4 text-[11px] text-[var(--ink)] space-y-0.5">
+                            {app.rounds.map((r, idx) => (
+                              <li key={`${app.applicationId}-r-${idx}`}>
+                                <strong>Round {idx + 1}:</strong> {r.roundType} — {r.date}
+                                {r.time ? ` · ${r.time}` : ""} ({r.status})
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
     </>
   )
 }
@@ -2657,7 +4712,7 @@ export function CandidateApplicationsPage() {
 export function CandidateProfileSelfPage() {
   const navigate = useNavigate()
   const { user, refreshMe } = useAuth()
-  const { candidateProfile, updateCandidateProfile, resumeVersions, applicationsList } = useAppState()
+  const { candidateProfile, updateCandidateProfile, resumeVersions, applicationsList } = useAppState("applications", "resumes", "profile")
 
   const [profileTab, setProfileTab] = useState<"view" | "insights">("view")
   const [draft, setDraft] = useState(() => ({
@@ -2675,12 +4730,33 @@ export function CandidateProfileSelfPage() {
     certifications: Array.isArray(candidateProfile?.certifications) ? candidateProfile.certifications : [],
   }))
 
+  // Sync local draft when async candidateProfile finishes loading so saving one section
+  // never overwrites server-stored skills, experience, summary, or certifications.
+  useEffect(() => {
+    if (!candidateProfile) return
+    setDraft((prev) => ({
+      ...prev,
+      ...candidateProfile,
+      fullName: candidateProfile.fullName || user?.fullName || prev.fullName || "Candidate",
+      email: candidateProfile.email || user?.email || prev.email || "",
+      city: candidateProfile.city || "",
+      summary: candidateProfile.summary || "",
+      headline: candidateProfile.headline || "",
+      phone: candidateProfile.phone || "",
+      noticePeriod: candidateProfile.noticePeriod || "",
+      expectedCtc: candidateProfile.expectedCtc || "",
+      skills: Array.isArray(candidateProfile.skills) ? candidateProfile.skills : [],
+      experience: Array.isArray(candidateProfile.experience) ? candidateProfile.experience : [],
+      certifications: Array.isArray(candidateProfile.certifications) ? candidateProfile.certifications : [],
+    }))
+  }, [candidateProfile, user?.fullName, user?.email])
+
   const extKey = `tn-profile-ext-${user?.id || "anon"}`
   const defaultExt = {
     availability: candidateProfile.noticePeriod || "1 Month",
     preferredLocation: "",
     preferredJobType: "",
-    phoneVerified: true,
+    phoneVerified: false,
     gender: "",
     dob: "",
     education: [] as { level: string; degree: string; institute: string; year: string }[],
@@ -2718,7 +4794,7 @@ export function CandidateProfileSelfPage() {
     let active = true
     const token = getToken()
     const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {}
-    fetch("/api/candidates/me/extended-profile", { credentials: "include", headers })
+    fetchWithTimeout("/api/candidates/me/extended-profile", { credentials: "include", headers })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { extendedProfile?: Partial<typeof defaultExt> | null }
@@ -2743,7 +4819,9 @@ export function CandidateProfileSelfPage() {
           }
         }
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        if (active) console.warn("[CandidatePages] load profile extensions failed", err)
+      })
     return () => {
       active = false
     }
@@ -2760,7 +4838,7 @@ export function CandidateProfileSelfPage() {
     const token = getToken()
     const { phoneVerified: _ignored, ...payload } = next
     try {
-      const res = await fetch("/api/candidates/me/extended-profile", {
+      const res = await fetchWithTimeout("/api/candidates/me/extended-profile", {
         method: "PUT",
         credentials: "include",
         headers: {
@@ -2820,6 +4898,33 @@ export function CandidateProfileSelfPage() {
     preferredLocation: ext.preferredLocation,
   })
   const [summaryDraft, setSummaryDraft] = useState(draft.summary)
+  useEffect(() => {
+    if (!inlineOpen.basic) {
+      setBasicDraft({
+        fullName: draft.fullName,
+        email: draft.email,
+        city: draft.city,
+        phone: draft.phone,
+        headline: draft.headline,
+        gender: ext.gender,
+        dob: ext.dob,
+      })
+    }
+  }, [inlineOpen.basic, draft.fullName, draft.email, draft.city, draft.phone, draft.headline, ext.gender, ext.dob])
+  useEffect(() => {
+    if (!inlineOpen.preferences) {
+      setPrefsDraft({
+        preferredJobType: ext.preferredJobType,
+        availability: ext.availability,
+        preferredLocation: ext.preferredLocation,
+      })
+    }
+  }, [inlineOpen.preferences, ext.preferredJobType, ext.availability, ext.preferredLocation])
+  useEffect(() => {
+    if (!inlineOpen.summary) {
+      setSummaryDraft(draft.summary)
+    }
+  }, [inlineOpen.summary, draft.summary])
   const [examDraft, setExamDraft] = useState({ name: "", score: "", year: "" })
   const [achievementDraft, setAchievementDraft] = useState("")
 
@@ -3063,41 +5168,50 @@ export function CandidateProfileSelfPage() {
                       <Button
                         className="h-8 text-xs px-3"
                         onClick={async () => {
-                          if (!basicDraft.fullName.trim()) {
-                            setFormErrors((p) => ({ ...p, basicFullName: "Full name is required" }))
-                            return
-                          }
-                          const cleanEmail = basicDraft.email.trim().toLowerCase()
-                          if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-                            setFormErrors((p) => ({ ...p, basicEmail: "Enter a valid email address" }))
-                            return
-                          }
-                          setFormErrors((p) => ({ ...p, basicFullName: "", basicEmail: "" }))
-                          const updated = {
-                            ...draft,
-                            fullName: basicDraft.fullName.trim(),
-                            email: cleanEmail,
-                            city: basicDraft.city.trim(),
-                            phone: basicDraft.phone.trim(),
-                            headline: basicDraft.headline.trim(),
-                          }
-                          const res = await updateCandidateProfile(updated, { immediate: true })
-                          if (!res.ok) {
-                            const msg = res.error || "Could not save basic details."
-                            if (msg.toLowerCase().includes("email")) {
-                              setFormErrors((p) => ({ ...p, basicEmail: msg }))
+                          try {
+                            if (!basicDraft.fullName.trim()) {
+                              setFormErrors((p) => ({ ...p, basicFullName: "Full name is required" }))
+                              return
                             }
-                            setToast(msg)
-                            return
+                            const cleanEmail = basicDraft.email.trim().toLowerCase()
+                            if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+                              setFormErrors((p) => ({ ...p, basicEmail: "Enter a valid email address" }))
+                              return
+                            }
+                            setFormErrors((p) => ({ ...p, basicFullName: "", basicEmail: "" }))
+                            const partialBasic = {
+                              fullName: basicDraft.fullName.trim(),
+                              email: cleanEmail,
+                              city: basicDraft.city.trim(),
+                              phone: basicDraft.phone.trim(),
+                              headline: basicDraft.headline.trim(),
+                            }
+                            const updated = {
+                              ...draft,
+                              ...partialBasic,
+                              email: cleanEmail,
+                            }
+                            const res = await updateCandidateProfile(partialBasic, { immediate: true })
+                            if (!res.ok) {
+                              const msg = res.error || "Could not save basic details."
+                              if (msg.toLowerCase().includes("email")) {
+                                setFormErrors((p) => ({ ...p, basicEmail: msg }))
+                              }
+                              setToast(msg)
+                              return
+                            }
+                            const extRes = await saveExt({ ...ext, gender: basicDraft.gender.trim(), dob: basicDraft.dob })
+                            if (!extRes.ok) {
+                              setToast(extRes.error || "Basic details saved, but gender/DOB failed to sync.")
+                            }
+                            setDraft(updated)
+                            setInlineOpen((p) => ({ ...p, basic: false }))
+                            await refreshMe()
+                            if (extRes.ok) setToast("Basic details saved.")
+                          } catch (err) {
+                            console.warn("Failed to save basic details:", err)
+                            setToast("Could not save basic details.")
                           }
-                          const extRes = await saveExt({ ...ext, gender: basicDraft.gender.trim(), dob: basicDraft.dob })
-                          if (!extRes.ok) {
-                            setToast(extRes.error || "Basic details saved, but gender/DOB failed to sync.")
-                          }
-                          setDraft(updated)
-                          setInlineOpen((p) => ({ ...p, basic: false }))
-                          await refreshMe()
-                          if (extRes.ok) setToast("Basic details saved.")
                         }}
                       >
                         Save
@@ -3321,18 +5435,23 @@ export function CandidateProfileSelfPage() {
                       <Button
                         className="h-8 text-xs px-3"
                         onClick={async () => {
-                          const res = await saveExt({
-                            ...ext,
-                            preferredJobType: prefsDraft.preferredJobType.trim(),
-                            availability: prefsDraft.availability.trim(),
-                            preferredLocation: prefsDraft.preferredLocation.trim(),
-                          })
-                          if (!res.ok) {
-                            setToast(res.error || "Failed to save career preferences.")
-                            return
+                          try {
+                            const res = await saveExt({
+                              ...ext,
+                              preferredJobType: prefsDraft.preferredJobType.trim(),
+                              availability: prefsDraft.availability.trim(),
+                              preferredLocation: prefsDraft.preferredLocation.trim(),
+                            })
+                            if (!res.ok) {
+                              setToast(res.error || "Failed to save career preferences.")
+                              return
+                            }
+                            setInlineOpen((p) => ({ ...p, preferences: false }))
+                            setToast("Career preferences saved.")
+                          } catch (err) {
+                            console.warn("Failed to save career preferences:", err)
+                            setToast("Failed to save career preferences.")
                           }
-                          setInlineOpen((p) => ({ ...p, preferences: false }))
-                          setToast("Career preferences saved.")
                         }}
                       >
                         Save
@@ -3408,7 +5527,7 @@ export function CandidateProfileSelfPage() {
                 ) : (
                   <div className="space-y-3 text-xs border-l-2 border-[var(--primary)] pl-4 ml-1">
                     {ext.education.map((ed, idx) => (
-                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
+                      <div key={`${ed.degree}-${ed.institute}-${ed.year}`} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
                         <div>
                           <div className="font-semibold text-[var(--ink)]">{ed.degree}{ed.institute ? ` · ${ed.institute}` : ""}</div>
                           <div className="text-[var(--faint)] mt-0.5 tabular-nums">{ed.level}{ed.year ? ` · ${ed.year}` : ""}</div>
@@ -3417,8 +5536,13 @@ export function CandidateProfileSelfPage() {
                           type="button"
                           aria-label="Remove education"
                           onClick={async () => {
-                            const res = await saveExt({ ...ext, education: ext.education.filter((_, i) => i !== idx) })
-                            if (!res.ok) setToast(res.error || "Failed to remove education.")
+                            try {
+                              const res = await saveExt({ ...ext, education: ext.education.filter((_, i) => i !== idx) })
+                              if (!res.ok) setToast(res.error || "Failed to remove education.")
+                            } catch (err) {
+                              console.warn("Failed to remove education:", err)
+                              setToast("Failed to remove education.")
+                            }
                           }}
                           className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer shrink-0"
                         >
@@ -3476,10 +5600,16 @@ export function CandidateProfileSelfPage() {
                             const prevSkills = draft.skills
                             const updated = draft.skills.filter((s) => s !== sk)
                             setDraft({ ...draft, skills: updated })
-                            const res = await updateCandidateProfile({ skills: updated }, { immediate: true })
-                            if (!res.ok) {
+                            try {
+                              const res = await updateCandidateProfile({ skills: updated }, { immediate: true })
+                              if (!res.ok) {
+                                setDraft((d) => ({ ...d, skills: prevSkills }))
+                                setToast(res.error || "Failed to remove skill.")
+                              }
+                            } catch (err) {
+                              console.warn("Failed to remove skill:", err)
                               setDraft((d) => ({ ...d, skills: prevSkills }))
-                              setToast(res.error || "Failed to remove skill.")
+                              setToast("Failed to remove skill.")
                             }
                           }}
                         >
@@ -3540,14 +5670,19 @@ export function CandidateProfileSelfPage() {
                 ) : (
                   <div className="flex flex-wrap gap-2">
                     {ext.languages.map((l, idx) => (
-                      <span key={idx} className="px-2.5 py-1 rounded-md bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] text-xs font-medium inline-flex items-center gap-1.5">
+                      <span key={`${l.name}-${l.proficiency}`} className="px-2.5 py-1 rounded-md bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] text-xs font-medium inline-flex items-center gap-1.5">
                         {l.name} ({l.proficiency})
                         <button
                           type="button"
                           className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer"
                           onClick={async () => {
-                            const res = await saveExt({ ...ext, languages: ext.languages.filter((_, i) => i !== idx) })
-                            if (!res.ok) setToast(res.error || "Failed to remove language.")
+                            try {
+                              const res = await saveExt({ ...ext, languages: ext.languages.filter((_, i) => i !== idx) })
+                              if (!res.ok) setToast(res.error || "Failed to remove language.")
+                            } catch (err) {
+                              console.warn("Failed to remove language:", err)
+                              setToast("Failed to remove language.")
+                            }
                           }}
                         >
                           ×
@@ -3574,8 +5709,8 @@ export function CandidateProfileSelfPage() {
                   <p className="text-xs text-[var(--faint)]">Add past internships, responsibilities, and outcomes.</p>
                 ) : (
                   <div className="space-y-2 text-xs">
-                    {ext.internships.map((it, idx) => (
-                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)]">
+                    {ext.internships.map((it) => (
+                      <div key={`${it.role}-${it.company}-${it.period}`} className="p-3 rounded-lg bg-[var(--surface-2)]">
                         <div className="font-medium text-[var(--ink)]">{it.role} · {it.company}</div>
                         <div className="text-[var(--faint)] tabular-nums">{it.period}</div>
                         {it.summary && <p className="text-[var(--muted)] mt-1">{it.summary}</p>}
@@ -3601,8 +5736,8 @@ export function CandidateProfileSelfPage() {
                   <p className="text-xs text-[var(--faint)]">Add notable projects and what you built.</p>
                 ) : (
                   <div className="space-y-2 text-xs">
-                    {ext.projects.map((p, idx) => (
-                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)]">
+                    {ext.projects.map((p) => (
+                      <div key={`${p.title}-${p.role}`} className="p-3 rounded-lg bg-[var(--surface-2)]">
                         <div className="font-medium text-[var(--ink)]">{p.title} · {p.role}</div>
                         {p.summary && <p className="text-[var(--muted)] mt-1">{p.summary}</p>}
                       </div>
@@ -3628,6 +5763,7 @@ export function CandidateProfileSelfPage() {
                 {inlineOpen.summary ? (
                   <div className="space-y-3 text-xs">
                     <textarea
+                      aria-label="Profile summary"
                       value={summaryDraft}
                       onChange={(e) => {
                         setSummaryDraft(e.target.value)
@@ -3648,15 +5784,20 @@ export function CandidateProfileSelfPage() {
                             setFormErrors((p) => ({ ...p, summary: "Summary should be at least 20 characters" }))
                             return
                           }
-                          const res = await updateCandidateProfile({ summary: trimmed }, { immediate: true })
-                          if (!res.ok) {
-                            setFormErrors((p) => ({ ...p, summary: res.error || "Failed to save summary" }))
-                            setToast(res.error || "Failed to save summary")
-                            return
+                          try {
+                            const res = await updateCandidateProfile({ summary: trimmed }, { immediate: true })
+                            if (!res.ok) {
+                              setFormErrors((p) => ({ ...p, summary: res.error || "Failed to save summary" }))
+                              setToast(res.error || "Failed to save summary")
+                              return
+                            }
+                            setDraft({ ...draft, summary: trimmed })
+                            setInlineOpen((p) => ({ ...p, summary: false }))
+                            setToast("Summary saved.")
+                          } catch (err) {
+                            console.warn("Failed to save summary:", err)
+                            setToast("Failed to save summary")
                           }
-                          setDraft({ ...draft, summary: trimmed })
-                          setInlineOpen((p) => ({ ...p, summary: false }))
-                          setToast("Summary saved.")
                         }}
                       >
                         Save
@@ -3686,8 +5827,8 @@ export function CandidateProfileSelfPage() {
                 <h3 className="text-base font-semibold text-[var(--ink)]">Accomplishments</h3>
                 {ext.accomplishments.length > 0 && (
                   <div className="space-y-1.5 text-xs">
-                    {ext.accomplishments.map((acc, idx) => (
-                      <div key={idx} className="p-2.5 rounded-lg bg-[var(--surface-2)] flex justify-between">
+                    {ext.accomplishments.map((acc) => (
+                      <div key={`${acc.type}-${acc.title}`} className="p-2.5 rounded-lg bg-[var(--surface-2)] flex justify-between">
                         <span><strong>{acc.type}:</strong> {acc.title}</span>
                         {acc.url && <span className="text-[var(--primary)] truncate max-w-[200px]">{acc.url}</span>}
                       </div>
@@ -3779,20 +5920,25 @@ export function CandidateProfileSelfPage() {
                             setFormErrors((p) => ({ ...p, examName: "Exam name is required" }))
                             return
                           }
-                          const res = await saveExt({
-                            ...ext,
-                            competitiveExams: [
-                              ...ext.competitiveExams,
-                              { name: examDraft.name.trim(), score: examDraft.score.trim(), year: examDraft.year.trim() },
-                            ],
-                          })
-                          if (!res.ok) {
-                            setToast(res.error || "Failed to save exam score.")
-                            return
+                          try {
+                            const res = await saveExt({
+                              ...ext,
+                              competitiveExams: [
+                                ...ext.competitiveExams,
+                                { name: examDraft.name.trim(), score: examDraft.score.trim(), year: examDraft.year.trim() },
+                              ],
+                            })
+                            if (!res.ok) {
+                              setToast(res.error || "Failed to save exam score.")
+                              return
+                            }
+                            setExamDraft({ name: "", score: "", year: "" })
+                            setInlineOpen((p) => ({ ...p, exams: false }))
+                            setToast("Exam score added.")
+                          } catch (err) {
+                            console.warn("Failed to save exam score:", err)
+                            setToast("Failed to save exam score.")
                           }
-                          setExamDraft({ name: "", score: "", year: "" })
-                          setInlineOpen((p) => ({ ...p, exams: false }))
-                          setToast("Exam score added.")
                         }}
                       >
                         Save
@@ -3815,8 +5961,8 @@ export function CandidateProfileSelfPage() {
                   <p className="text-xs text-[var(--faint)]">Add GATE, CAT, GRE, or other exam scores.</p>
                 ) : (
                   <div className="space-y-1.5 text-xs tabular-nums">
-                    {ext.competitiveExams.map((ex, idx) => (
-                      <div key={idx} className="font-medium text-[var(--ink)]">
+                    {ext.competitiveExams.map((ex) => (
+                      <div key={`${ex.name}-${ex.year}-${ex.score}`} className="font-medium text-[var(--ink)]">
                         {ex.name}{ex.score ? ` · Score: ${ex.score}` : ""}{ex.year ? ` (${ex.year})` : ""}
                       </div>
                     ))}
@@ -3841,7 +5987,7 @@ export function CandidateProfileSelfPage() {
                 ) : (
                   <div className="space-y-3 text-xs border-l-2 border-[var(--primary)] pl-4 ml-1">
                     {draft.experience.map((exp, idx) => (
-                      <div key={idx} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
+                      <div key={`${exp.role}-${exp.company}-${exp.period}`} className="p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-start justify-between gap-3">
                         <div>
                           <div className="font-semibold text-[var(--ink)]">{exp.role}{exp.company ? ` · ${exp.company}` : ""}</div>
                           <div className="text-[var(--faint)] tabular-nums mt-0.5">{exp.period}</div>
@@ -3854,10 +6000,16 @@ export function CandidateProfileSelfPage() {
                             const prevExp = draft.experience
                             const nextExp = draft.experience.filter((_, i) => i !== idx)
                             setDraft({ ...draft, experience: nextExp })
-                            const res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
-                            if (!res.ok) {
+                            try {
+                              const res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
+                              if (!res.ok) {
+                                setDraft((d) => ({ ...d, experience: prevExp }))
+                                setToast(res.error || "Failed to remove employment.")
+                              }
+                            } catch (err) {
+                              console.warn("Failed to remove employment:", err)
                               setDraft((d) => ({ ...d, experience: prevExp }))
-                              setToast(res.error || "Failed to remove employment.")
+                              setToast("Failed to remove employment.")
                             }
                           }}
                           className="text-[var(--faint)] hover:text-[var(--red)] cursor-pointer shrink-0"
@@ -3905,14 +6057,19 @@ export function CandidateProfileSelfPage() {
                             setFormErrors((p) => ({ ...p, achievement: "Achievement text is required" }))
                             return
                           }
-                          const res = await saveExt({ ...ext, academicAchievements: [...ext.academicAchievements, achievementDraft.trim()] })
-                          if (!res.ok) {
-                            setToast(res.error || "Failed to save achievement.")
-                            return
+                          try {
+                            const res = await saveExt({ ...ext, academicAchievements: [...ext.academicAchievements, achievementDraft.trim()] })
+                            if (!res.ok) {
+                              setToast(res.error || "Failed to save achievement.")
+                              return
+                            }
+                            setAchievementDraft("")
+                            setInlineOpen((p) => ({ ...p, achievements: false }))
+                            setToast("Academic achievement added.")
+                          } catch (err) {
+                            console.warn("Failed to save achievement:", err)
+                            setToast("Failed to save achievement.")
                           }
-                          setAchievementDraft("")
-                          setInlineOpen((p) => ({ ...p, achievements: false }))
-                          setToast("Academic achievement added.")
                         }}
                       >
                         Save
@@ -3935,8 +6092,8 @@ export function CandidateProfileSelfPage() {
                   <p className="text-xs text-[var(--faint)]">Add academic honors or scholarships.</p>
                 ) : (
                   <ul className="list-disc list-inside text-xs text-[var(--ink)] space-y-1">
-                    {ext.academicAchievements.map((a, idx) => (
-                      <li key={idx}>{a}</li>
+                    {ext.academicAchievements.map((a) => (
+                      <li key={a}>{a}</li>
                     ))}
                   </ul>
                 )}
@@ -3989,10 +6146,28 @@ export function CandidateProfileSelfPage() {
       {drawerSection && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div
+            role="button"
+            tabIndex={0}
+            aria-label="Close drawer"
             className="fixed inset-0 bg-black/25 transition-opacity"
             onClick={() => setDrawerSection(null)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault()
+                setDrawerSection(null)
+              }
+            }}
           />
-          <aside className="relative z-10 w-full max-w-[440px] h-full bg-[var(--surface)] border-l border-[var(--border)] shadow-xl flex flex-col">
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit profile section"
+            tabIndex={-1}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setDrawerSection(null)
+            }}
+            className="relative z-10 w-full max-w-[440px] h-full bg-[var(--surface)] border-l border-[var(--border)] shadow-xl flex flex-col"
+          >
             <header className="px-6 py-4 border-b border-[var(--border)] flex items-center justify-between">
               <h2 className="text-base font-semibold text-[var(--ink)]">
                 {drawerSection === "education"
@@ -4117,6 +6292,7 @@ export function CandidateProfileSelfPage() {
                   <label className="block font-medium text-[var(--ink)]">
                     Key impact &amp; responsibilities
                     <textarea
+                      aria-label="Key impact and responsibilities"
                       value={empDraft.impact}
                       onChange={(e) => setEmpDraft((p) => ({ ...p, impact: e.target.value }))}
                       placeholder="Describe measurable outcomes, architecture, or team leadership..."
@@ -4169,6 +6345,7 @@ export function CandidateProfileSelfPage() {
                   <label className="block font-medium text-[var(--ink)]">
                     Summary
                     <textarea
+                      aria-label="Internship summary"
                       value={internDraft.summary}
                       onChange={(e) => setInternDraft((p) => ({ ...p, summary: e.target.value }))}
                       className="w-full mt-1 p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-24 outline-none focus:border-[var(--primary)]"
@@ -4205,6 +6382,7 @@ export function CandidateProfileSelfPage() {
                   <label className="block font-medium text-[var(--ink)]">
                     Description
                     <textarea
+                      aria-label="Project description"
                       value={projectDraft.summary}
                       onChange={(e) => setProjectDraft((p) => ({ ...p, summary: e.target.value }))}
                       className="w-full mt-1 p-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[var(--ink)] h-28 outline-none focus:border-[var(--primary)]"
@@ -4248,115 +6426,120 @@ export function CandidateProfileSelfPage() {
               </Button>
               <Button
                 onClick={async () => {
-                  let res: { ok: boolean; error?: string } = { ok: true }
-                  if (drawerSection === "education") {
-                    if (!eduDraft.degree.trim()) {
-                      setFormErrors((p) => ({ ...p, eduDegree: "Degree is required" }))
-                      return
-                    }
-                    if (!eduDraft.institute.trim()) {
-                      setFormErrors((p) => ({ ...p, eduInstitute: "Institute is required" }))
-                      return
-                    }
-                    res = await saveExt({
-                      ...ext,
-                      education: [
+                  try {
+                    let res: { ok: boolean; error?: string } = { ok: true }
+                    if (drawerSection === "education") {
+                      if (!eduDraft.degree.trim()) {
+                        setFormErrors((p) => ({ ...p, eduDegree: "Degree is required" }))
+                        return
+                      }
+                      if (!eduDraft.institute.trim()) {
+                        setFormErrors((p) => ({ ...p, eduInstitute: "Institute is required" }))
+                        return
+                      }
+                      res = await saveExt({
+                        ...ext,
+                        education: [
+                          {
+                            level: eduDraft.level,
+                            degree: eduDraft.degree.trim(),
+                            institute: eduDraft.institute.trim(),
+                            year: eduDraft.year.trim(),
+                          },
+                          ...ext.education,
+                        ],
+                      })
+                      if (res.ok) setEduDraft({ level: "Graduation / Diploma", degree: "", institute: "", year: "" })
+                    } else if (drawerSection === "employment") {
+                      if (!empDraft.role.trim()) {
+                        setFormErrors((p) => ({ ...p, empRole: "Role is required" }))
+                        return
+                      }
+                      if (!empDraft.company.trim()) {
+                        setFormErrors((p) => ({ ...p, empCompany: "Company is required" }))
+                        return
+                      }
+                      const nextExp = [
                         {
-                          level: eduDraft.level,
-                          degree: eduDraft.degree.trim(),
-                          institute: eduDraft.institute.trim(),
-                          year: eduDraft.year.trim(),
+                          role: empDraft.role.trim(),
+                          company: empDraft.company.trim(),
+                          period: empDraft.period.trim() || "Present",
+                          impact: empDraft.impact.trim(),
                         },
-                        ...ext.education,
-                      ],
-                    })
-                    if (res.ok) setEduDraft({ level: "Graduation / Diploma", degree: "", institute: "", year: "" })
-                  } else if (drawerSection === "employment") {
-                    if (!empDraft.role.trim()) {
-                      setFormErrors((p) => ({ ...p, empRole: "Role is required" }))
+                        ...draft.experience,
+                      ]
+                      res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
+                      if (res.ok) {
+                        setDraft({ ...draft, experience: nextExp })
+                        setEmpDraft({ role: "", company: "", period: "", impact: "" })
+                      }
+                    } else if (drawerSection === "internships") {
+                      if (!internDraft.role.trim()) {
+                        setFormErrors((p) => ({ ...p, internRole: "Role is required" }))
+                        return
+                      }
+                      if (!internDraft.company.trim()) {
+                        setFormErrors((p) => ({ ...p, internCompany: "Company is required" }))
+                        return
+                      }
+                      res = await saveExt({
+                        ...ext,
+                        internships: [
+                          {
+                            role: internDraft.role.trim(),
+                            company: internDraft.company.trim(),
+                            period: internDraft.period.trim(),
+                            summary: internDraft.summary.trim(),
+                          },
+                          ...ext.internships,
+                        ],
+                      })
+                      if (res.ok) setInternDraft({ role: "", company: "", period: "", summary: "" })
+                    } else if (drawerSection === "projects") {
+                      if (!projectDraft.title.trim()) {
+                        setFormErrors((p) => ({ ...p, projectTitle: "Project title is required" }))
+                        return
+                      }
+                      res = await saveExt({
+                        ...ext,
+                        projects: [
+                          {
+                            title: projectDraft.title.trim(),
+                            role: projectDraft.role.trim() || "Contributor",
+                            summary: projectDraft.summary.trim(),
+                          },
+                          ...ext.projects,
+                        ],
+                      })
+                      if (res.ok) setProjectDraft({ title: "", role: "", summary: "" })
+                    } else if (drawerSection === "accomplishment") {
+                      if (!accDraft.title.trim()) {
+                        setFormErrors((p) => ({ ...p, accTitle: "Title is required" }))
+                        return
+                      }
+                      res = await saveExt({
+                        ...ext,
+                        accomplishments: [
+                          ...ext.accomplishments,
+                          {
+                            type: accCategory,
+                            title: accDraft.title.trim(),
+                            url: accDraft.url.trim() || undefined,
+                          },
+                        ],
+                      })
+                      if (res.ok) setAccDraft({ title: "", url: "" })
+                    }
+                    if (!res.ok) {
+                      setToast(res.error || "Failed to save profile update.")
                       return
                     }
-                    if (!empDraft.company.trim()) {
-                      setFormErrors((p) => ({ ...p, empCompany: "Company is required" }))
-                      return
-                    }
-                    const nextExp = [
-                      {
-                        role: empDraft.role.trim(),
-                        company: empDraft.company.trim(),
-                        period: empDraft.period.trim() || "Present",
-                        impact: empDraft.impact.trim(),
-                      },
-                      ...draft.experience,
-                    ]
-                    res = await updateCandidateProfile({ experience: nextExp }, { immediate: true })
-                    if (res.ok) {
-                      setDraft({ ...draft, experience: nextExp })
-                      setEmpDraft({ role: "", company: "", period: "", impact: "" })
-                    }
-                  } else if (drawerSection === "internships") {
-                    if (!internDraft.role.trim()) {
-                      setFormErrors((p) => ({ ...p, internRole: "Role is required" }))
-                      return
-                    }
-                    if (!internDraft.company.trim()) {
-                      setFormErrors((p) => ({ ...p, internCompany: "Company is required" }))
-                      return
-                    }
-                    res = await saveExt({
-                      ...ext,
-                      internships: [
-                        {
-                          role: internDraft.role.trim(),
-                          company: internDraft.company.trim(),
-                          period: internDraft.period.trim(),
-                          summary: internDraft.summary.trim(),
-                        },
-                        ...ext.internships,
-                      ],
-                    })
-                    if (res.ok) setInternDraft({ role: "", company: "", period: "", summary: "" })
-                  } else if (drawerSection === "projects") {
-                    if (!projectDraft.title.trim()) {
-                      setFormErrors((p) => ({ ...p, projectTitle: "Project title is required" }))
-                      return
-                    }
-                    res = await saveExt({
-                      ...ext,
-                      projects: [
-                        {
-                          title: projectDraft.title.trim(),
-                          role: projectDraft.role.trim() || "Contributor",
-                          summary: projectDraft.summary.trim(),
-                        },
-                        ...ext.projects,
-                      ],
-                    })
-                    if (res.ok) setProjectDraft({ title: "", role: "", summary: "" })
-                  } else if (drawerSection === "accomplishment") {
-                    if (!accDraft.title.trim()) {
-                      setFormErrors((p) => ({ ...p, accTitle: "Title is required" }))
-                      return
-                    }
-                    res = await saveExt({
-                      ...ext,
-                      accomplishments: [
-                        ...ext.accomplishments,
-                        {
-                          type: accCategory,
-                          title: accDraft.title.trim(),
-                          url: accDraft.url.trim() || undefined,
-                        },
-                      ],
-                    })
-                    if (res.ok) setAccDraft({ title: "", url: "" })
+                    setDrawerSection(null)
+                    setToast("Profile updated.")
+                  } catch (err) {
+                    console.warn("Failed to save profile drawer section:", drawerSection, err)
+                    setToast("Failed to save profile update.")
                   }
-                  if (!res.ok) {
-                    setToast(res.error || "Failed to save profile update.")
-                    return
-                  }
-                  setDrawerSection(null)
-                  setToast("Profile updated.")
                 }}
               >
                 Save

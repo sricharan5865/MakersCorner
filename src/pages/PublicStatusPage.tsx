@@ -1,16 +1,29 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 import {
+  Activity,
   ArrowLeft,
   Building2,
   CalendarClock,
   CheckCircle2,
   Clock,
+  RefreshCw,
   Search,
   Sparkles,
   XCircle,
 } from "lucide-react"
 import { Badge, Button, Card, Input } from "../components/ui"
+import { fetchWithTimeout } from "../lib/apiClient"
+
+interface ReadyHealthResponse {
+  ok?: boolean
+  status?: "ok" | "degraded" | "unavailable" | string
+  db?: string
+  dbLatencyMs?: number | null
+  outboxPending?: number | null
+  outboxFailed?: number | null
+  emailFailures24h?: number | null
+}
 
 interface StatusResponse {
   trackingId: string
@@ -36,28 +49,35 @@ function resolveStageIndex(stageRaw: string): {
   index: number
   isRejected: boolean
   isOnHold: boolean
+  closedReason: "rejected" | "withdrawn" | "declined" | null
   label: string
 } {
   const s = stageRaw.trim().toLowerCase()
-  if (s.includes("reject") || s.includes("declin") || s.includes("withdraw")) {
-    return { index: 1, isRejected: true, isOnHold: false, label: stageRaw }
+  if (s.includes("withdraw")) {
+    return { index: 1, isRejected: true, isOnHold: false, closedReason: "withdrawn", label: stageRaw }
+  }
+  if (s.includes("declin")) {
+    return { index: 1, isRejected: true, isOnHold: false, closedReason: "declined", label: stageRaw }
+  }
+  if (s.includes("reject")) {
+    return { index: 1, isRejected: true, isOnHold: false, closedReason: "rejected", label: stageRaw }
   }
   if (s.includes("hold")) {
-    return { index: 1, isRejected: false, isOnHold: true, label: stageRaw }
+    return { index: 1, isRejected: false, isOnHold: true, closedReason: null, label: stageRaw }
   }
   if (s.includes("hire") || s.includes("join") || s.includes("onboard")) {
-    return { index: 4, isRejected: false, isOnHold: false, label: stageRaw }
+    return { index: 4, isRejected: false, isOnHold: false, closedReason: null, label: stageRaw }
   }
   if (s.includes("offer")) {
-    return { index: 3, isRejected: false, isOnHold: false, label: stageRaw }
+    return { index: 3, isRejected: false, isOnHold: false, closedReason: null, label: stageRaw }
   }
   if (s.includes("interview") || s.includes("assessment") || s.includes("round")) {
-    return { index: 2, isRejected: false, isOnHold: false, label: stageRaw }
+    return { index: 2, isRejected: false, isOnHold: false, closedReason: null, label: stageRaw }
   }
   if (s.includes("shortlist") || s.includes("screen") || s.includes("review")) {
-    return { index: 1, isRejected: false, isOnHold: false, label: stageRaw }
+    return { index: 1, isRejected: false, isOnHold: false, closedReason: null, label: stageRaw }
   }
-  return { index: 0, isRejected: false, isOnHold: false, label: stageRaw || "Applied" }
+  return { index: 0, isRejected: false, isOnHold: false, closedReason: null, label: stageRaw || "Applied" }
 }
 
 function formatDateTime(iso?: string): string {
@@ -80,32 +100,79 @@ export function PublicStatusPage() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
 
+  const [health, setHealth] = useState<ReadyHealthResponse | null>(null)
+  const [healthLoading, setHealthLoading] = useState(true)
+  const [healthError, setHealthError] = useState("")
+
+  const healthSeqRef = useRef(0)
+  const fetchHealth = useCallback(async () => {
+    const seq = ++healthSeqRef.current
+    setHealthLoading(true)
+    setHealthError("")
+    try {
+      const res = await fetchWithTimeout("/api/health/ready")
+      const data = (await res.json().catch(() => null)) as ReadyHealthResponse | null
+      if (seq !== healthSeqRef.current) return
+      if (!data) {
+        setHealth(null)
+        setHealthError("Health endpoint returned an unreadable response.")
+        return
+      }
+      setHealth(data)
+      if (!res.ok || data.ok !== true || data.db !== "connected" || !["ok", "degraded"].includes(data.status ?? "")) {
+        setHealthError("Service is currently unreachable or degraded.")
+      }
+    } catch {
+      if (seq !== healthSeqRef.current) return
+      setHealth(null)
+      setHealthError("Unable to reach health endpoint.")
+    } finally {
+      if (seq === healthSeqRef.current) setHealthLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchHealth()
+    return () => {
+      healthSeqRef.current += 1
+    }
+  }, [fetchHealth])
+
+  const lookupSeqRef = useRef(0)
   const fetchStatus = useCallback(async (code: string) => {
     const trimmed = code.trim()
     if (!trimmed) return
+    const seq = ++lookupSeqRef.current
     setLoading(true)
     setError("")
     setStatusData(null)
     try {
-      const res = await fetch(`/api/public/status/${encodeURIComponent(trimmed)}`)
+      const res = await fetchWithTimeout(`/api/public/status/${encodeURIComponent(trimmed)}`)
       const payload = (await res.json().catch(() => ({}))) as StatusResponse & {
         error?: string
         application?: StatusResponse
+        status?: StatusResponse
       }
+      if (seq !== lookupSeqRef.current) return
       if (!res.ok) {
         setError(payload.error || `No application found for tracking ID "${trimmed}".`)
         return
       }
-      const resolved = payload.application ?? payload
+      const resolved = payload.status ?? payload.application ?? payload
+      if (!resolved.stage) {
+        setError("Application status is temporarily unavailable. Please try again.")
+        return
+      }
       setStatusData({
         ...resolved,
         trackingId: resolved.trackingId || trimmed,
         stage: resolved.stage || "Applied",
       })
     } catch {
+      if (seq !== lookupSeqRef.current) return
       setError("Unable to reach status service. Please try again.")
     } finally {
-      setLoading(false)
+      if (seq === lookupSeqRef.current) setLoading(false)
     }
   }, [])
 
@@ -115,9 +182,22 @@ export function PublicStatusPage() {
       void fetchStatus(paramTrackingId)
     } else {
       setStatusData(null)
+      setLoading(false)
       setError("")
     }
+    return () => {
+      lookupSeqRef.current += 1
+    }
   }, [paramTrackingId, fetchStatus])
+
+  const metrics = [
+    ["DB Latency", health?.dbLatencyMs, " ms"],
+    ["Outbox Pending", health?.outboxPending, ""],
+    ["Outbox Failed", health?.outboxFailed, ""],
+    ["Email Failures (24h)", health?.emailFailures24h, ""],
+  ] as const
+  const hasMetrics = metrics.every(([, value]) => typeof value === "number" && Number.isFinite(value) && value >= 0)
+  const hasFailures = health?.status === "degraded" || (health?.outboxFailed ?? 0) > 0 || (health?.emailFailures24h ?? 0) > 0
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault()
@@ -149,7 +229,7 @@ export function PublicStatusPage() {
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto max-w-4xl px-4 py-3.5 flex items-center justify-between">
+        <div className="mx-auto max-w-4xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
           <Link
             to="/"
             className="flex items-center gap-2 text-sm font-semibold text-slate-700 hover:text-blue-700"
@@ -160,14 +240,81 @@ export function PublicStatusPage() {
             <Link to="/refer" className="text-xs font-semibold text-slate-600 hover:text-blue-700">
               Refer a Candidate
             </Link>
-            <Link to="/" className="text-sm font-extrabold tracking-tight text-slate-900">
-              Makers<span className="text-blue-600">Corner</span>
+            <Link to="/" className="inline-flex items-center gap-2 text-sm font-extrabold tracking-tight text-slate-900 no-underline">
+              <img
+                src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+                alt="MakersCorner"
+                width={24}
+                height={24}
+                loading="lazy"
+                decoding="async"
+                className="w-6 h-6 rounded-md bg-white border border-slate-200/80 p-0.5 object-contain"
+              />
+              <span className="hidden sm:inline">Makers<span className="text-blue-600">Corner</span></span>
             </Link>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-4xl px-4 py-10 space-y-6">
+        <Card className="p-6 md:p-8 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Activity size={16} className="text-slate-500" />
+                <h2 className="text-lg font-extrabold tracking-tight text-slate-900">
+                  Platform Status
+                </h2>
+                <span role="status">
+                  {healthLoading ? (
+                    <Badge tone="blue">Checking...</Badge>
+                  ) : healthError || !health ? (
+                    <Badge tone="red">Status unavailable</Badge>
+                  ) : hasFailures ? (
+                    <Badge tone="amber">Degraded</Badge>
+                  ) : !hasMetrics ? (
+                    <Badge tone="blue">Basic checks passed</Badge>
+                  ) : (
+                    <Badge tone="green">Operational</Badge>
+                  )}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                {healthLoading ? "Checking service availability…" : healthError ? "We could not confirm platform health." :
+                  !hasMetrics ? "Detailed metrics are unavailable. Only basic service checks are shown." :
+                  "Database and message delivery checks"}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={healthLoading}
+              onClick={() => void fetchHealth()}
+            >
+              <RefreshCw size={14} className={healthLoading ? "animate-spin" : ""} /> Refresh
+            </Button>
+          </div>
+
+          {healthError && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800">
+              {healthError}
+            </div>
+          )}
+
+          {!healthLoading && !healthError && metrics.some(([, value]) => typeof value === "number") && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {metrics.map(([label, value, suffix]) => (
+                <div key={label} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5">
+                  <p className="text-[11px] font-semibold text-slate-500">{label}</p>
+                  <p className="mt-1 text-sm font-bold text-slate-900">
+                    {typeof value === "number" && value >= 0 ? `${value}${suffix}` : "Unavailable"}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
         <Card className="p-6 md:p-8 space-y-5">
           <div className="space-y-1.5">
             <Badge tone="blue">Public Application Tracker</Badge>
@@ -187,10 +334,20 @@ export function PublicStatusPage() {
                 className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
               />
               <Input
+                aria-label="Application Tracking ID"
                 className="pl-10 font-mono uppercase"
                 placeholder="Enter Tracking ID (e.g. MC-XXXXXX)"
                 value={queryInput}
-                onChange={(e) => setQueryInput(e.target.value)}
+                aria-invalid={Boolean(error)}
+                aria-describedby={error ? "tracking-error" : undefined}
+                onChange={(e) => {
+                  // Ignore responses that belong to a previous value, including in-flight lookups.
+                  lookupSeqRef.current += 1
+                  setQueryInput(e.target.value)
+                  setError("")
+                  setStatusData(null)
+                  setLoading(false)
+                }}
               />
             </div>
             <Button type="submit" disabled={loading}>
@@ -199,7 +356,7 @@ export function PublicStatusPage() {
           </form>
 
           {error && (
-            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
+            <div role="alert" id="tracking-error" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">
               {error}
             </div>
           )}
@@ -256,10 +413,19 @@ export function PublicStatusPage() {
               <div className="rounded-xl border border-red-200 bg-red-50/70 p-4 flex items-start gap-3">
                 <XCircle size={20} className="text-red-600 shrink-0 mt-0.5" />
                 <div>
-                  <p className="text-sm font-bold text-red-900">Application Closed</p>
+                  <p className="text-sm font-bold text-red-900">
+                    {stageMeta.closedReason === "withdrawn"
+                      ? "Application Withdrawn"
+                      : stageMeta.closedReason === "declined"
+                        ? "Offer Declined"
+                        : "Application Closed"}
+                  </p>
                   <p className="text-xs text-red-700 mt-0.5">
-                    The hiring team has moved forward with other candidates for this role. Thank you
-                    for applying to {companyName}.
+                    {stageMeta.closedReason === "withdrawn"
+                      ? `You withdrew your application for this role at ${companyName}.`
+                      : stageMeta.closedReason === "declined"
+                        ? `You declined the offer for this role at ${companyName}.`
+                        : `The hiring team has moved forward with other candidates for this role. Thank you for applying to ${companyName}.`}
                   </p>
                 </div>
               </div>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Link, Navigate, useNavigate } from "react-router"
+import { Link, Navigate, useNavigate, useSearchParams } from "react-router"
 import {
   Briefcase,
   Building2,
@@ -10,6 +10,8 @@ import {
   Sparkles,
 } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
+import { fetchWithTimeout } from "../lib/apiClient"
+import { getGoogleClientId, requestGoogleIdToken } from "../lib/googleAuth"
 
 const CITY_OPTIONS = [
   "Bengaluru",
@@ -30,7 +32,12 @@ export function RegisterPage({
   defaultPortal?: "candidate" | "employer"
 }) {
   const navigate = useNavigate()
-  const { register } = useAuth()
+  const { register, loginWithGoogle, user } = useAuth()
+  const [params] = useSearchParams()
+  const referral = params.get("partner") || ""
+  const invite = params.get("invite") || ""
+  const validCode = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
+  const groupPath = "/candidate/network?invite=" + encodeURIComponent(invite)
 
   const [portal, setPortal] = useState<"candidate" | "employer">(defaultPortal)
   const [fullName, setFullName] = useState("")
@@ -47,28 +54,55 @@ export function RegisterPage({
   const [organizationName, setOrganizationName] = useState("")
 
   const [error, setError] = useState("")
+  const [googleBusy, setGoogleBusy] = useState(false)
   const [pendingNotice, setPendingNotice] = useState("")
   const [submitting, setSubmitting] = useState(false)
+  const googleConfigured = Boolean(getGoogleClientId())
 
-  const REGISTER_DRAFT_KEY = "mc_register_draft"
+  const handleGoogleSignup = async () => {
+    setError("")
+    if (!googleConfigured) {
+      setError(
+        "Google Sign-Up is not configured on this deployment (set VITE_GOOGLE_CLIENT_ID and GOOGLE_CLIENT_ID). Please register with your email below.",
+      )
+      return
+    }
+    setGoogleBusy(true)
+    try {
+      const idToken = await requestGoogleIdToken()
+      const loggedInUser = await loginWithGoogle(idToken)
+      navigate(loggedInUser.role === "CANDIDATE" ? (validCode.test(invite) ? groupPath : "/candidate") : "/employer")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Google Sign-Up failed. Please try email registration.")
+    } finally {
+      setGoogleBusy(false)
+    }
+  }
+
   const REGISTER_DRAFT_TTL_MS = 24 * 60 * 60 * 1000
-  const draftRestoredRef = useRef(false)
+  const draftKey = `mc_register_draft_${portal}`
+  const lastRestoredKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (draftRestoredRef.current) return
-    draftRestoredRef.current = true
+    if (lastRestoredKeyRef.current === draftKey) return
+    lastRestoredKeyRef.current = draftKey
     try {
-      const raw = localStorage.getItem(REGISTER_DRAFT_KEY)
+      // Scrub any legacy localStorage copy from earlier versions
+      localStorage.removeItem(draftKey)
+    } catch {
+      // Ignore unavailable localStorage
+    }
+    try {
+      const raw = sessionStorage.getItem(draftKey)
       if (!raw) return
       const draft = JSON.parse(raw) as Record<string, unknown>
       if (!draft || typeof draft !== "object") return
       if (typeof draft.savedAt === "number" && Date.now() - draft.savedAt > REGISTER_DRAFT_TTL_MS) {
-        localStorage.removeItem(REGISTER_DRAFT_KEY)
+        sessionStorage.removeItem(draftKey)
         return
       }
       if (typeof draft.fullName === "string") setFullName(draft.fullName)
-      if (typeof draft.email === "string") setEmail(draft.email)
-      if (typeof draft.phone === "string") setPhone(draft.phone)
+      if (typeof draft.organizationName === "string") setOrganizationName(draft.organizationName)
       if (draft.workStatus === "experienced" || draft.workStatus === "fresher") {
         setWorkStatus(draft.workStatus)
       }
@@ -77,16 +111,15 @@ export function RegisterPage({
       if (typeof draft.headline === "string") setHeadline(draft.headline)
       if (typeof draft.skillsText === "string") setSkillsText(draft.skillsText)
     } catch {
-      // Ignore malformed or unavailable localStorage
+      // Ignore malformed or unavailable sessionStorage
     }
-  }, [])
+  }, [draftKey])
 
   useEffect(() => {
-    if (!draftRestoredRef.current || pendingNotice) return
+    if (lastRestoredKeyRef.current !== draftKey || pendingNotice) return
     const hasEdits = Boolean(
       fullName ||
-        email ||
-        phone ||
+        organizationName ||
         headline ||
         skillsText ||
         workStatus !== "experienced" ||
@@ -95,14 +128,13 @@ export function RegisterPage({
     )
     if (!hasEdits) return
     try {
-      // Never persist password or confirmPassword
-      localStorage.setItem(
-        REGISTER_DRAFT_KEY,
+      // Never persist credentials or sensitive contact fields (email, phone, password, confirmPassword)
+      sessionStorage.setItem(
+        draftKey,
         JSON.stringify({
           savedAt: Date.now(),
           fullName,
-          email,
-          phone,
+          organizationName,
           workStatus,
           noticePeriod,
           city,
@@ -113,7 +145,7 @@ export function RegisterPage({
     } catch {
       // Ignore storage quota / privacy mode errors
     }
-  }, [pendingNotice, fullName, email, phone, workStatus, noticePeriod, city, headline, skillsText])
+  }, [draftKey, pendingNotice, fullName, organizationName, workStatus, noticePeriod, city, headline, skillsText])
 
   const switchPortal = (next: "candidate" | "employer") => {
     if (next === portal) return
@@ -205,13 +237,15 @@ export function RegisterPage({
         city: city.trim() || undefined,
         headline: headline.trim() || undefined,
         skills: parsedSkills,
+        ...(validCode.test(referral) ? { partnerCode: referral } : {}),
         ...(portal === "employer"
           ? { organizationName: organizationName.trim() }
           : {}),
       })
 
       try {
-        localStorage.removeItem(REGISTER_DRAFT_KEY)
+        sessionStorage.removeItem(draftKey)
+        localStorage.removeItem(draftKey)
       } catch {
         // Ignore storage errors
       }
@@ -224,7 +258,7 @@ export function RegisterPage({
         return
       }
 
-      navigate(portal === "employer" ? "/employer" : "/candidate")
+      navigate(portal === "employer" ? "/employer" : validCode.test(invite) ? groupPath : "/candidate")
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to create account.")
     } finally {
@@ -238,18 +272,26 @@ export function RegisterPage({
       <header className="bg-white border-b border-slate-200/80 sticky top-0 z-30">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
           <Link to="/" className="flex items-center gap-2.5 no-underline">
-            <div className="w-8 h-8 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-xs">
-              <Sparkles size={16} className="fill-white" />
-            </div>
+            <img
+              src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+              alt="MakersCorner"
+              width={32}
+              height={32}
+              loading="lazy"
+              decoding="async"
+              className="w-8 h-8 rounded-lg bg-white border border-slate-200/80 p-0.5 object-contain shadow-xs"
+            />
             <span className="font-extrabold text-xl tracking-tight text-slate-900">
               Makers<span className="text-blue-600">Corner</span>
             </span>
           </Link>
 
           <div className="text-xs sm:text-sm text-slate-600">
+            {validCode.test(referral) && <span className="block">Partner referral · Your signup may earn the referring partner a reward.</span>}
+            {validCode.test(invite) && <span className="block">Placement invitation · Review sharing permissions after registering.</span>}
             Already Registered?{" "}
             <Link
-              to="/?login=1"
+              to={validCode.test(invite) && user?.role==="CANDIDATE" ? groupPath : "/?login=1"}
               className="font-semibold text-blue-600 hover:underline"
             >
               Login
@@ -289,7 +331,7 @@ export function RegisterPage({
                     "Find a job and grow your career",
                   ]
                 : [
-                    "Access 1.2M+ pre-vetted tech & leadership profiles",
+                    "Access pre-vetted tech & leadership profiles",
                     "Run AI matching, structured interviews & offers",
                     "Fast admin verification before workspace activation",
                   ]
@@ -361,6 +403,7 @@ export function RegisterPage({
                   id="reg-fullname"
                   type="text"
                   required
+                  maxLength={200}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="What is your name?"
@@ -380,7 +423,9 @@ export function RegisterPage({
                 <input
                   id="reg-email"
                   type="email"
+                  autoComplete="email"
                   required
+                  maxLength={200}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder={
@@ -412,6 +457,7 @@ export function RegisterPage({
                       type={showPassword ? "text" : "password"}
                       required
                       minLength={8}
+                      maxLength={200}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="(Minimum 8 characters)"
@@ -443,6 +489,7 @@ export function RegisterPage({
                     type={showPassword ? "text" : "password"}
                     required
                     minLength={8}
+                    maxLength={200}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
@@ -463,6 +510,7 @@ export function RegisterPage({
                     id="reg-org"
                     type="text"
                     required
+                    maxLength={200}
                     value={organizationName}
                     onChange={(e) => setOrganizationName(e.target.value)}
                     placeholder="Your company name"
@@ -486,7 +534,9 @@ export function RegisterPage({
                       <input
                         id="reg-phone"
                         type="tel"
+                        autoComplete="tel"
                         required
+                        maxLength={32}
                         value={phone}
                         onChange={(e) => setPhone(e.target.value)}
                         placeholder="Enter your mobile number"
@@ -585,6 +635,7 @@ export function RegisterPage({
                       <input
                         id="reg-headline"
                         type="text"
+                        maxLength={200}
                         value={headline}
                         onChange={(e) => setHeadline(e.target.value)}
                         placeholder="e.g. Senior Product Designer"
@@ -608,9 +659,9 @@ export function RegisterPage({
                         onChange={(e) => setNoticePeriod(e.target.value)}
                         className="w-full px-4 py-2.5 rounded-xl border border-slate-200 text-sm text-slate-900 bg-white focus:outline-hidden focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                       >
-                        {["Immediate", "15 days", "30 days", "60 days", "90 days"].map((n) => (
-                          <option key={n} value={n}>
-                            {n}
+                        {["Immediate", "15 days", "30 days", "60 days", "90 days"].map((period) => (
+                          <option key={period} value={period}>
+                            {period}
                           </option>
                         ))}
                       </select>
@@ -627,6 +678,7 @@ export function RegisterPage({
                         id="reg-skills"
                         type="text"
                         required
+                        maxLength={500}
                         value={skillsText}
                         onChange={(e) => setSkillsText(e.target.value)}
                         placeholder="e.g. React, TypeScript, Figma, System Design"
@@ -652,10 +704,10 @@ export function RegisterPage({
                 </div>
               )}
 
-              <div className="pt-2">
+              <div className="pt-2 flex flex-wrap items-center gap-3">
                 <button
                   type="submit"
-                  disabled={submitting || Boolean(pendingNotice)}
+                  disabled={submitting || googleBusy || Boolean(pendingNotice)}
                   className="px-7 py-3 rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition cursor-pointer"
                 >
                   {submitting
@@ -665,6 +717,19 @@ export function RegisterPage({
                       : portal === "employer"
                         ? "Submit Employer Request"
                         : "Register now"}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || googleBusy || Boolean(pendingNotice)}
+                  onClick={() => void handleGoogleSignup()}
+                  className="px-5 py-3 rounded-full border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 font-semibold text-sm transition cursor-pointer"
+                  title={
+                    googleConfigured
+                      ? "Continue with Google"
+                      : "Google Sign-Up requires VITE_GOOGLE_CLIENT_ID and GOOGLE_CLIENT_ID"
+                  }
+                >
+                  {googleBusy ? "Connecting to Google..." : "Continue with Google"}
                 </button>
               </div>
             </form>
@@ -691,7 +756,7 @@ function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
     setError("")
     setNotice("")
     try {
-      const res = await fetch("/api/auth/forgot-password", {
+      const res = await fetchWithTimeout("/api/auth/forgot-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim() }),
@@ -715,7 +780,7 @@ function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
     setBusy(true)
     setError("")
     try {
-      const res = await fetch("/api/auth/reset-password", {
+      const res = await fetchWithTimeout("/api/auth/reset-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: email.trim(), code: code.trim(), newPassword }),
@@ -738,8 +803,17 @@ function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
     <div className="min-h-screen bg-[#f5f8fc] flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xs p-6 sm:p-8 space-y-5">
         <div>
-          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0369A1] uppercase tracking-wider">
-            <Sparkles size={13} /> MakersCorner · {portal === "employer" ? "Employer" : "Candidate"}
+          <span className="inline-flex items-center gap-2 text-xs font-bold text-[#0369A1] uppercase tracking-wider">
+            <img
+              src={`${import.meta.env.BASE_URL}makerscorner-logo.png`}
+              alt="MakersCorner"
+              width={20}
+              height={20}
+              loading="lazy"
+              decoding="async"
+              className="w-5 h-5 rounded-md bg-white border border-slate-200/80 p-0.5 object-contain"
+            />
+            MakersCorner · {portal === "employer" ? "Employer" : "Candidate"}
           </span>
           <h1 className="text-xl font-extrabold text-slate-900 mt-1">Reset your password</h1>
           <p className="text-xs text-slate-500 mt-1">
@@ -760,7 +834,9 @@ function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
               Email address
               <input
                 type="email"
+                autoComplete="email"
                 required
+                maxLength={200}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
@@ -797,7 +873,10 @@ function ForgotPasswordPage({ portal }: { portal: "employer" | "candidate" }) {
               New password
               <input
                 type="password"
+                aria-label="New password"
+                autoComplete="new-password"
                 minLength={8}
+                maxLength={200}
                 required
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
