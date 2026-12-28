@@ -1030,7 +1030,7 @@ export function PublicHomePage() {
               className="text-xs sm:text-sm font-semibold text-slate-700 hover:text-blue-600 border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 px-5 py-1.5 rounded-full transition cursor-pointer"
               onClick={() => openLoginDrawer(null)}
             >
-              {isAuthenticated ? "Workspace" : "Login"}
+              Login
             </button>
             <button
               type="button"
@@ -1040,73 +1040,18 @@ export function PublicHomePage() {
               Register
             </button>
 
-            {/* For Employers Dropdown */}
-            <div
-              className="relative hidden sm:block"
-              onMouseEnter={() => setHoveredNav("employers")}
-              onMouseLeave={() => setHoveredNav(null)}
-            >
-              <button
-                type="button"
-                aria-expanded={hoveredNav === "employers"}
-                onClick={() => setHoveredNav((prev) => (prev === "employers" ? null : "employers"))}
-                className="text-xs sm:text-sm font-semibold text-slate-700 hover:text-blue-600 flex items-center gap-1 transition px-2 py-1.5 cursor-pointer"
-              >
-                <span>For employers</span>
-                <ChevronDown size={14} className="text-slate-400" />
-              </button>
-
-              {hoveredNav === "employers" && (
-                <div className="absolute right-0 top-full mt-1 w-56 bg-white rounded-xl border border-slate-200 shadow-xl p-2 z-50 space-y-1 text-left">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHoveredNav(null)
-                      navigate("/employer/jobs/new")
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:text-blue-600 transition cursor-pointer"
-                  >
-                    Post a Hot Vacancy
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHoveredNav(null)
-                      navigate("/employer/search")
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:text-blue-600 transition cursor-pointer"
-                  >
-                    Search Resumes (Resdex)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHoveredNav(null)
-                      navigate("/employer")
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:text-blue-600 transition cursor-pointer"
-                  >
-                    Employer Dashboard
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHoveredNav(null)
-                      navigate("/enterprise")
-                    }}
-                    className="w-full text-left px-3 py-2 rounded-lg text-xs font-semibold text-slate-800 hover:bg-slate-50 hover:text-blue-600 transition cursor-pointer"
-                  >
-                    Enterprise Multi-Org
-                  </button>
-                </div>
-              )}
-            </div>
-
             <button
               type="button"
-              className="w-9 h-9 rounded-full border border-slate-200 text-slate-600 hover:bg-slate-100 flex items-center justify-center transition"
-              onClick={() => navigate("/candidate")}
-              title="Candidate Workspace"
+              className="w-9 h-9 rounded-full border border-slate-200 text-slate-600 hover:bg-slate-100 flex items-center justify-center transition cursor-pointer"
+              onClick={() => {
+                if (isAuthenticated && user) {
+                  navigate(getDashboardPathForRole(user.role))
+                } else {
+                  openLoginDrawer(null)
+                }
+              }}
+              title={isAuthenticated && user ? `${user.fullName} — Open Dashboard` : "Login"}
+              aria-label={isAuthenticated && user ? `${user.fullName} — Open Dashboard` : "Login"}
             >
               <User size={16} />
             </button>
@@ -1691,20 +1636,18 @@ export function PublicHomePage() {
               {/* Header */}
               <div className="flex items-baseline justify-between mt-2 mb-5">
                 <h2 id="auth-drawer-title" className="text-xl sm:text-2xl font-bold text-slate-900">
-                  {isAuthenticated && user ? "Your Session" : "Login"}
+                  Login
                 </h2>
-                {!isAuthenticated && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeAuthDrawer()
-                      navigate("/candidate/register")
-                    }}
-                    className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
-                  >
-                    Register for free
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAuthDrawer()
+                    navigate("/candidate/register")
+                  }}
+                  className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                >
+                  Register for free
+                </button>
               </div>
 
               {(authError || syncError) && (
@@ -1724,42 +1667,8 @@ export function PublicHomePage() {
                 </div>
               )}
 
-              {isAuthenticated && user ? (
-                <div className="space-y-4 py-2">
-                  <div className="p-4 rounded-2xl bg-blue-50/70 border border-blue-200 space-y-1">
-                    <div className="text-xs font-bold uppercase tracking-wider text-blue-700">
-                      Signed In
-                    </div>
-                    <div className="text-base font-bold text-slate-900">{user.fullName}</div>
-                    <div className="text-xs text-slate-600">{user.email}</div>
-                    <div className="text-[11px] font-semibold text-blue-700 pt-1">
-                      Role: {user.role.replace(/_/g, " ")}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeAuthDrawer()
-                      navigate(getDashboardPathForRole(user.role))
-                    }}
-                    className="w-full py-3 rounded-full bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow-sm transition cursor-pointer"
-                  >
-                    Continue to Workspace
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      logout()
-                      setToast("Signed out securely.")
-                    }}
-                    className="w-full py-2.5 rounded-full border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-xs transition cursor-pointer"
-                  >
-                    Sign out and switch account
-                  </button>
-                </div>
-              ) : (
-                <>
-                  {selectedJobForApply && (
+              <>
+                {selectedJobForApply && (
                     <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-xl space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <strong className="text-blue-900">{selectedJobForApply.company}</strong>
@@ -2154,36 +2063,34 @@ export function PublicHomePage() {
                     </div>
                   </form>
 
-                  {import.meta.env.DEV && (
-                    <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
-                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 text-center">
-                        Quick Login (Seeded Dev Accounts)
-                      </div>
-                      <div className="grid grid-cols-3 gap-2">
-                        {[
-                          { label: "iSpatial (Employer)", email: "enterprise@ispatialtech.com" },
-                          { label: "Sri Charan (Candidate)", email: "sri.charan@email.com" },
-                          { label: "IST (Admin)", email: "ist@talentnetwork.ai" },
-                        ].map((acct) => (
-                          <button
-                            key={acct.email}
-                            type="button"
-                            disabled={loggingIn || otpSending}
-                            onClick={() => {
-                              setOtpSentMsg("")
-                              setOtpCode("")
-                              setLoginEmail(acct.email)
-                              setLoginPassword("Demo@1234")
-                              void performLogin(acct.email, "Demo@1234")
-                            }}
-                            className="px-2 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-xs font-semibold text-slate-700 hover:text-blue-700 transition cursor-pointer disabled:opacity-60"
-                          >
-                            {acct.label}
-                          </button>
-                        ))}
-                      </div>
+                  <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 text-center">
+                      Quick Login (Demo Accounts)
                     </div>
-                  )}
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { label: "iSpatial (Employer)", email: "enterprise@ispatialtech.com" },
+                        { label: "Sri Charan (Candidate)", email: "sri.charan@email.com" },
+                        { label: "IST (Admin)", email: "ist@talentnetwork.ai" },
+                      ].map((acct) => (
+                        <button
+                          key={acct.email}
+                          type="button"
+                          disabled={loggingIn || otpSending}
+                          onClick={() => {
+                            setOtpSentMsg("")
+                            setOtpCode("")
+                            setLoginEmail(acct.email)
+                            setLoginPassword("Demo@1234")
+                            void performLogin(acct.email, "Demo@1234")
+                          }}
+                          className="px-2 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-xs font-semibold text-slate-700 hover:text-blue-700 transition cursor-pointer disabled:opacity-60"
+                        >
+                          {acct.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
                   <div className="mt-6 pt-4 border-t border-slate-100 text-center text-xs text-slate-500 space-y-2">
                     <div>New to MakersCorner?</div>
@@ -2211,8 +2118,7 @@ export function PublicHomePage() {
                       </button>
                     </div>
                   </div>
-                </>
-              )}
+              </>
             </div>
           </div>
         </div>
