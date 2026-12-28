@@ -198,9 +198,13 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
+      - name: Normalize image name to lowercase
+        id: img
+        run: echo "name=$(echo '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
       - name: Deploy to Azure Container Apps
         uses: azure/container-apps-deploy-action@v2
         with:
           containerAppName: ${{ vars.AZURE_CONTAINER_APP_NAME || 'makerscorner-app' }}
           resourceGroup: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-makerscorner-prod' }}
-          imageToDeploy: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          imageToDeploy: ${{ steps.img.outputs.name }}:${{ github.sha }}
