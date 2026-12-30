@@ -2014,3 +2014,14 @@ the built SPA and falls back to it for non-API routes.
   - `server/package-lock.json`: ran `npm --prefix server audit fix` clearing runtime high advisories (`mailparser`, `html-to-text`, `htmlparser2`, `domutils`).
   - `.github/workflows/ci-cd.yml`: changed backend security audit to `npm audit --omit=dev --audit-level=high` because the remaining 4 high advisories are dev-only `prisma@6` CLI transitive deps (`@prisma/config` -> `deepmerge-ts`, `effect`) requiring a breaking Prisma 7+ upgrade.
 - **Verification:** `cmd /c scripts\verify.cmd --build` passed (`vite v8.4.6`, `2,716` modules); `npm --prefix server test` passed (`183 pass, 0 fail, 3 skipped`).
+
+
+### 2026-12-30 — Synced local candidates/resumes to Neon Postgres & Azure Files
+- **Database sync (local `localhost:5433` → Neon `neondb`):** inserted `879` users, `879` candidate profiles, `912` resume versions, and `5,780` resume chunks (`skipDuplicates: true`, preserving existing prod rows). Prod totals: `886` users, `882` candidateProfiles, `915` resumeVersions, `5,794` resumeChunks.
+- **File upload (`server/uploads/` → Azure Files share `uploads` on `makerscornerstmg26l24vto`):** uploaded all `903` files (`254.8 MB`) directly to the persistent share already mounted at `/app/server/uploads` on `makerscorner-app` (`UPLOAD_EXIT=0`, `AZURE_FILES_COUNT: 906`).
+- **Verification:** `https://makerscorner.ai/api/health` → `{"ok":true}`.
+
+### 2026-12-30 — /demo engineer artwork and dashboard review
+- Replaced the metro illustration only on the development homepage preview. Updated `src/pages/demo/HomePreview.tsx` and its scoped image styles in `HomePreview.module.css`, and added `engineer.webp`. Kept the original SVG and all site interactions. Saved screenshots and the artwork prompt under `outputs/demo-engineer-20261230/`.
+- Verified the demo with `scripts\verify.cmd --build` and Chromium/Firefox interaction checks across 30 widths. Desktop and mobile screenshot comparisons against the restored preview showed zero changed pixels outside the illustration.
+- Reviewed the supplied admin screenshot and public homepage on desktop and mobile. Provided a separate interactive dashboard concept in chat. No edits to admin or public homepage code as part of this review.

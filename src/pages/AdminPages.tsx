@@ -873,7 +873,7 @@ export function AdminDashboard() {
                 {exceptions.totalExceptions > 0 ? `${exceptions.totalExceptions} active` : "All clear"}
               </Badge>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {[
                 { label: "Failed outbox", count: exceptions.failedOutbox },
                 { label: "Pending approvals", count: exceptions.pendingApprovals },
@@ -882,9 +882,9 @@ export function AdminDashboard() {
               ].map((item) => (
                 <div
                   key={item.label}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-xs"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)]/60 px-3.5 py-2.5 text-xs"
                 >
-                  <span className="text-[var(--muted)] truncate">{item.label}</span>
+                  <span className="font-medium text-[var(--ink)]">{item.label}</span>
                   <Badge tone={item.count > 0 ? "red" : "neutral"}>{item.count}</Badge>
                 </div>
               ))}
@@ -901,7 +901,11 @@ export function AdminDashboard() {
                   Grouped failure cases, rule cooldown &amp; overlap checks, tenant pause controls, and HR E2E verification.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1" role="tablist" aria-label="Workflow recovery tools">
+              <div
+                className="inline-flex flex-wrap gap-1 rounded-xl bg-[var(--surface-2)] p-1 border border-[var(--border)]"
+                role="tablist"
+                aria-label="Workflow recovery tools"
+              >
                 {(
                   [
                     ["review", "Review queue"],
@@ -911,16 +915,20 @@ export function AdminDashboard() {
                     ["hr", "HR E2E status"],
                   ] as const
                 ).map(([key, label]) => (
-                  <Button
+                  <button
                     key={key}
-                    variant={opsTab === key ? "primary" : "secondary"}
-                    className="h-7 px-2.5 text-[11px]"
+                    type="button"
                     role="tab"
                     aria-selected={opsTab === key}
                     onClick={() => setOpsTab(key)}
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition cursor-pointer ${
+                      opsTab === key
+                        ? "bg-[var(--surface)] text-[var(--primary)] shadow-xs"
+                        : "text-[var(--muted)] hover:text-[var(--ink)]"
+                    }`}
                   >
                     {label}
-                  </Button>
+                  </button>
                 ))}
               </div>
             </div>
@@ -1163,32 +1171,38 @@ export function AdminDashboard() {
                 {supportNotice}
               </div>
             )}
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
-              <Input
-                aria-label="Support case title"
-                placeholder="Incident / case title"
-                value={newCaseTitle}
-                onChange={(e) => setNewCaseTitle(e.target.value)}
-              />
-              <Input
-                aria-label="Case owner"
-                placeholder="Owner (e.g. Ops On-call)"
-                value={newCaseOwner}
-                onChange={(e) => setNewCaseOwner(e.target.value)}
-              />
-              <Select
-                aria-label="Case severity"
-                value={newCaseSeverity}
-                onChange={(e) => setNewCaseSeverity(e.target.value as typeof newCaseSeverity)}
-              >
-                <option value="LOW">LOW</option>
-                <option value="MEDIUM">MEDIUM</option>
-                <option value="HIGH">HIGH</option>
-                <option value="CRITICAL">CRITICAL</option>
-              </Select>
-              <Button className="h-9 text-xs" disabled={supportBusy} onClick={() => void createSupportCase()}>
-                Log case
-              </Button>
+            <div className="space-y-2 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <Input
+                  aria-label="Support case title"
+                  placeholder="Incident / case title"
+                  value={newCaseTitle}
+                  onChange={(e) => setNewCaseTitle(e.target.value)}
+                />
+                <Input
+                  aria-label="Case owner"
+                  placeholder="Owner (e.g. Ops On-call)"
+                  value={newCaseOwner}
+                  onChange={(e) => setNewCaseOwner(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="w-36">
+                  <Select
+                    aria-label="Case severity"
+                    value={newCaseSeverity}
+                    onChange={(e) => setNewCaseSeverity(e.target.value as typeof newCaseSeverity)}
+                  >
+                    <option value="LOW">LOW</option>
+                    <option value="MEDIUM">MEDIUM</option>
+                    <option value="HIGH">HIGH</option>
+                    <option value="CRITICAL">CRITICAL</option>
+                  </Select>
+                </div>
+                <Button className="h-10 px-5 text-xs" disabled={supportBusy} onClick={() => void createSupportCase()}>
+                  Log case
+                </Button>
+              </div>
             </div>
             {supportLoading && supportCases.length === 0 ? (
               <p className="text-xs text-[var(--muted)]">Loading support &amp; escalation queue…</p>
@@ -1347,7 +1361,7 @@ export function AdminDashboard() {
             </Badge>
           </div>
           <div className="home-status-row">
-            <i className={apiHealth === "ok" ? "ok" : apiHealth === "down" ? "warn" : ""} />
+            <i className={apiHealth === "ok" ? "ok" : apiHealth === "down" ? "down" : ""} />
             <span>Application API</span>
             <small>
               {apiHealth === "ok"
@@ -1379,7 +1393,7 @@ export function AdminDashboard() {
             <small>{searchOps?.corpus.candidateCount ?? "—"} profiles</small>
           </div>
           <div className="home-status-row">
-            <i className={searchOps?.opensearch.healthy ? "ok" : ""} />
+            <i className={searchOps?.opensearch.healthy ? "ok" : searchOps?.opensearch.configured ? "down" : "warn"} />
             <span>OpenSearch</span>
             <small>
               {!searchOps?.opensearch.configured
@@ -1390,7 +1404,7 @@ export function AdminDashboard() {
             </small>
           </div>
           <div className="home-status-row">
-            <i className={searchOps?.qdrant.healthy ? "ok" : ""} />
+            <i className={searchOps?.qdrant.healthy ? "ok" : searchOps?.qdrant.configured ? "down" : "warn"} />
             <span>Qdrant vectors</span>
             <small>
               {!searchOps?.qdrant.configured
